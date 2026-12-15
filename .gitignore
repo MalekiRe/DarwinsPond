@@ -1,0 +1,17 @@
+# Build artifacts & caches
+target/
+.glorious-cache/
+*.o
+*.a
+*.so
+*.ptx
+*.cubin
+
+# Runtime SQLite databases & temporary captures
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.ppm
+*.png
+*.csv

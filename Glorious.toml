@@ -1,0 +1,30 @@
+[package]
+name = "pelagic"
+version = "0.2.0"
+entry = "src/main.glorious"
+description = "High-speed GPU-resident coupled-fluid artificial life & evolution observatory in Glorious"
+
+[build]
+opt = 3
+sm = "sm_86"
+
+[native]
+sources = [
+  "native/vk_cuda_present.c",
+  "native/pelagic_db.c",
+  "native/pelagic_tree.c",
+  "native/pelagic_ui.c",
+  "native/pelagic_ui_inspect.c",
+  "native/pelagic_ui_tree.c",
+  "native/pelagic_ui_modals.c",
+]
+include_dirs = [
+  "native",
+  "/home/malek/.local/cuda-13.3/include",
+  "/usr/include/cairo",
+  "/usr/include/freetype2",
+  "/usr/include/libpng16",
+  "/usr/include/pixman-1",
+]
+cflags = ["-O3", "-Wall", "-Wextra"]
+links = ["glfw", "vulkan", "cuda", "sqlite3", "zstd", "cairo", "m"]
