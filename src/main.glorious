@@ -5844,7 +5844,7 @@ fn pelagic_main() / {std::host::Console, std::host::Process, std::host::ProcessA
     let max_brain_bytes   = ((MAX_BASINS * ORGS_PER_BASIN * BRAIN_NEURONS) as usize) * 4usize;
     let max_weights_bytes = ((MAX_BASINS * BLOCK_THREADS * WORDS_PER_LANE) as usize) * 4usize;
     let max_census_floats = (MAX_BASINS * CENSUS_FLOATS) as usize;
-    let ui_cap_bytes: usize = 4096usize * 2160usize * 4usize;
+    let ui_cap_bytes: usize = 8192usize * 2560usize * 4usize;
 
     let d_fluid      = check_rc("alloc fluid",      DeviceBuf::alloc(max_fluid_bytes));
     let d_fluid_b    = check_rc("alloc fluid_b",    DeviceBuf::alloc(max_fluid_bytes));
@@ -6655,10 +6655,17 @@ fn pelagic_main() / {std::host::Console, std::host::Process, std::host::ProcessA
             else if(show_designer) { show_designer = false; ui_dirty = true }
             else if(show_runs) { show_runs = false; ui_dirty = true }
             else if(show_help) { show_help = false; ui_dirty = true }
+            else if(show_hall) { show_hall = false; ui::ui_set_show_hall(&mut ui_st, 0i32); ui_dirty = true }
             else if(hide_ui) { hide_ui = false; ui_dirty = true }
             else if(highlight_clade_id != 0i32) { highlight_clade_id = 0i32; ui_dirty = true }
             else if(sel_gid < 999999u32) { sel_gid = 999999u32; sel_uid = 0u32; follow_cam = false; ui_dirty = true }
-            else { break(()) }
+            else {
+                show_start_menu = true;
+                paused = true;
+                if(db_ok) { db::db_refresh_caches(&mut pdb) };
+                ui::ui_set_show_start(&mut ui_st, 1i32);
+                ui_dirty = true
+            }
         };
         if((edges & (1u32 << 11u32)) != 0u32) { show_help = not(show_help); if(show_help) { show_tree = false; show_designer = false; show_runs = false }; hide_ui = false; ui_dirty = true };
         if((edges & (1u32 << 29u32)) != 0u32) { show_lab = not(show_lab); hide_ui = false; ui_dirty = true };
