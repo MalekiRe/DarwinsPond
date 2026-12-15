@@ -1,0 +1,2537 @@
+// Pelagic Observatory — Core HUD, Top Bar, Dock, Charts, Niche Atlas, Minimap,
+// Leaderboard, Hall of Fame, Hover Tag, Tool Brushes, Mouse Dispatch & State API
+
+use std::vec::{Vec};
+use std::text::{String};
+use std::intrinsics::{ptr_const, ptr_address};
+use covey_ui::layout::{Rect, Color, Vec2};
+use super::ctx::{
+    DrawCtx, FONT_SANS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_MONO_BOLD,
+    min_f32, max_f32, clamp_f32, rgba, with_alpha, pt_in, slider_t_from_x,
+    fmt_i32, fmt_i64, fmt_f1, fmt_f2, format_sim_time,
+    push_clip, pop_clip, fill_rrect, stroke_rrect, fill_rrect_grad, stroke_rrect_grad,
+    line, line_dashed, circle, ring, ring_dashed, polyline, bezier, area_chart_grad,
+    poly_fill, blit_argb_rrect, measure_text, text_ascent, text_line_height,
+    draw_text, draw_text_baseline, draw_text_centered, draw_text_right_baseline,
+    draw_text_rotated, glass_border_default, draw_glass_panel_alpha,
+    draw_pill_btn_sized, draw_min_pill, draw_pane_ctrl_btn
+};
+use super::state::{
+    UiState, HALL_COUNT, UI_MAX_HISTORY, UI_HIST_STRIDE, MINIMAP_W, MINIMAP_H,
+    SIM_FLAG_DAY_NIGHT, SIM_FLAG_CLIMATE,
+    UI_ACT_NONE, UI_ACT_CONSUMED, UI_ACT_TOGGLE_PAUSE, UI_ACT_SET_SPEED,
+    UI_ACT_TOOL_1, UI_ACT_TOOL_2, UI_ACT_TOOL_3, UI_ACT_TOOL_4,
+    UI_ACT_TOOL_5, UI_ACT_TOOL_6, UI_ACT_TOOL_7, UI_ACT_TOOL_8,
+    UI_ACT_OVERLAY_0, UI_ACT_OVERLAY_1, UI_ACT_OVERLAY_2,
+    UI_ACT_OVERLAY_3, UI_ACT_OVERLAY_4, UI_ACT_OVERLAY_5,
+    UI_ACT_TOGGLE_CHARTS, UI_ACT_TOGGLE_PLAST, UI_ACT_TOGGLE_HELP, UI_ACT_HIDE_UI,
+    UI_ACT_BOOKMARK, UI_ACT_REWIND, UI_ACT_FORWARD, UI_ACT_TOGGLE_LAB,
+    UI_ACT_LAB_SLIDER, UI_ACT_TOGGLE_FULLSCR, UI_ACT_TOGGLE_TREE,
+    UI_ACT_SPEED_PRESET_0, UI_ACT_MINIMAP_JUMP, UI_ACT_TOGGLE_DESIGNER,
+    UI_ACT_TOGGLE_RUNS, UI_ACT_LEADER_LOCATE, UI_ACT_TOGGLE_START,
+    UI_ACT_HALL_JUMP, UI_ACT_TOGGLE_HALL,
+    LAB_MIN, LAB_MAX, LAB_UPKEEP,
+    compute_ui_scale, compute_layout, set_tooltip_if_hovered
+};
+use sim_tree::{TreeWorld};
+use db::{PelagicDb};
+use super::ffi_data::{
+    CladeInfo, tree_living_count, tree_top_living, get_clade, find_clade_by_id,
+    get_hall_record, niche_dot_count, get_niche_dot
+};
+use super::inspect::{draw_modular_body_animated, draw_inspector_card, handle_inspector_mouse};
+use super::tree::{draw_tree_modal, handle_tree_mouse};
+use super::modals::{
+    draw_lab_drawer, draw_designer_modal, draw_runs_modal, draw_start_menu_modal,
+    draw_help_modal, handle_modals_mouse, designer_life_gene, designer_evo_gene
+};
+
+// ---------------------------------------------------------------- Local Math & String Helpers
+
+const PI_F32: f32 = 3.14159265f32;
+const HALF_PI_64: f64 = 1.5707963267948966;
+
+fn sin_poly_64(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut p = 1.0 / 39916800.0;
+    p = -1.0 / 362880.0 + x2 * p;
+    p = 1.0 / 5040.0 + x2 * p;
+    p = -1.0 / 120.0 + x2 * p;
+    p = 1.0 / 6.0 + x2 * p;
+    x - x * x2 * p
+}
+
+fn cos_poly_64(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut p = -1.0 / 3628800.0;
+    p = 1.0 / 40320.0 + x2 * p;
+    p = -1.0 / 720.0 + x2 * p;
+    p = 1.0 / 24.0 + x2 * p;
+    p = -0.5 + x2 * p;
+    1.0 + x2 * p
+}
+
+fn hud_sin_cos(rad: f32) -> (f32, f32) {
+    let x = rad as f64;
+    let q_f = f64::floor(x / HALF_PI_64 + 0.5);
+    let r = x - q_f * HALF_PI_64;
+    let s = sin_poly_64(r);
+    let c = cos_poly_64(r);
+    let q_mod = (q_f - 4.0 * f64::floor(q_f * 0.25)) as i64;
+    if(q_mod == 0i64) { (s as f32, c as f32) }
+    else if(q_mod == 1i64) { (c as f32, (0.0 - s) as f32) }
+    else if(q_mod == 2i64) { ((0.0 - s) as f32, (0.0 - c) as f32) }
+    else { ((0.0 - c) as f32, s as f32) }
+}
+
+#[inline(always)]
+fn wrap01(v: f32) -> f32 {
+    let r = v - floor(v);
+    if(r < 0.0f32) { r + 1.0f32 } else { r }
+}
+
+#[inline(always)]
+fn push_s(out: &mut String, s: &String) {
+    String::push_str(out, String::as_str(s));
+}
+
+#[inline(always)]
+fn str_len(s: &String) -> usize {
+    String::as_str(s).as_bytes().len()
+}
+
+fn fmt_signed_i32(v: i32) -> String {
+    let mut s = String::new();
+    if(v >= 0i32) { String::push(&mut s, '+'); };
+    let ns = fmt_i32(v);
+    push_s(&mut s, &ns);
+    s
+}
+
+fn draw_min_pill_tip(
+    ctx: &mut DrawCtx, st: &mut UiState, r: Rect, label: &str, accent: Color, tip: &str
+) {
+    let hov = pt_in(r, st.mouse_x, st.mouse_y);
+    draw_min_pill(ctx, r, label, accent, hov);
+    set_tooltip_if_hovered(st, r, tip);
+}
+
+fn draw_pane_ctrl_tip(
+    ctx: &mut DrawCtx, st: &mut UiState, r: Rect, kind: i32, tip: &str
+) {
+    let hov = pt_in(r, st.mouse_x, st.mouse_y);
+    draw_pane_ctrl_btn(ctx, r, kind, hov);
+    set_tooltip_if_hovered(st, r, tip);
+}
+
+fn pointer_over_hud(st: &UiState, mx: f32, my: f32) -> Bool {
+    if(pt_in(st.layout.top_bar, mx, my)) { true }
+    else if(pt_in(st.layout.dock, mx, my)) { true }
+    else if(st.show_lab != 0i32 and { pt_in(st.layout.lab_card, mx, my) }) { true }
+    else if(st.show_charts != 0i32 and { pt_in(st.layout.charts_card, mx, my) }) { true }
+    else if(st.has_selected != 0i32 and { pt_in(st.layout.inspect_card, mx, my) }) { true }
+    else if(st.show_minimap != 0i32 and { pt_in(st.layout.minimap_card, mx, my) }) { true }
+    else if(st.show_leaders != 0i32 and { pt_in(st.layout.leaders_card, mx, my) }) { true }
+    else if(st.show_hall != 0i32 and { pt_in(st.layout.hall_card, mx, my) }) { true }
+    else { false }
+}
+
+// ---------------------------------------------------------------- Top Status Bar
+
+fn draw_top_bar(ctx: &mut DrawCtx, st: &mut UiState) {
+    let top_bar = st.layout.top_bar;
+    draw_glass_panel_alpha(ctx, top_bar, 12.0f32, 0.80f32, glass_border_default());
+
+    let cy = top_bar.y + 25.0f32;
+    let mut x = top_bar.x + 14.0f32;
+    let max_x = st.layout.btn_menu.x - 10.0f32;
+
+    draw_text_baseline(ctx, FONT_BOLD, 15.0f32, x, cy, "PELAGIC", rgba(0.32f32, 0.90f32, 1.0f32, 0.98f32));
+    x = x + 72.0f32;
+
+    // Speed + FPS readout
+    let mut spd_s = String::new();
+    let fps_s = fmt_i32(st.fps);
+    if(st.paused != 0i32) {
+        String::push_str(&mut spd_s, "PAUSED · ");
+        push_s(&mut spd_s, &fps_s);
+        String::push_str(&mut spd_s, " FPS");
+    } else if(st.sim_x >= 10i32) {
+        let sx_s = fmt_i32(st.sim_x);
+        push_s(&mut spd_s, &sx_s);
+        String::push_str(&mut spd_s, "x RT · ");
+        push_s(&mut spd_s, &fps_s);
+        String::push_str(&mut spd_s, " FPS");
+    } else {
+        let tx_s = fmt_f2(st.speed_target_x);
+        push_s(&mut spd_s, &tx_s);
+        String::push_str(&mut spd_s, "x RT · ");
+        push_s(&mut spd_s, &fps_s);
+        String::push_str(&mut spd_s, " FPS");
+    };
+    let spd_w = measure_text(ctx, FONT_MONO_BOLD, 11.8f32, String::as_str(&spd_s));
+    if(x + spd_w < max_x) {
+        draw_text_baseline(
+            ctx, FONT_MONO_BOLD, 11.8f32, x, cy - 0.5f32,
+            String::as_str(&spd_s), rgba(0.92f32, 0.97f32, 1.0f32, 0.96f32)
+        );
+        x = x + spd_w + 16.0f32;
+    };
+
+    // Formatted sim time + Max Generation
+    let mut time_s = format_sim_time(st.sim_min);
+    String::push_str(&mut time_s, "  G");
+    let gen_s = fmt_i32(st.max_gen);
+    push_s(&mut time_s, &gen_s);
+    let time_w = measure_text(ctx, FONT_MONO_BOLD, 11.8f32, String::as_str(&time_s));
+    if(x + time_w < max_x) {
+        draw_text_baseline(
+            ctx, FONT_MONO_BOLD, 11.8f32, x, cy - 0.5f32,
+            String::as_str(&time_s), rgba(0.68f32, 0.84f32, 0.96f32, 0.92f32)
+        );
+        x = x + time_w + 16.0f32;
+    };
+
+    // Total Population
+    let mut pop_s = String::from_str("Pop ");
+    let pop_n = fmt_i32(st.pop);
+    push_s(&mut pop_s, &pop_n);
+    let pop_w = measure_text(ctx, FONT_MONO_BOLD, 11.8f32, String::as_str(&pop_s));
+    if(x + pop_w < max_x) {
+        draw_text_baseline(
+            ctx, FONT_MONO_BOLD, 11.8f32, x, cy - 0.5f32,
+            String::as_str(&pop_s), rgba(0.94f32, 0.98f32, 1.0f32, 0.96f32)
+        );
+        x = x + pop_w + 14.0f32;
+    };
+
+    // Diet spectrum dots (Plant / Mix / Meat) + Drifting Corpses (bone-pearl)
+    if(x + 190.0f32 < max_x) {
+        let spec_x0 = x;
+        let cols: [Color; 4] = [
+            rgba(0.24f32, 0.92f32, 0.56f32, 0.96f32),
+            rgba(1.00f32, 0.78f32, 0.24f32, 0.96f32),
+            rgba(1.00f32, 0.36f32, 0.38f32, 0.96f32),
+            rgba(0.82f32, 0.80f32, 0.68f32, 0.96f32)
+        ];
+        let vals: [i32; 4] = [st.herbs, st.omnis, st.carns, st.corpses];
+        for(0usize..4usize) {
+            i =>
+                circle(ctx, x + 4.0f32, top_bar.y + 20.0f32, 3.8f32, cols[i]);
+                let vs = fmt_i32(vals[i]);
+                let vw = measure_text(ctx, FONT_MONO_BOLD, 11.8f32, String::as_str(&vs));
+                draw_text_baseline(
+                    ctx, FONT_MONO_BOLD, 11.8f32, x + 11.0f32, cy - 0.5f32,
+                    String::as_str(&vs), rgba(0.85f32, 0.93f32, 0.99f32, 0.92f32)
+                );
+                x = x + max_f32(42.0f32, vw + 19.0f32);
+        };
+        let spec_r = Rect::new(spec_x0 - 4.0f32, top_bar.y + 4.0f32, x - spec_x0, 32.0f32);
+        set_tooltip_if_hovered(
+            st, spec_r,
+            "Population: Plant-eaters (green), Mixed (gold), Predators (coral), Corpses (pearl)"
+        );
+    };
+
+    // Live Solar Day/Night & Climate Era Status Chip (strictly clipped before btn_menu)
+    let env_mask = st.sim_flags & (SIM_FLAG_DAY_NIGHT | SIM_FLAG_CLIMATE);
+    if(env_mask != 0u32 and { x + 42.0f32 < max_x }) {
+        let has_dn = (env_mask & SIM_FLAG_DAY_NIGHT) != 0u32;
+        let has_cl = (env_mask & SIM_FLAG_CLIMATE) != 0u32;
+        let sun = clamp_f32(st.env_sun_cyc, 0.0f32, 1.0f32);
+        let clim = clamp_f32(st.env_climate_val, -1.0f32, 1.0f32);
+
+        let (dn_lbl, dn_r, dn_g, dn_b, dn_kind) = if(sun < 0.30f32) {
+            ("NIGHT", 0.46f32, 0.72f32, 1.00f32, 2i32)
+        } else if(sun < 0.55f32) {
+            ("DUSK", 1.00f32, 0.50f32, 0.36f32, 1i32)
+        } else {
+            ("DAY", 1.00f32, 0.84f32, 0.30f32, 0i32)
+        };
+
+        let (cl_lbl, cl_r, cl_g, cl_b, cl_kind) = if(clim > 0.35f32) {
+            ("BLOOM", 0.26f32, 0.94f32, 0.58f32, 1i32)
+        } else if(clim < -0.35f32) {
+            ("ICE AGE", 0.48f32, 0.92f32, 1.00f32, 2i32)
+        } else {
+            ("TEMP", 0.42f32, 0.78f32, 0.98f32, 0i32)
+        };
+
+        let dn_w = if(has_dn) { measure_text(ctx, FONT_MONO_BOLD, 9.6f32, dn_lbl) } else { 0.0f32 };
+        let sep_w = if(has_dn and { has_cl }) { measure_text(ctx, FONT_MONO_BOLD, 9.6f32, " · ") } else { 0.0f32 };
+        let cl_w = if(has_cl) { measure_text(ctx, FONT_MONO_BOLD, 9.6f32, cl_lbl) } else { 0.0f32 };
+        let text_w = dn_w + sep_w + cl_w;
+        let icon_pad = 19.0f32;
+        let want_w = icon_pad + text_w + 8.0f32;
+        let chip_w = min_f32(want_w, max_x - x);
+        let chip_r = Rect::new(x, top_bar.y + 8.0f32, chip_w, 24.0f32);
+        let chip_hov = pt_in(chip_r, st.mouse_x, st.mouse_y);
+
+        let (ar, ag, ab) = if(has_dn) { (dn_r, dn_g, dn_b) } else { (cl_r, cl_g, cl_b) };
+        let (br, bg, bb) = if(has_cl) { (cl_r, cl_g, cl_b) } else { (dn_r, dn_g, dn_b) };
+        let bg_a = if(chip_hov) { 0.24f32 } else { 0.16f32 };
+        let bd_a = if(chip_hov) { 0.92f32 } else { 0.72f32 };
+
+        fill_rrect_grad(
+            ctx, chip_r, 8.0f32,
+            chip_r.x, chip_r.y, rgba(ar, ag, ab, bg_a),
+            chip_r.x + chip_r.width, chip_r.y, rgba(br, bg, bb, bg_a)
+        );
+        stroke_rrect_grad(
+            ctx, chip_r, 8.0f32, 1.05f32,
+            chip_r.x, chip_r.y, rgba(ar, ag, ab, bd_a),
+            chip_r.x + chip_r.width, chip_r.y, rgba(br, bg, bb, bd_a)
+        );
+
+        let clip_r = Rect::new(
+            chip_r.x + 1.0f32, chip_r.y + 1.0f32,
+            max_f32(1.0f32, chip_r.width - 2.0f32), chip_r.height - 2.0f32
+        );
+        let guard = push_clip(ctx, clip_r);
+
+        let icx = chip_r.x + 10.5f32;
+        let icy = chip_r.y + chip_r.height * 0.5f32;
+        if(has_dn) {
+            let dcol = rgba(dn_r, dn_g, dn_b, 0.98f32);
+            if(dn_kind == 0i32) {
+                // DAY: sun disc + 8 rays
+                circle(ctx, icx, icy, 2.8f32, dcol);
+                for(0usize..8usize) {
+                    ri =>
+                        let (sa, ca) = hud_sin_cos((ri as f32) * (PI_F32 * 0.25f32));
+                        line(
+                            ctx,
+                            icx + ca * 4.1f32, icy + sa * 4.1f32,
+                            icx + ca * 5.6f32, icy + sa * 5.6f32,
+                            1.05f32, dcol
+                        );
+                };
+            } else if(dn_kind == 1i32) {
+                // DUSK: half-sun setting over horizon
+                let mut hemi: Vec<Vec2> = Vec::with_capacity(14usize);
+                for(0usize..13usize) {
+                    k =>
+                        let ang = PI_F32 + ((k as f32) / 12.0f32) * PI_F32;
+                        let (sa, ca) = hud_sin_cos(ang);
+                        Vec::push(&mut hemi, Vec2::new(icx + ca * 3.6f32, icy + 1.4f32 + sa * 3.6f32));
+                };
+                poly_fill(ctx, &hemi, dcol);
+                line(ctx, icx - 5.2f32, icy + 2.2f32, icx + 5.2f32, icy + 2.2f32, 1.2f32, dcol);
+            } else {
+                // NIGHT: crisp vector crescent moon
+                let mut moon: Vec<Vec2> = Vec::with_capacity(32usize);
+                for(0usize..16usize) {
+                    k =>
+                        let t = (k as f32) / 15.0f32;
+                        let ang = 0.697f32 + t * (4.970f32 - 0.697f32);
+                        let (sa, ca) = hud_sin_cos(ang);
+                        Vec::push(&mut moon, Vec2::new(icx + ca * 4.5f32, icy + sa * 4.5f32));
+                };
+                for(0usize..14usize) {
+                    k =>
+                        let t = (k as f32) / 13.0f32;
+                        let ang = 4.431f32 - t * (4.431f32 - 1.235f32);
+                        let (sa, ca) = hud_sin_cos(ang);
+                        Vec::push(&mut moon, Vec2::new(icx + 2.2f32 + ca * 3.8f32, icy - 0.7f32 + sa * 3.8f32));
+                };
+                poly_fill(ctx, &moon, dcol);
+            };
+        } else {
+            // Climate-only glyph
+            let ccol = rgba(cl_r, cl_g, cl_b, 0.98f32);
+            if(cl_kind == 2i32) {
+                let mut dia: Vec<Vec2> = Vec::with_capacity(4usize);
+                Vec::push(&mut dia, Vec2::new(icx, icy - 4.4f32));
+                Vec::push(&mut dia, Vec2::new(icx + 4.0f32, icy));
+                Vec::push(&mut dia, Vec2::new(icx, icy + 4.4f32));
+                Vec::push(&mut dia, Vec2::new(icx - 4.0f32, icy));
+                poly_fill(ctx, &dia, ccol);
+            } else if(cl_kind == 1i32) {
+                circle(ctx, icx, icy, 3.6f32, ccol);
+            } else {
+                bezier(
+                    ctx,
+                    Vec2::new(icx - 4.5f32, icy + 1.0f32),
+                    Vec2::new(icx - 1.5f32, icy - 3.0f32),
+                    Vec2::new(icx + 1.5f32, icy + 3.0f32),
+                    Vec2::new(icx + 4.5f32, icy - 1.0f32),
+                    1.35f32, ccol
+                );
+            };
+        };
+
+        let mut tx = chip_r.x + icon_pad;
+        let ty = chip_r.y + 15.3f32;
+        if(has_dn) {
+            draw_text_baseline(ctx, FONT_MONO_BOLD, 9.6f32, tx, ty, dn_lbl, rgba(dn_r, dn_g, dn_b, 0.98f32));
+            tx = tx + dn_w;
+        };
+        if(has_dn and { has_cl }) {
+            draw_text_baseline(ctx, FONT_MONO_BOLD, 9.6f32, tx, ty, " · ", rgba(0.74f32, 0.86f32, 0.96f32, 0.72f32));
+            tx = tx + sep_w;
+        };
+        if(has_cl) {
+            draw_text_baseline(ctx, FONT_MONO_BOLD, 9.6f32, tx, ty, cl_lbl, rgba(cl_r, cl_g, cl_b, 0.98f32));
+        };
+        pop_clip(ctx, guard);
+
+        let sun_pct = floor(sun * 100.0f32 + 0.5f32) as i32;
+        let clim_pct = if(clim >= 0.0f32) {
+            floor(clim * 100.0f32 + 0.5f32) as i32
+        } else {
+            0i32 - (floor((0.0f32 - clim) * 100.0f32 + 0.5f32) as i32)
+        };
+        let mut env_tip = String::new();
+        let sun_s = fmt_i32(sun_pct);
+        let cl_ps = fmt_signed_i32(clim_pct);
+        if(has_dn and { has_cl }) {
+            String::push_str(&mut env_tip, "Solar: ");
+            String::push_str(&mut env_tip, dn_lbl);
+            String::push_str(&mut env_tip, " (");
+            push_s(&mut env_tip, &sun_s);
+            String::push_str(&mut env_tip, "% intensity) · Climate: ");
+            String::push_str(&mut env_tip, cl_lbl);
+            String::push_str(&mut env_tip, " (");
+            push_s(&mut env_tip, &cl_ps);
+            String::push_str(&mut env_tip, "% modifier)");
+        } else if(has_dn) {
+            String::push_str(&mut env_tip, "Solar Cycle: ");
+            String::push_str(&mut env_tip, dn_lbl);
+            String::push_str(&mut env_tip, " (");
+            push_s(&mut env_tip, &sun_s);
+            String::push_str(&mut env_tip, "% sunlight intensity driving photosynthesis)");
+        } else {
+            String::push_str(&mut env_tip, "Climate Era: ");
+            String::push_str(&mut env_tip, cl_lbl);
+            String::push_str(&mut env_tip, " (");
+            push_s(&mut env_tip, &cl_ps);
+            String::push_str(&mut env_tip, "% modifier to ocean productivity & temp)");
+        };
+        set_tooltip_if_hovered(st, chip_r, String::as_str(&env_tip));
+    };
+
+    // 11 Right-Aligned Observatory Pills
+    let mx = st.mouse_x;
+    let my = st.mouse_y;
+    let btn_menu    = st.layout.btn_menu;
+    let btn_lab     = st.layout.btn_lab;
+    let btn_tree    = st.layout.btn_tree;
+    let btn_design  = st.layout.btn_design;
+    let btn_runs    = st.layout.btn_runs;
+    let btn_hall    = st.layout.btn_hall;
+    let btn_charts  = st.layout.btn_charts;
+    let btn_plast   = st.layout.btn_plast;
+    let btn_fullscr = st.layout.btn_fullscr;
+    let btn_help    = st.layout.btn_help;
+    let btn_hide    = st.layout.btn_hide;
+
+    draw_pill_btn_sized(ctx, btn_menu, "Menu", st.show_start_menu != 0i32, pt_in(btn_menu, mx, my), rgba(0.34f32, 0.92f32, 1.00f32, 1.0f32), 10.4f32);
+    draw_pill_btn_sized(ctx, btn_lab, "Lab [L]", st.show_lab != 0i32 and { st.min_lab == 0i32 }, pt_in(btn_lab, mx, my), rgba(0.24f32, 0.94f32, 0.68f32, 1.0f32), 10.4f32);
+    draw_pill_btn_sized(ctx, btn_tree, "Tree [Y]", st.show_tree != 0i32, pt_in(btn_tree, mx, my), rgba(0.98f32, 0.72f32, 0.24f32, 1.0f32), 10.4f32);
+    draw_pill_btn_sized(ctx, btn_design, "Design [B]", st.show_designer != 0i32, pt_in(btn_design, mx, my), rgba(0.86f32, 0.46f32, 1.00f32, 1.0f32), 10.2f32);
+    draw_pill_btn_sized(ctx, btn_runs, "Runs [O]", st.show_runs != 0i32, pt_in(btn_runs, mx, my), rgba(0.34f32, 0.86f32, 1.00f32, 1.0f32), 10.4f32);
+    draw_pill_btn_sized(ctx, btn_hall, "Fame", st.show_hall != 0i32 and { st.min_hall == 0i32 }, pt_in(btn_hall, mx, my), rgba(1.00f32, 0.80f32, 0.28f32, 1.0f32), 10.4f32);
+    draw_pill_btn_sized(ctx, btn_charts, "Charts", st.show_charts != 0i32 and { st.min_charts == 0i32 }, pt_in(btn_charts, mx, my), rgba(0.24f32, 0.84f32, 1.00f32, 1.0f32), 10.4f32);
+    draw_pill_btn_sized(ctx, btn_plast, if(st.plasticity != 0i32) { "Plast ON" } else { "Plast" }, st.plasticity != 0i32, pt_in(btn_plast, mx, my), rgba(0.76f32, 0.42f32, 1.00f32, 1.0f32), 10.2f32);
+    draw_pill_btn_sized(ctx, btn_fullscr, if(st.is_fullscreen != 0i32) { "Win" } else { "Full" }, st.is_fullscreen != 0i32, pt_in(btn_fullscr, mx, my), rgba(0.34f32, 0.88f32, 1.00f32, 1.0f32), 10.2f32);
+    draw_pill_btn_sized(ctx, btn_help, "Help [H]", st.show_help != 0i32, pt_in(btn_help, mx, my), rgba(1.00f32, 0.78f32, 0.26f32, 1.0f32), 10.2f32);
+    draw_pill_btn_sized(ctx, btn_hide, "Hide", false, pt_in(btn_hide, mx, my), rgba(0.50f32, 0.80f32, 1.00f32, 1.0f32), 10.2f32);
+
+    set_tooltip_if_hovered(st, btn_menu,    "Start & Scenario Setup Menu: Resume Run or New Ocean [Esc]");
+    set_tooltip_if_hovered(st, btn_lab,     "Ocean Lab: physics sliders, rules, world events & new scenario [L]");
+    set_tooltip_if_hovered(st, btn_tree,    "Tree of Life: cladogram, Muller flow, spindle & food web [Y]");
+    set_tooltip_if_hovered(st, btn_design,  "Creature Designer & SQLite Specimen Zoo [B]");
+    set_tooltip_if_hovered(st, btn_runs,    "Simulation Runs, Timeline Forks, Milestones & CSV Export [O]");
+    set_tooltip_if_hovered(st, btn_hall,    "Ocean Hall of Fame: live record holders (Oldest, Apex, Giant...)");
+    set_tooltip_if_hovered(st, btn_charts,  "Expand or toggle live Diet, Trait & Life-History Evolution charts [C]");
+    set_tooltip_if_hovered(st, btn_plast,   "Toggle lifetime Hebbian neural learning plasticity [P]");
+    set_tooltip_if_hovered(st, btn_fullscr, "Toggle native fullscreen mode [F11]");
+    set_tooltip_if_hovered(st, btn_help,    "Observatory controls & ecology field guide [H]");
+    set_tooltip_if_hovered(st, btn_hide,    "Pure Aquarium Mode — hide all UI panels [Tab]");
+}
+
+// ---------------------------------------------------------------- Bottom Interactive Dock
+
+fn draw_dock(ctx: &mut DrawCtx, st: &mut UiState) {
+    let dock = st.layout.dock;
+    draw_glass_panel_alpha(ctx, dock, 14.0f32, 0.84f32, glass_border_default());
+    let mx = st.mouse_x;
+    let my = st.mouse_y;
+
+    // Play / Pause button
+    let btn_play = st.layout.btn_play;
+    let hp = pt_in(btn_play, mx, my);
+    let play_bg_a = if(st.paused != 0i32) { 0.34f32 } else if(hp) { 0.24f32 } else { 0.14f32 };
+    fill_rrect(ctx, btn_play, 10.0f32, rgba(0.22f32, 0.84f32, 1.0f32, play_bg_a));
+    stroke_rrect(ctx, btn_play, 10.0f32, 1.2f32, rgba(0.34f32, 0.88f32, 1.0f32, 0.74f32));
+
+    let pcol = rgba(0.95f32, 0.99f32, 1.0f32, 0.96f32);
+    let px = btn_play.x + btn_play.width * 0.5f32;
+    let py = btn_play.y + btn_play.height * 0.5f32;
+    if(st.paused != 0i32) {
+        let mut tri: Vec<Vec2> = Vec::with_capacity(3usize);
+        Vec::push(&mut tri, Vec2::new(px - 4.5f32, py - 6.5f32));
+        Vec::push(&mut tri, Vec2::new(px + 6.5f32, py));
+        Vec::push(&mut tri, Vec2::new(px - 4.5f32, py + 6.5f32));
+        poly_fill(ctx, &tri, pcol);
+    } else {
+        fill_rrect(ctx, Rect::new(px - 5.5f32, py - 6.5f32, 3.6f32, 13.0f32), 0.8f32, pcol);
+        fill_rrect(ctx, Rect::new(px + 1.8f32, py - 6.5f32, 3.6f32, 13.0f32), 0.8f32, pcol);
+    };
+    set_tooltip_if_hovered(st, btn_play, if(st.paused != 0i32) { "Resume simulation [Space]" } else { "Pause simulation [Space]" });
+
+    // Continuous Speed Slider
+    let strack = st.layout.slider_track;
+    let sx0 = strack.x + 8.0f32;
+    let sx1 = strack.x + strack.width - 8.0f32;
+    let sy = strack.y + 21.0f32;
+    let sw = max_f32(10.0f32, sx1 - sx0);
+    let snorm = clamp_f32(st.speed_norm, 0.0f32, 1.0f32);
+    let knob_x = sx0 + snorm * sw;
+
+    let mut sbuf = String::from_str("SPEED ");
+    if(st.speed_target_x >= 10.0f32) {
+        let sn = fmt_i32(floor(st.speed_target_x + 0.5f32) as i32);
+        push_s(&mut sbuf, &sn);
+        String::push(&mut sbuf, 'x');
+    } else {
+        let sn = fmt_f2(st.speed_target_x);
+        push_s(&mut sbuf, &sn);
+        String::push(&mut sbuf, 'x');
+    };
+    draw_text_baseline(
+        ctx, FONT_MONO_BOLD, 10.0f32, sx0, strack.y + 11.0f32,
+        String::as_str(&sbuf), rgba(0.70f32, 0.88f32, 0.98f32, 0.92f32)
+    );
+
+    fill_rrect(ctx, Rect::new(sx0, sy - 2.3f32, sw, 4.6f32), 2.3f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.14f32));
+
+    let fill_w = max_f32(4.0f32, knob_x - sx0);
+    let mid_x = sx0 + sw * 0.6f32;
+    let c_cyan = rgba(0.22f32, 0.86f32, 1.00f32, 0.95f32);
+    let c_em   = rgba(0.34f32, 0.96f32, 0.66f32, 0.95f32);
+    let c_gold = rgba(1.00f32, 0.68f32, 0.22f32, 0.95f32);
+    if(knob_x <= mid_x) {
+        fill_rrect_grad(
+            ctx, Rect::new(sx0, sy - 2.3f32, fill_w, 4.6f32), 2.3f32,
+            sx0, sy, c_cyan, mid_x, sy, c_em
+        );
+    } else {
+        let g1 = push_clip(ctx, Rect::new(sx0, sy - 3.0f32, mid_x - sx0 + 1.0f32, 6.0f32));
+        fill_rrect_grad(ctx, Rect::new(sx0, sy - 2.3f32, fill_w, 4.6f32), 2.3f32, sx0, sy, c_cyan, mid_x, sy, c_em);
+        pop_clip(ctx, g1);
+        let g2 = push_clip(ctx, Rect::new(mid_x, sy - 3.0f32, max_f32(1.0f32, (sx0 + fill_w) - mid_x + 1.0f32), 6.0f32));
+        fill_rrect_grad(ctx, Rect::new(sx0, sy - 2.3f32, fill_w, 4.6f32), 2.3f32, mid_x, sy, c_em, sx1, sy, c_gold);
+        pop_clip(ctx, g2);
+    };
+
+    let knob_r = if(st.dragging_id == 0i32) { 6.6f32 } else { 5.5f32 };
+    circle(ctx, knob_x, sy, knob_r, rgba(0.96f32, 0.99f32, 1.0f32, 0.98f32));
+    ring(ctx, knob_x, sy, knob_r, 1.4f32, rgba(0.22f32, 0.82f32, 1.0f32, 0.95f32));
+    set_tooltip_if_hovered(st, strack, "Drag to smoothly dial simulation speed (0.25x - 4500x)");
+
+    // 4 Speed Preset Mini-Pills
+    let spd_lbls: [&str; 4] = ["1x", "10x", "100x", "MAX"];
+    let spd_tips: [&str; 4] = [
+        "Real-time 1x speed",
+        "Fast-forward 10x speed",
+        "Evolution warp 100x speed",
+        "Maximum GPU warp speed"
+    ];
+    let spd_act: [Bool; 4] = [
+        st.speed_target_x >= 0.8f32 and { st.speed_target_x <= 1.4f32 },
+        st.speed_target_x >= 8.0f32 and { st.speed_target_x <= 14.0f32 },
+        st.speed_target_x >= 80.0f32 and { st.speed_target_x <= 140.0f32 },
+        st.speed_target_x >= 1000.0f32
+    ];
+    for(0usize..4usize) {
+        i =>
+            let r = st.layout.btn_spd[i];
+            let acc = if(i == 3usize) { rgba(1.00f32, 0.68f32, 0.24f32, 1.0f32) } else { rgba(0.30f32, 0.88f32, 1.00f32, 1.0f32) };
+            draw_pill_btn_sized(ctx, r, spd_lbls[i], spd_act[i], pt_in(r, mx, my), acc, 9.2f32);
+            set_tooltip_if_hovered(st, r, spd_tips[i]);
+    };
+
+    // 8 Interactive Tools
+    let tnames: [&str; 8] = [
+        "1 Inspect", "2 Stir", "3 Algae", "4 Meat",
+        "5 Spawn", "6 Sculpt", "7 Mutate", "8 Grab"
+    ];
+    let ttips: [&str; 8] = [
+        "Inspect creatures, drag to pan camera, scroll to zoom [1]",
+        "Stir fluid currents with directional momentum [2]",
+        "Brush phytoplankton blooms onto the water [3]",
+        "Drop carrion meat biomass for scavengers & predators [4]",
+        "Spawn a living spore pod at cursor [5]",
+        "Sculpt terrain: LMB raise islands/reefs, RMB carve deep water [6]",
+        "Mutagen brush: induce rapid genetic mutations in nearby swimmers [7]",
+        "Grab & transplant a living swimmer across the ocean [8]"
+    ];
+    let tcol: [Color; 8] = [
+        rgba(0.26f32, 0.84f32, 1.00f32, 1.0f32),
+        rgba(0.36f32, 0.92f32, 0.96f32, 1.0f32),
+        rgba(0.24f32, 0.94f32, 0.56f32, 1.0f32),
+        rgba(1.00f32, 0.36f32, 0.40f32, 1.0f32),
+        rgba(0.82f32, 0.48f32, 1.00f32, 1.0f32),
+        rgba(0.98f32, 0.78f32, 0.34f32, 1.0f32),
+        rgba(0.96f32, 0.32f32, 0.96f32, 1.0f32),
+        rgba(1.00f32, 0.86f32, 0.28f32, 1.0f32)
+    ];
+    let tfont = if(st.layout.btn_tool[0].width < 64.0f32) { 9.6f32 } else { 10.6f32 };
+    for(0usize..8usize) {
+        i =>
+            let r = st.layout.btn_tool[i];
+            draw_pill_btn_sized(ctx, r, tnames[i], st.active_tool == ((i as i32) + 1i32), pt_in(r, mx, my), tcol[i], tfont);
+            set_tooltip_if_hovered(st, r, ttips[i]);
+    };
+
+    // 6 Overlays
+    let onames: [&str; 6] = ["Ocean", "Trophic", "Flow", "Algae", "Biomes", "Scent"];
+    let otips: [&str; 6] = [
+        "Natural bioluminescent ocean view [V]",
+        "Trophic diet overlay: green=plant, gold=mixed, coral=meat",
+        "Navier-Stokes fluid velocity & current streamlines",
+        "Phytoplankton & nutrient detritus heatmap",
+        "Regional Biomes & Temperature heatmap: Polar cold, Equatorial warm & Deep Trench",
+        "Chemical Scent & Pheromone trails: blood plumes, prey odors & kin signals"
+    ];
+    let ocol: [Color; 6] = [
+        rgba(0.28f32, 0.84f32, 1.00f32, 1.0f32),
+        rgba(1.00f32, 0.62f32, 0.32f32, 1.0f32),
+        rgba(0.34f32, 0.94f32, 0.96f32, 1.0f32),
+        rgba(0.24f32, 0.94f32, 0.56f32, 1.0f32),
+        rgba(0.92f32, 0.78f32, 0.36f32, 1.0f32),
+        rgba(0.72f32, 0.48f32, 1.00f32, 1.0f32)
+    ];
+    let ofont = if(st.layout.btn_ov[0].width < 50.0f32) { 9.4f32 } else { 10.4f32 };
+    for(0usize..6usize) {
+        i =>
+            let r = st.layout.btn_ov[i];
+            draw_pill_btn_sized(ctx, r, onames[i], st.overlay == (i as i32), pt_in(r, mx, my), ocol[i], ofont);
+            set_tooltip_if_hovered(st, r, otips[i]);
+    };
+
+    // Bookmark & Snapshot Time-Travel
+    let btn_f5  = st.layout.btn_f5;
+    let btn_f9  = st.layout.btn_f9;
+    let btn_f10 = st.layout.btn_f10;
+    draw_pill_btn_sized(ctx, btn_f5,  "Save*", false, pt_in(btn_f5, mx, my),  rgba(1.00f32, 0.82f32, 0.25f32, 1.0f32), 10.8f32);
+    draw_pill_btn_sized(ctx, btn_f9,  "<<",    false, pt_in(btn_f9, mx, my),  rgba(0.30f32, 0.86f32, 1.00f32, 1.0f32), 11.5f32);
+    draw_pill_btn_sized(ctx, btn_f10, ">>",    false, pt_in(btn_f10, mx, my), rgba(0.30f32, 0.86f32, 1.00f32, 1.0f32), 11.5f32);
+    set_tooltip_if_hovered(st, btn_f5,  "Save bookmarked SQLite world snapshot [F5]");
+    set_tooltip_if_hovered(st, btn_f9,  "Rewind to previous SQLite snapshot [F9]");
+    set_tooltip_if_hovered(st, btn_f10, "Step forward to next SQLite snapshot [F10]");
+}
+
+// ---------------------------------------------------------------- Live Evolution Charts & Niche Atlas
+
+fn draw_curve(
+    ctx: &mut DrawCtx, st: &UiState,
+    x: f32, y: f32, w: f32, h: f32,
+    field_idx: usize, max_val: f32, col: Color, fill_area: Bool
+) {
+    if(st.hist_count < 2i32) { () } else {
+        let n = st.hist_count as usize;
+        let denom_v = if(max_val < 0.0001f32) { 1.0f32 } else { max_val };
+        let inv_n = 1.0f32 / ((n - 1usize) as f32);
+        let mut pts: Vec<Vec2> = Vec::with_capacity(n);
+        for(0usize..n) {
+            i =>
+                let px = x + ((i as f32) * inv_n) * w;
+                let v = *Vec::index(&st.history, i * UI_HIST_STRIDE + field_idx);
+                let norm = clamp_f32(v / denom_v, 0.0f32, 1.0f32);
+                let py = y + h - norm * h;
+                Vec::push(&mut pts, Vec2::new(px, py));
+        };
+        if(fill_area) {
+            area_chart_grad(ctx, &pts, y + h, with_alpha(col, 0.24f32), with_alpha(col, 0.01f32));
+        };
+        polyline(ctx, &pts, 1.85f32, with_alpha(col, 0.96f32));
+    }
+}
+
+fn draw_life_curve(
+    ctx: &mut DrawCtx, st: &UiState,
+    x: f32, y: f32, w: f32, h: f32,
+    field_idx: usize, vmin: f32, vmax: f32, col: Color, fill_area: Bool
+) {
+    if(st.hist_life_count < 2i32) { () } else {
+        let n = st.hist_life_count as usize;
+        let span = if(vmax - vmin < 0.0001f32) { 1.0f32 } else { vmax - vmin };
+        let inv_n = 1.0f32 / ((n - 1usize) as f32);
+        let mut pts: Vec<Vec2> = Vec::with_capacity(n);
+        let mut last_px = x;
+        let mut last_py = y + h;
+        for(0usize..n) {
+            i =>
+                let px = x + ((i as f32) * inv_n) * w;
+                let v = *Vec::index(&st.history_life, i * 3usize + field_idx);
+                let norm = clamp_f32((v - vmin) / span, 0.0f32, 1.0f32);
+                let py = y + h - norm * h;
+                Vec::push(&mut pts, Vec2::new(px, py));
+                last_px = px;
+                last_py = py;
+        };
+        if(fill_area) {
+            area_chart_grad(ctx, &pts, y + h, with_alpha(col, 0.16f32), with_alpha(col, 0.01f32));
+        };
+        polyline(ctx, &pts, 1.85f32, with_alpha(col, 0.96f32));
+        circle(ctx, last_px, last_py, 2.5f32, with_alpha(col, 0.98f32));
+    }
+}
+
+fn draw_legend_chip_rtl(
+    ctx: &mut DrawCtx, rx: f32, cy: f32, text: &str, col: Color, font_sz: f32
+) -> f32 {
+    let tw = measure_text(ctx, FONT_MONO_BOLD, font_sz, text);
+    let pad_x = 4.5f32;
+    let cw = tw + pad_x * 2.0f32 + 7.5f32;
+    let ch = font_sz + 4.8f32;
+    let cx0 = rx - cw;
+    let cy0 = cy - ch * 0.5f32;
+
+    let r = Rect::new(cx0, cy0, cw, ch);
+    fill_rrect(ctx, r, 4.0f32, with_alpha(col, 0.15f32));
+    stroke_rrect(ctx, r, 4.0f32, 0.8f32, with_alpha(col, 0.55f32));
+    circle(ctx, cx0 + 5.2f32, cy, 2.1f32, with_alpha(col, 0.98f32));
+
+    let lh = text_line_height(ctx, FONT_MONO_BOLD, font_sz);
+    draw_text(ctx, FONT_MONO_BOLD, font_sz, cx0 + 9.8f32, cy - lh * 0.5f32, text, with_alpha(col, 0.98f32));
+    cx0 - 4.0f32
+}
+
+fn draw_niche_atlas(ctx: &mut DrawCtx, st: &mut UiState, tw: &TreeWorld, is_max: Bool) {
+    let ax_lbls: [&str; 3] = ["Diet × Long", "Size × Puberty", "Long × Mut"];
+    let ax_tips: [&str; 3] = [
+        "Plot Trophic Diet (0% Plant -> 100% Meat) vs Longevity Gene (1.1x -> 4.5x)",
+        "Plot Adult Body Size (0.35 -> 1.45) vs Genetic Puberty Gate (35% -> 95%)",
+        "Plot Longevity Gene (1.1x -> 4.5x) vs Global Mutability Gene (0.15x -> 3.5x)"
+    ];
+    let ax_fsz = if(is_max) { 10.6f32 } else { 9.6f32 };
+    for(0usize..3usize) {
+        i =>
+            let r = st.layout.btn_niche_axis[i];
+            let hov = pt_in(r, st.mouse_x, st.mouse_y);
+            draw_pill_btn_sized(
+                ctx, r, ax_lbls[i], st.niche_axes == (i as i32), hov,
+                rgba(0.965f32, 0.788f32, 0.341f32, 1.0f32), ax_fsz
+            );
+            set_tooltip_if_hovered(st, r, ax_tips[i]);
+    };
+
+    let cc = st.layout.charts_card;
+    let pad_x    = if(is_max) { 18.0f32 } else { 14.0f32 };
+    let pad_bot  = if(is_max) { 16.0f32 } else { 10.0f32 };
+    let top_y    = if(is_max) { cc.y + 40.0f32 } else { cc.y + 54.0f32 };
+    let y_tick_w = if(is_max) { 46.0f32 } else { 36.0f32 };
+    let x_tick_h = if(is_max) { 30.0f32 } else { 24.0f32 };
+
+    let px = cc.x + pad_x + y_tick_w;
+    let py = top_y;
+    let pw = cc.width - pad_x * 2.0f32 - y_tick_w;
+    let ph = (cc.y + cc.height - pad_bot - x_tick_h) - py;
+    if(pw < 60.0f32 or { ph < 50.0f32 }) { () } else {
+        let (x_name, y_name, x_t0, x_t1, x_t2, y_t0, y_t1, y_t2, q_bl, q_tl, q_br, q_tr, x_min, x_max, y_min, y_max) =
+            if(st.niche_axes == 1i32) {
+                (
+                    "ADULT SIZE (Body Scale)", "PUBERTY",
+                    "0.35", "0.90", "1.45",
+                    "35%", "65%", "95%",
+                    "Tiny Fast", "Tiny Late", "Giant Fast", "Giant Late",
+                    0.35f32, 1.45f32, 0.35f32, 0.95f32
+                )
+            } else if(st.niche_axes == 2i32) {
+                (
+                    "LONGEVITY GENE", "MUTABILITY",
+                    "1.1×", "2.8×", "4.5×",
+                    "0.15×", "1.8×", "3.5×",
+                    "Stable Fast", "Volatile Fast", "Stable Elders", "Volatile Elders",
+                    1.10f32, 4.50f32, 0.15f32, 3.50f32
+                )
+            } else {
+                (
+                    "DIET (Plant → Meat)", "LONGEVITY",
+                    "0%", "50%", "100%",
+                    "1.1×", "2.8×", "4.5×",
+                    "r-Grazers", "K-Grazers", "Ambushers", "Apex Titans",
+                    0.0f32, 1.0f32, 1.10f32, 4.50f32
+                )
+            };
+
+        let plot_r = Rect::new(px, py, pw, ph);
+        fill_rrect(ctx, plot_r, 7.0f32, rgba(0.01f32, 0.03f32, 0.06f32, 0.64f32));
+        stroke_rrect(ctx, plot_r, 7.0f32, 1.0f32, rgba(0.32f32, 0.72f32, 0.96f32, 0.18f32));
+
+        // 4x4 dark grid
+        let gcol = rgba(1.0f32, 1.0f32, 1.0f32, 0.055f32);
+        for(1usize..4usize) {
+            i =>
+                let frac = (i as f32) * 0.25f32;
+                let gx = px + pw * frac;
+                let gy = py + ph * frac;
+                line(ctx, gx, py + 2.0f32, gx, py + ph - 2.0f32, 0.7f32, gcol);
+                line(ctx, px + 2.0f32, gy, px + pw - 2.0f32, gy, 0.7f32, gcol);
+        };
+
+        // Dashed center quadrant guide lines
+        let qcol = rgba(0.45f32, 0.80f32, 1.00f32, 0.18f32);
+        line_dashed(ctx, px + pw * 0.5f32, py + 3.0f32, px + pw * 0.5f32, py + ph - 3.0f32, 0.95f32, 4.0f32, 4.0f32, 0.0f32, qcol);
+        line_dashed(ctx, px + 3.0f32, py + ph * 0.5f32, px + pw - 3.0f32, py + ph * 0.5f32, 0.95f32, 4.0f32, 4.0f32, 0.0f32, qcol);
+
+        // Ecological guild corner watermarks
+        let wm_fsz = if(is_max) { 12.0f32 } else { 9.4f32 };
+        let wm_col = rgba(0.64f32, 0.84f32, 0.98f32, 0.30f32);
+        let wm_pad = if(is_max) { 10.0f32 } else { 7.0f32 };
+        let wm_top_y = py + (if(is_max) { 18.0f32 } else { 14.0f32 });
+        let wm_bot_y = py + ph - (if(is_max) { 9.0f32 } else { 6.0f32 });
+        draw_text_baseline(ctx, FONT_ITALIC, wm_fsz, px + wm_pad, wm_top_y, q_tl, wm_col);
+        draw_text_right_baseline(ctx, FONT_ITALIC, wm_fsz, px + pw - wm_pad, wm_top_y, q_tr, wm_col);
+        draw_text_baseline(ctx, FONT_ITALIC, wm_fsz, px + wm_pad, wm_bot_y, q_bl, wm_col);
+        draw_text_right_baseline(ctx, FONT_ITALIC, wm_fsz, px + pw - wm_pad, wm_bot_y, q_br, wm_col);
+
+        // Live RGB scatterplot dots
+        let ndots = niche_dot_count(tw);
+        if(ndots > 0i32) {
+            let guard = push_clip(ctx, Rect::new(px + 1.0f32, py + 1.0f32, pw - 2.0f32, ph - 2.0f32));
+            let inv_xr = 1.0f32 / max_f32(0.000001f32, x_max - x_min);
+            let inv_yr = 1.0f32 / max_f32(0.000001f32, y_max - y_min);
+            let r_halo = if(is_max) { 5.6f32 } else { 3.6f32 };
+            let r_core = if(is_max) { 2.9f32 } else { 1.9f32 };
+            let inner_pad = if(is_max) { 6.0f32 } else { 4.0f32 };
+            let ipw = max_f32(10.0f32, pw - inner_pad * 2.0f32);
+            let iph = max_f32(10.0f32, ph - inner_pad * 2.0f32);
+
+            let mut di = 0i32;
+            while({ di < ndots }) {
+                match(get_niche_dot(tw, di)) {
+                    Some(d) =>
+                        let xv = if(st.niche_axes == 0i32) { d.diet }
+                                 else if(st.niche_axes == 1i32) { d.mass }
+                                 else { d.longevity };
+                        let yv = if(st.niche_axes == 0i32) { d.longevity }
+                                 else if(st.niche_axes == 1i32) { d.repro_mat }
+                                 else { d.mut_global };
+                        let tx = clamp_f32((xv - x_min) * inv_xr, 0.0f32, 1.0f32);
+                        let ty = clamp_f32((yv - y_min) * inv_yr, 0.0f32, 1.0f32);
+                        let dx = px + inner_pad + tx * ipw;
+                        let dy = py + inner_pad + (1.0f32 - ty) * iph;
+
+                        let dr = clamp_f32(d.r, 0.18f32, 1.0f32);
+                        let dg = clamp_f32(d.g, 0.18f32, 1.0f32);
+                        let db = clamp_f32(d.b, 0.18f32, 1.0f32);
+
+                        circle(ctx, dx, dy, r_halo, rgba(dr, dg, db, 0.24f32));
+                        let cr_c = min_f32(1.0f32, dr * 1.14f32 + 0.14f32);
+                        let cg_c = min_f32(1.0f32, dg * 1.14f32 + 0.14f32);
+                        let cb_c = min_f32(1.0f32, db * 1.14f32 + 0.14f32);
+                        circle(ctx, dx, dy, r_core, rgba(cr_c, cg_c, cb_c, 0.94f32)),
+                    None => ()
+                };
+                di = di + 1i32
+            };
+            pop_clip(ctx, guard);
+        } else {
+            let msg = "Sampling live swimmers for r-vs-K Niche Atlas...";
+            draw_text_centered(
+                ctx, FONT_ITALIC, if(is_max) { 12.0f32 } else { 10.2f32 },
+                px + pw * 0.5f32, py + ph * 0.50f32,
+                msg, rgba(0.58f32, 0.76f32, 0.88f32, 0.76f32)
+            );
+        };
+
+        // Y-axis numeric ticks
+        let tk_fsz = if(is_max) { 9.8f32 } else { 8.4f32 };
+        let tk_col = rgba(0.66f32, 0.82f32, 0.94f32, 0.82f32);
+        let y_ticks: [&str; 3] = [y_t0, y_t1, y_t2];
+        let y_pos: [f32; 3] = [py + ph - 2.0f32, py + ph * 0.5f32 + 3.0f32, py + 9.0f32];
+        for(0usize..3usize) {
+            i =>
+                draw_text_right_baseline(ctx, FONT_MONO, tk_fsz, px - 5.0f32, y_pos[i], y_ticks[i], tk_col);
+        };
+
+        // Rotated Y-axis title along far left margin in maximized mode
+        if(is_max) {
+            let yw = measure_text(ctx, FONT_BOLD, 10.2f32, y_name);
+            let yasc = text_ascent(ctx, FONT_BOLD, 10.2f32);
+            draw_text_rotated(
+                ctx, FONT_BOLD, 10.2f32,
+                cc.x + 13.0f32 - yasc, py + ph * 0.5f32 + yw * 0.5f32,
+                0.0f32 - (PI_F32 * 0.5f32),
+                y_name, rgba(0.74f32, 0.88f32, 0.98f32, 0.84f32)
+            );
+        };
+
+        // X-axis numeric ticks
+        let ty_lbl = py + ph + (if(is_max) { 12.0f32 } else { 10.0f32 });
+        draw_text_baseline(ctx, FONT_MONO, tk_fsz, px + 2.0f32, ty_lbl, x_t0, tk_col);
+        let mid_w = measure_text(ctx, FONT_MONO, tk_fsz, x_t1);
+        draw_text_baseline(ctx, FONT_MONO, tk_fsz, px + pw * 0.5f32 - mid_w * 0.5f32, ty_lbl, x_t1, tk_col);
+        draw_text_right_baseline(ctx, FONT_MONO, tk_fsz, px + pw - 2.0f32, ty_lbl, x_t2, tk_col);
+
+        // Centered X-axis title
+        let mut axis_footer = String::from_str(x_name);
+        if(not(is_max)) {
+            String::push_str(&mut axis_footer, "  vs  ");
+            String::push_str(&mut axis_footer, y_name);
+        };
+        let af_fsz = if(is_max) { 10.6f32 } else { 9.2f32 };
+        let af_w = measure_text(ctx, FONT_BOLD, af_fsz, String::as_str(&axis_footer));
+        draw_text_baseline(
+            ctx, FONT_BOLD, af_fsz,
+            px + (pw - af_w) * 0.5f32,
+            py + ph + (if(is_max) { 25.0f32 } else { 21.0f32 }),
+            String::as_str(&axis_footer),
+            rgba(0.78f32, 0.92f32, 1.00f32, 0.90f32)
+        );
+
+        set_tooltip_if_hovered(
+            st, plot_r,
+            "Live r-vs-K Ecological Niche Atlas: each glowing dot is a living swimmer colored by its species RGB"
+        );
+    }
+}
+
+fn draw_charts_card(ctx: &mut DrawCtx, st: &mut UiState, tw: &TreeWorld) {
+    if(st.show_charts == 0i32) { () }
+    else if(st.min_charts != 0i32) {
+        let mut plbl = String::from_str("Charts · Pop ");
+        if(st.pop >= 1000i32) {
+            let pk = fmt_f1((st.pop as f32) / 1000.0f32);
+            push_s(&mut plbl, &pk);
+            String::push(&mut plbl, 'k');
+        } else {
+            let pi = fmt_i32(st.pop);
+            push_s(&mut plbl, &pi);
+        };
+        draw_min_pill_tip(
+            ctx, st, st.layout.charts_card, String::as_str(&plbl),
+            rgba(0.24f32, 0.86f32, 1.00f32, 1.0f32),
+            "Click to expand live Evolution Trends & r-vs-K Niche Atlas"
+        );
+    } else {
+        let is_max = st.max_pane == 1i32;
+        if(is_max) {
+            fill_rrect(
+                ctx, Rect::new(0.0f32, 0.0f32, st.width as f32, st.height as f32),
+                0.0f32, rgba(0.01f32, 0.025f32, 0.055f32, 0.56f32)
+            );
+        };
+
+        let cc = st.layout.charts_card;
+        draw_glass_panel_alpha(
+            ctx, cc,
+            if(is_max) { 16.0f32 } else { 12.0f32 },
+            if(is_max) { 0.90f32 } else { 0.78f32 },
+            glass_border_default()
+        );
+
+        // Top Header Controls: [Trends] [Niche Atlas] + Min/Max buttons
+        let m_fsz = if(is_max) { 10.8f32 } else { 9.6f32 };
+        let bm0 = st.layout.btn_chart_mode[0];
+        let bm1 = st.layout.btn_chart_mode[1];
+        draw_pill_btn_sized(
+            ctx, bm0, "Trends", st.chart_mode == 0i32, pt_in(bm0, st.mouse_x, st.mouse_y),
+            rgba(0.24f32, 0.86f32, 1.00f32, 1.0f32), m_fsz
+        );
+        draw_pill_btn_sized(
+            ctx, bm1, "Niche Atlas", st.chart_mode == 1i32, pt_in(bm1, st.mouse_x, st.mouse_y),
+            rgba(0.965f32, 0.788f32, 0.341f32, 1.0f32), m_fsz
+        );
+        set_tooltip_if_hovered(st, bm0, "Time-series evolution curves: Diet Spectrum, Traits & Life-History");
+        set_tooltip_if_hovered(st, bm1, "Live r-vs-K Ecological Niche Scatterplot of living swimmers");
+
+        draw_pane_ctrl_tip(ctx, st, st.layout.btn_charts_min, 0i32, "Minimize Charts to compact corner pill");
+        draw_pane_ctrl_tip(
+            ctx, st, st.layout.btn_charts_max,
+            if(is_max) { 2i32 } else { 1i32 },
+            if(is_max) { "Restore Charts to corner card" } else { "Expand Charts to full analytical viewport" }
+        );
+
+        // Header status badge
+        let mut hdr_badge = String::new();
+        if(st.chart_mode == 1i32) {
+            let nd = fmt_i32(niche_dot_count(tw));
+            push_s(&mut hdr_badge, &nd);
+            String::push_str(&mut hdr_badge, " live pts");
+        } else {
+            String::push_str(&mut hdr_badge, "Run #");
+            let r_s = fmt_i64(st.db_run_id);
+            let s_s = fmt_i64(st.db_snap_id);
+            let c_s = fmt_i32(st.db_snap_count);
+            push_s(&mut hdr_badge, &r_s);
+            String::push_str(&mut hdr_badge, " · S ");
+            push_s(&mut hdr_badge, &s_s);
+            String::push(&mut hdr_badge, '/');
+            push_s(&mut hdr_badge, &c_s);
+        };
+        let b_fsz = if(is_max) { 10.4f32 } else { 9.0f32 };
+        let bw = measure_text(ctx, FONT_MONO, b_fsz, String::as_str(&hdr_badge));
+        let lbl_rx = st.layout.btn_charts_min.x - 8.0f32;
+        let left_lim = if(st.chart_mode == 1i32 and { is_max }) {
+            st.layout.btn_niche_axis[2].x + st.layout.btn_niche_axis[2].width + 10.0f32
+        } else {
+            bm1.x + bm1.width + 8.0f32
+        };
+        if(lbl_rx - bw > left_lim) {
+            let bcol = if(st.chart_mode == 1i32) {
+                rgba(0.965f32, 0.84f32, 0.44f32, 0.90f32)
+            } else {
+                rgba(0.56f32, 0.76f32, 0.88f32, 0.84f32)
+            };
+            draw_text_right_baseline(
+                ctx, FONT_MONO, b_fsz, lbl_rx,
+                cc.y + (if(is_max) { 22.0f32 } else { 19.5f32 }),
+                String::as_str(&hdr_badge), bcol
+            );
+        };
+
+        if(st.chart_mode == 1i32) {
+            draw_niche_atlas(ctx, st, tw, is_max);
+        } else {
+            let pad_x   = if(is_max) { 18.0f32 } else { 14.0f32 };
+            let pad_top = if(is_max) { 38.0f32 } else { 30.0f32 };
+            let pad_bot = if(is_max) { 14.0f32 } else { 10.0f32 };
+            let hdr_h   = if(is_max) { 21.0f32 } else { 16.0f32 };
+            let sec_gap = if(is_max) { 10.0f32 } else { 6.0f32 };
+
+            let x = cc.x + pad_x;
+            let y = cc.y + pad_top;
+            let w = cc.width - pad_x * 2.0f32;
+            let plots_total = cc.height - pad_top - pad_bot - hdr_h * 3.0f32 - sec_gap * 2.0f32;
+            let ph = max_f32(40.0f32, plots_total / 3.0f32);
+            let grid_n = if(is_max) { 4usize } else { 3usize };
+            let gcol = rgba(1.0f32, 1.0f32, 1.0f32, 0.07f32);
+
+            // ---- PLOT 1: DIET SPECTRUM ----
+            draw_text_baseline(
+                ctx, FONT_BOLD, if(is_max) { 12.2f32 } else { 10.2f32 },
+                x, y + (if(is_max) { 12.0f32 } else { 10.0f32 }),
+                if(is_max) { "DIET SPECTRUM & LOTKA-VOLTERRA DYNAMICS (Plant / Mix / Meat)" }
+                else { "DIET SPECTRUM (Plant / Mix / Meat)" },
+                rgba(0.72f32, 0.88f32, 0.98f32, 0.96f32)
+            );
+            let p1y = y + hdr_h;
+            let p1h = ph;
+            fill_rrect(ctx, Rect::new(x, p1y, w, p1h), 6.0f32, rgba(0.01f32, 0.03f32, 0.06f32, 0.54f32));
+            for(1usize..grid_n) {
+                i =>
+                    let gy = p1y + p1h * ((i as f32) / (grid_n as f32));
+                    line(ctx, x + 2.0f32, gy, x + w - 2.0f32, gy, 0.7f32, gcol);
+            };
+
+            let mut max_pop = 600.0f32;
+            let hn = if(st.hist_count > 0i32) { st.hist_count as usize } else { 0usize };
+            for(0usize..hn) {
+                i =>
+                    for(1usize..4usize) {
+                        k =>
+                            let v = *Vec::index(&st.history, i * UI_HIST_STRIDE + k);
+                            if(v > max_pop) { max_pop = v; };
+                    };
+            };
+            max_pop = max_pop * 1.12f32;
+            if(st.hist_count >= 2i32) {
+                draw_curve(ctx, st, x + 2.0f32, p1y + 4.0f32, w - 4.0f32, p1h - 6.0f32, 1usize, max_pop, rgba(0.24f32, 0.94f32, 0.56f32, 1.0f32), true);
+                draw_curve(ctx, st, x + 2.0f32, p1y + 4.0f32, w - 4.0f32, p1h - 6.0f32, 2usize, max_pop, rgba(1.00f32, 0.78f32, 0.24f32, 1.0f32), true);
+                draw_curve(ctx, st, x + 2.0f32, p1y + 4.0f32, w - 4.0f32, p1h - 6.0f32, 3usize, max_pop, rgba(1.00f32, 0.36f32, 0.38f32, 1.0f32), true);
+                if(is_max) {
+                    let ylbl1 = fmt_i32(floor(max_pop + 0.5f32) as i32);
+                    let ylbl2 = fmt_i32(floor(max_pop * 0.5f32 + 0.5f32) as i32);
+                    let lcol = rgba(0.62f32, 0.80f32, 0.92f32, 0.76f32);
+                    draw_text_baseline(ctx, FONT_MONO, 9.6f32, x + 6.0f32, p1y + 13.0f32, String::as_str(&ylbl1), lcol);
+                    draw_text_baseline(ctx, FONT_MONO, 9.6f32, x + 6.0f32, p1y + p1h * 0.5f32 + 4.0f32, String::as_str(&ylbl2), lcol);
+                };
+            } else {
+                draw_text_baseline(
+                    ctx, FONT_ITALIC, 10.4f32, x + 12.0f32, p1y + p1h * 0.54f32,
+                    "Collecting live census history (SQLite auto-logged)...",
+                    rgba(0.55f32, 0.72f32, 0.85f32, 0.72f32)
+                );
+            };
+
+            // ---- PLOT 2: TRAIT EVOLUTION ----
+            let t2y = p1y + p1h + sec_gap;
+            draw_text_baseline(
+                ctx, FONT_BOLD, if(is_max) { 12.6f32 } else { 10.4f32 },
+                x, t2y + (if(is_max) { 13.0f32 } else { 11.0f32 }),
+                if(is_max) { "TRAIT EVOLUTION (Armor / Jaws / Venom)" } else { "TRAIT EVOLUTION" },
+                rgba(0.72f32, 0.88f32, 0.98f32, 0.96f32)
+            );
+
+            let mut tleg = String::from_str("Arm ");
+            let arm_s = fmt_i32(floor(st.avg_arm * 100.0f32 + 0.5f32) as i32);
+            let jaw_s = fmt_i32(floor(st.avg_jaw * 100.0f32 + 0.5f32) as i32);
+            let tox_s = fmt_i32(floor(st.avg_tox * 100.0f32 + 0.5f32) as i32);
+            push_s(&mut tleg, &arm_s);
+            String::push_str(&mut tleg, "%  Jaw ");
+            push_s(&mut tleg, &jaw_s);
+            String::push_str(&mut tleg, "%  Tox ");
+            push_s(&mut tleg, &tox_s);
+            String::push(&mut tleg, '%');
+            draw_text_right_baseline(
+                ctx, FONT_MONO, if(is_max) { 10.6f32 } else { 9.4f32 },
+                x + w, t2y + (if(is_max) { 13.0f32 } else { 11.0f32 }),
+                String::as_str(&tleg), rgba(0.74f32, 0.86f32, 0.96f32, 0.88f32)
+            );
+
+            let p2y = t2y + hdr_h;
+            let p2h = ph;
+            fill_rrect(ctx, Rect::new(x, p2y, w, p2h), 6.0f32, rgba(0.01f32, 0.03f32, 0.06f32, 0.54f32));
+            for(1usize..grid_n) {
+                i =>
+                    let gy = p2y + p2h * ((i as f32) / (grid_n as f32));
+                    line(ctx, x + 2.0f32, gy, x + w - 2.0f32, gy, 0.7f32, gcol);
+            };
+            if(st.hist_count >= 2i32) {
+                draw_curve(ctx, st, x + 2.0f32, p2y + 4.0f32, w - 4.0f32, p2h - 6.0f32, 4usize, 1.0f32, rgba(0.72f32, 0.84f32, 0.96f32, 1.0f32), false);
+                draw_curve(ctx, st, x + 2.0f32, p2y + 4.0f32, w - 4.0f32, p2h - 6.0f32, 5usize, 1.0f32, rgba(1.00f32, 0.38f32, 0.42f32, 1.0f32), false);
+                draw_curve(ctx, st, x + 2.0f32, p2y + 4.0f32, w - 4.0f32, p2h - 6.0f32, 6usize, 1.0f32, rgba(0.76f32, 0.44f32, 1.00f32, 1.0f32), false);
+                if(is_max) {
+                    let lcol = rgba(0.62f32, 0.80f32, 0.92f32, 0.76f32);
+                    draw_text_baseline(ctx, FONT_MONO, 9.6f32, x + 6.0f32, p2y + 13.0f32, "100%", lcol);
+                    draw_text_baseline(ctx, FONT_MONO, 9.6f32, x + 6.0f32, p2y + p2h * 0.5f32 + 4.0f32, "50%", lcol);
+                };
+            };
+
+            // ---- PLOT 3: LIFE-HISTORY & EVOLVABILITY ----
+            let t3y = p2y + p2h + sec_gap;
+            let chip_cy = t3y + hdr_h * 0.5f32 - 1.0f32;
+            draw_text_baseline(
+                ctx, FONT_BOLD, if(is_max) { 12.6f32 } else { 10.4f32 },
+                x, t3y + (if(is_max) { 13.0f32 } else { 11.0f32 }),
+                if(is_max) { "LIFE-HISTORY & EVOLVABILITY (Longevity / Puberty / Mutability)" } else { "LIFE-HISTORY & EVO" },
+                rgba(0.965f32, 0.788f32, 0.341f32, 0.96f32)
+            );
+
+            let (c_long, c_pub, c_mut) = if(st.hist_life_count > 0i32) {
+                let base = ((st.hist_life_count - 1i32) as usize) * 3usize;
+                let v0 = *Vec::index(&st.history_life, base + 0usize);
+                let v1 = *Vec::index(&st.history_life, base + 1usize);
+                let v2 = *Vec::index(&st.history_life, base + 2usize);
+                let mut s0 = String::from_str("Long ");
+                let f0 = fmt_f1(v0);
+                push_s(&mut s0, &f0);
+                String::push_str(&mut s0, "×");
+
+                let mut s1 = String::from_str("Pub ");
+                let f1 = fmt_i32(floor(v1 * 100.0f32 + 0.5f32) as i32);
+                push_s(&mut s1, &f1);
+                String::push(&mut s1, '%');
+
+                let mut s2 = String::from_str("Mut ");
+                let f2 = fmt_f2(v2);
+                push_s(&mut s2, &f2);
+                String::push_str(&mut s2, "×");
+                (s0, s1, s2)
+            } else {
+                (String::from_str("Long --"), String::from_str("Pub --"), String::from_str("Mut --"))
+            };
+
+            let chip_fsz = if(is_max) { 10.2f32 } else { 8.6f32 };
+            let mut chip_rx = x + w;
+            chip_rx = draw_legend_chip_rtl(ctx, chip_rx, chip_cy, String::as_str(&c_mut),  rgba(0.784f32, 0.486f32, 1.000f32, 1.0f32), chip_fsz);
+            chip_rx = draw_legend_chip_rtl(ctx, chip_rx, chip_cy, String::as_str(&c_pub),  rgba(0.239f32, 0.898f32, 0.627f32, 1.0f32), chip_fsz);
+            let _   = draw_legend_chip_rtl(ctx, chip_rx, chip_cy, String::as_str(&c_long), rgba(0.965f32, 0.788f32, 0.341f32, 1.0f32), chip_fsz);
+
+            let p3y = t3y + hdr_h;
+            let p3h = max_f32(40.0f32, cc.y + cc.height - p3y - pad_bot);
+            let p3_rect = Rect::new(x, p3y, w, p3h);
+            fill_rrect(ctx, p3_rect, 6.0f32, rgba(0.01f32, 0.03f32, 0.06f32, 0.54f32));
+            for(1usize..grid_n) {
+                i =>
+                    let gy = p3y + p3h * ((i as f32) / (grid_n as f32));
+                    line(ctx, x + 2.0f32, gy, x + w - 2.0f32, gy, 0.7f32, gcol);
+            };
+            if(st.hist_life_count >= 2i32) {
+                draw_life_curve(ctx, st, x + 2.0f32, p3y + 4.0f32, w - 4.0f32, p3h - 6.0f32, 0usize, 1.10f32, 4.50f32, rgba(0.965f32, 0.788f32, 0.341f32, 1.0f32), true);
+                draw_life_curve(ctx, st, x + 2.0f32, p3y + 4.0f32, w - 4.0f32, p3h - 6.0f32, 1usize, 0.35f32, 0.95f32, rgba(0.239f32, 0.898f32, 0.627f32, 1.0f32), false);
+                draw_life_curve(ctx, st, x + 2.0f32, p3y + 4.0f32, w - 4.0f32, p3h - 6.0f32, 2usize, 0.15f32, 3.50f32, rgba(0.784f32, 0.486f32, 1.000f32, 1.0f32), false);
+                if(is_max) {
+                    let lcol = rgba(0.62f32, 0.80f32, 0.92f32, 0.76f32);
+                    draw_text_baseline(ctx, FONT_MONO, 9.4f32, x + 6.0f32, p3y + 13.0f32, "4.5× | 95% | 3.5×", lcol);
+                    draw_text_baseline(ctx, FONT_MONO, 9.4f32, x + 6.0f32, p3y + p3h - 5.0f32, "1.1× | 35% | 0.15×", lcol);
+                };
+            } else {
+                draw_text_baseline(
+                    ctx, FONT_ITALIC, 10.2f32, x + 12.0f32, p3y + p3h * 0.54f32,
+                    "Collecting life-history & evolvability telemetry...",
+                    rgba(0.55f32, 0.72f32, 0.85f32, 0.72f32)
+                );
+            };
+            set_tooltip_if_hovered(
+                st, p3_rect,
+                "Population averages: Longevity (gold 1.1-4.5x), Puberty Gate (emerald 35-95%), Mutability (violet 0.15-3.5x)"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Ocean Radar Minimap
+
+fn draw_minimap_card(ctx: &mut DrawCtx, st: &mut UiState) {
+    if(st.show_minimap == 0i32) { () }
+    else if(st.min_minimap != 0i32) {
+        draw_min_pill_tip(
+            ctx, st, st.layout.minimap_card, "Ocean Radar",
+            rgba(0.34f32, 0.90f32, 1.00f32, 1.0f32),
+            "Click to expand Ocean Radar minimap"
+        );
+    } else {
+        let mc = st.layout.minimap_card;
+        draw_glass_panel_alpha(ctx, mc, 12.0f32, 0.82f32, glass_border_default());
+
+        let hx = mc.x + 10.0f32;
+        let hy = mc.y + 16.0f32;
+        draw_text_baseline(ctx, FONT_BOLD, 10.0f32, hx, hy, "OCEAN RADAR", rgba(0.34f32, 0.90f32, 1.0f32, 0.96f32));
+
+        let zval = if(st.cam_zoom > 0.01f32) { st.cam_zoom } else { 1.0f32 };
+        let mut zbuf = fmt_f1(zval);
+        String::push(&mut zbuf, 'x');
+        draw_text_right_baseline(
+            ctx, FONT_MONO, 9.4f32, st.layout.btn_minimap_min.x - 6.0f32, hy,
+            String::as_str(&zbuf), rgba(0.68f32, 0.84f32, 0.95f32, 0.86f32)
+        );
+        draw_pane_ctrl_tip(ctx, st, st.layout.btn_minimap_min, 0i32, "Minimize Ocean Radar to compact pill");
+
+        let img = st.layout.minimap_img;
+        let guard = push_clip(ctx, img);
+
+        if(st.minimap_ready != 0i32) {
+            blit_argb_rrect(ctx, &st.minimap_px, MINIMAP_W as i32, MINIMAP_H as i32, img, 5.0f32);
+        } else {
+            fill_rrect(ctx, img, 5.0f32, rgba(0.02f32, 0.08f32, 0.14f32, 0.92f32));
+            let gcol = rgba(0.30f32, 0.78f32, 0.96f32, 0.16f32);
+            for(1usize..4usize) {
+                gx =>
+                    let lx = img.x + img.width * ((gx as f32) * 0.25f32);
+                    line(ctx, lx, img.y, lx, img.y + img.height, 0.6f32, gcol);
+            };
+            for(1usize..3usize) {
+                gy =>
+                    let ly = img.y + img.height * ((gy as f32) / 3.0f32);
+                    line(ctx, img.x, ly, img.x + img.width, ly, 0.6f32, gcol);
+            };
+        };
+
+        // Wrapped toroidal camera viewport rectangle
+        let du = clamp_f32(st.view_du, 0.025f32, 1.0f32);
+        let dv = clamp_f32(st.view_dv, 0.025f32, 1.0f32);
+        let cu = wrap01(st.cam_u);
+        let cv = wrap01(st.cam_v);
+        let u0 = wrap01(cu - du * 0.5f32);
+        let v0 = wrap01(cv - dv * 0.5f32);
+
+        for(0usize..2usize) {
+            ox_i =>
+                let ox = (ox_i as f32) - 1.0f32;
+                for(0usize..2usize) {
+                    oy_i =>
+                        let oy = (oy_i as f32) - 1.0f32;
+                        let rx = img.x + (u0 + ox) * img.width;
+                        let ry = img.y + (v0 + oy) * img.height;
+                        let rw = du * img.width;
+                        let rh = dv * img.height;
+                        if(rx + rw >= img.x and { rx <= img.x + img.width }
+                            and { ry + rh >= img.y } and { ry <= img.y + img.height }) {
+                            let vr = Rect::new(rx, ry, rw, rh);
+                            fill_rrect(ctx, vr, 0.0f32, rgba(0.30f32, 0.92f32, 1.0f32, 0.14f32));
+                            stroke_rrect(ctx, vr, 0.0f32, 1.35f32, rgba(0.84f32, 0.98f32, 1.0f32, 0.94f32));
+                        };
+                };
+        };
+
+        // Camera center reticle dot
+        circle(ctx, img.x + cu * img.width, img.y + cv * img.height, 2.0f32, rgba(1.0f32, 0.86f32, 0.32f32, 0.95f32));
+        pop_clip(ctx, guard);
+
+        let hov = pt_in(img, st.mouse_x, st.mouse_y);
+        stroke_rrect(ctx, img, 5.0f32, 1.1f32, rgba(0.36f32, 0.88f32, 1.0f32, if(hov) { 0.78f32 } else { 0.40f32 }));
+        set_tooltip_if_hovered(st, img, "Click or drag Ocean Radar to jump camera anywhere");
+    }
+}
+
+// ---------------------------------------------------------------- Top-5 Living Species Leaderboard
+
+fn draw_leaders_card(ctx: &mut DrawCtx, st: &mut UiState, tw: &TreeWorld) {
+    if(st.show_leaders == 0i32) { () } else {
+        let live_sp = tree_living_count(tw);
+        if(st.min_leaders != 0i32) {
+            let mut plbl = String::from_str("Top Species (");
+            let ls = fmt_i32(live_sp);
+            push_s(&mut plbl, &ls);
+            String::push(&mut plbl, ')');
+            draw_min_pill_tip(
+                ctx, st, st.layout.leaders_card, String::as_str(&plbl),
+                rgba(1.00f32, 0.78f32, 0.28f32, 1.0f32),
+                "Click to expand Top-5 Living Species Leaderboard"
+            );
+        } else {
+            let lc = st.layout.leaders_card;
+            draw_glass_panel_alpha(ctx, lc, 12.0f32, 0.82f32, glass_border_default());
+
+            let hx = lc.x + 10.0f32;
+            let hy = lc.y + 17.0f32;
+            draw_text_baseline(ctx, FONT_BOLD, 10.4f32, hx, hy, "TOP SPECIES", rgba(1.00f32, 0.78f32, 0.28f32, 0.96f32));
+
+            let mut lbuf = fmt_i32(live_sp);
+            String::push_str(&mut lbuf, " live");
+            draw_text_right_baseline(
+                ctx, FONT_MONO, 9.4f32, st.layout.btn_leaders_min.x - 6.0f32, hy,
+                String::as_str(&lbuf), rgba(0.66f32, 0.84f32, 0.96f32, 0.86f32)
+            );
+            draw_pane_ctrl_tip(ctx, st, st.layout.btn_leaders_min, 0i32, "Minimize Top Species to compact pill");
+
+            let top_idx = tree_top_living(tw, 5i32);
+            st.leader_clade_ids = [0i32; 5];
+
+            let n_raw = Vec::len(&top_idx);
+            let n_lim = if(n_raw < 5usize) { n_raw } else { 5usize };
+            let mut clades: Vec<CladeInfo> = Vec::with_capacity(n_lim);
+            let mut max_pop = 1i32;
+            for(0usize..n_lim) {
+                i =>
+                    match(get_clade(tw, *Vec::index(&top_idx, i))) {
+                        Some(c) =>
+                            if(c.live_pop > max_pop) { max_pop = c.live_pop; };
+                            Vec::push(&mut clades, c),
+                        None => ()
+                    };
+            };
+
+            let n = Vec::len(&clades);
+            if(n == 0usize) {
+                draw_text_baseline(
+                    ctx, FONT_ITALIC, 10.8f32, hx + 8.0f32, lc.y + 82.0f32,
+                    "Awaiting living clades...", rgba(0.60f32, 0.76f32, 0.88f32, 0.75f32)
+                );
+            } else {
+                let mx = st.mouse_x;
+                let my = st.mouse_y;
+                for(0usize..n) {
+                    i =>
+                        let c = Vec::index(&clades, i);
+                        st.leader_clade_ids[i] = c.id;
+                        let row = st.layout.leader_row[i];
+                        let hov = pt_in(row, mx, my);
+                        let hil = st.highlight_clade_id > 0i32 and { st.highlight_clade_id == c.id };
+
+                        if(hil) {
+                            fill_rrect(ctx, row, 5.0f32, rgba(1.00f32, 0.78f32, 0.26f32, 0.22f32));
+                            stroke_rrect(ctx, row, 5.0f32, 1.0f32, rgba(1.00f32, 0.80f32, 0.30f32, 0.78f32));
+                        } else if(hov) {
+                            fill_rrect(ctx, row, 5.0f32, rgba(0.34f32, 0.86f32, 1.00f32, 0.16f32));
+                            stroke_rrect(ctx, row, 5.0f32, 0.9f32, rgba(0.44f32, 0.90f32, 1.00f32, 0.55f32));
+                        } else {
+                            fill_rrect(ctx, row, 5.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.03f32));
+                        };
+
+                        // Miniature modular body thumbnail
+                        draw_modular_body_animated(
+                            ctx, &c.cur_body,
+                            row.x + 14.0f32, row.y + row.height * 0.5f32, 17.0f32,
+                            rgba(c.cur_r, c.cur_g, c.cur_b, 0.96f32), c.cur_diet, 0.0f32
+                        );
+
+                        // Diet color accent
+                        let dr = 0.24f32 + c.cur_diet * 0.76f32;
+                        let dg = if(c.cur_diet < 0.5f32) {
+                            0.94f32 - c.cur_diet * 0.32f32
+                        } else {
+                            0.78f32 - (c.cur_diet - 0.5f32) * 0.84f32
+                        };
+                        let db = if(c.cur_diet < 0.5f32) {
+                            0.56f32 - c.cur_diet * 0.64f32
+                        } else {
+                            0.24f32 + (c.cur_diet - 0.5f32) * 0.28f32
+                        };
+                        let dcol = rgba(dr, dg, db, 0.96f32);
+
+                        // Population count (right-aligned)
+                        let pbuf = fmt_i32(c.live_pop);
+                        let pw = measure_text(ctx, FONT_MONO_BOLD, 9.8f32, String::as_str(&pbuf));
+                        let px_r = row.x + row.width - 6.0f32;
+                        draw_text_right_baseline(ctx, FONT_MONO_BOLD, 9.8f32, px_r, row.y + 12.2f32, String::as_str(&pbuf), dcol);
+
+                        // Latin species name clipped cleanly left of population count
+                        let tx = row.x + 28.0f32;
+                        let name_w = max_f32(16.0f32, (px_r - pw - 5.0f32) - tx);
+                        let nclip = push_clip(ctx, Rect::new(tx - 1.0f32, row.y, name_w + 2.0f32, row.height));
+                        let name_str = if(str_len(&c.sci_name) > 0usize) { String::as_str(&c.sci_name) } else { "Clade" };
+                        draw_text_baseline(
+                            ctx, FONT_ITALIC, 10.2f32, tx, row.y + 12.2f32, name_str,
+                            rgba(0.90f32, 0.96f32, 1.0f32, if(hov or { hil }) { 0.98f32 } else { 0.90f32 })
+                        );
+                        pop_clip(ctx, nclip);
+
+                        // Mini live population bar
+                        let bar_w = row.width - 34.0f32;
+                        let frac = clamp_f32((c.live_pop as f32) / (max_pop as f32), 0.05f32, 1.0f32);
+                        fill_rrect(ctx, Rect::new(tx, row.y + 16.5f32, bar_w, 2.8f32), 1.4f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.08f32));
+                        fill_rrect(ctx, Rect::new(tx, row.y + 16.5f32, bar_w * frac, 2.8f32), 1.4f32, rgba(dr, dg, db, 0.88f32));
+
+                        set_tooltip_if_hovered(st, row, "Click to locate species in ocean & highlight its territory");
+                };
+            };
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Ocean Hall of Fame Card
+
+fn draw_hall_card(ctx: &mut DrawCtx, st: &mut UiState, tw: &TreeWorld) {
+    if(st.show_hall == 0i32) { () }
+    else if(st.min_hall != 0i32) {
+        draw_min_pill_tip(
+            ctx, st, st.layout.hall_card, "Hall of Fame",
+            rgba(1.00f32, 0.80f32, 0.30f32, 1.0f32),
+            "Click to expand Ocean Hall of Fame record holders"
+        );
+    } else {
+        let hc = st.layout.hall_card;
+        draw_glass_panel_alpha(ctx, hc, 12.0f32, 0.82f32, glass_border_default());
+
+        draw_text_baseline(
+            ctx, FONT_BOLD, 10.4f32, hc.x + 10.0f32, hc.y + 17.0f32,
+            "OCEAN HALL OF FAME", rgba(1.00f32, 0.82f32, 0.30f32, 0.98f32)
+        );
+        draw_pane_ctrl_tip(ctx, st, st.layout.btn_hall_min, 0i32, "Minimize Hall of Fame to compact pill");
+
+        let h_badge: [&str; 6] = ["OLD", "APEX", "MOM", "FAST", "GIANT", "MORPH"];
+        let h_tip: [&str; 6] = [
+            "Oldest living swimmer — click to jump Follow-Cam & inspect",
+            "Apex Hunter (most kills) — click to jump Follow-Cam & inspect",
+            "Most Prolific Parent (most births) — click to jump Follow-Cam & inspect",
+            "Fastest living swimmer — click to jump Follow-Cam & inspect",
+            "Largest biomass giant — click to jump Follow-Cam & inspect",
+            "Most complex modular anatomy — click to jump Follow-Cam & inspect"
+        ];
+        let h_col: [Color; 6] = [
+            rgba(1.00f32, 0.82f32, 0.28f32, 1.0f32),
+            rgba(1.00f32, 0.38f32, 0.40f32, 1.0f32),
+            rgba(0.28f32, 0.94f32, 0.58f32, 1.0f32),
+            rgba(0.30f32, 0.92f32, 1.00f32, 1.0f32),
+            rgba(0.98f32, 0.66f32, 0.26f32, 1.0f32),
+            rgba(0.82f32, 0.46f32, 1.00f32, 1.0f32)
+        ];
+
+        let mx = st.mouse_x;
+        let my = st.mouse_y;
+
+        for(0usize..HALL_COUNT) {
+            cat =>
+                let row = st.layout.hall_row[cat];
+                let col = h_col[cat];
+                let rec_opt = get_hall_record(tw, cat as i32);
+                let is_valid = match(&rec_opt) {
+                    &Some(r) => r.valid,
+                    &None => false
+                };
+                let hov = is_valid and { pt_in(row, mx, my) };
+
+                if(hov) {
+                    fill_rrect(ctx, row, 6.0f32, with_alpha(col, 0.18f32));
+                    stroke_rrect(ctx, row, 6.0f32, 1.0f32, with_alpha(col, 0.70f32));
+                } else {
+                    fill_rrect(ctx, row, 6.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.035f32));
+                };
+
+                // Colored category badge pill
+                let badge = Rect::new(row.x + 3.0f32, row.y + 4.5f32, 40.0f32, 17.0f32);
+                fill_rrect(ctx, badge, 4.5f32, with_alpha(col, if(is_valid) { 0.22f32 } else { 0.09f32 }));
+                stroke_rrect(ctx, badge, 4.5f32, 0.85f32, with_alpha(col, if(is_valid) { 0.78f32 } else { 0.28f32 }));
+                draw_text_centered(
+                    ctx, FONT_MONO_BOLD, 8.4f32,
+                    badge.x + badge.width * 0.5f32, badge.y + badge.height * 0.5f32,
+                    h_badge[cat], with_alpha(col, if(is_valid) { 0.98f32 } else { 0.45f32 })
+                );
+
+                match(rec_opt) {
+                    Some(rec) =>
+                        if(not(rec.valid)) {
+                            draw_text_baseline(
+                                ctx, FONT_ITALIC, 9.6f32, row.x + 50.0f32, row.y + 16.5f32,
+                                "Awaiting record holder...", rgba(0.56f32, 0.70f32, 0.82f32, 0.55f32)
+                            );
+                        } else {
+                            draw_modular_body_animated(
+                                ctx, &rec.body,
+                                row.x + 56.0f32, row.y + row.height * 0.5f32, 19.0f32,
+                                rgba(rec.r, rec.g, rec.b, 0.96f32), rec.diet, 0.0f32
+                            );
+
+                            let mut vbuf = String::new();
+                            if(cat == 0usize) {
+                                let ns = fmt_i32(floor(rec.value + 0.5f32) as i32);
+                                push_s(&mut vbuf, &ns);
+                                String::push(&mut vbuf, 's');
+                            } else if(cat == 1usize) {
+                                let k = floor(rec.value + 0.5f32) as i32;
+                                let ks = fmt_i32(k);
+                                push_s(&mut vbuf, &ks);
+                                String::push_str(&mut vbuf, if(k == 1i32) { " kill" } else { " kills" });
+                            } else if(cat == 2usize) {
+                                let b = floor(rec.value + 0.5f32) as i32;
+                                let bs = fmt_i32(b);
+                                push_s(&mut vbuf, &bs);
+                                String::push_str(&mut vbuf, if(b == 1i32) { " kid" } else { " kids" });
+                            } else if(cat == 3usize) {
+                                let fs = fmt_f2(rec.value);
+                                push_s(&mut vbuf, &fs);
+                                String::push_str(&mut vbuf, " u/s");
+                            } else if(cat == 4usize) {
+                                let fs = fmt_f2(rec.value);
+                                push_s(&mut vbuf, &fs);
+                                String::push_str(&mut vbuf, " m");
+                            } else {
+                                let ns = fmt_i32(floor(rec.value + 0.5f32) as i32);
+                                push_s(&mut vbuf, &ns);
+                                String::push_str(&mut vbuf, " segs");
+                            };
+                            let vw = measure_text(ctx, FONT_MONO_BOLD, 9.2f32, String::as_str(&vbuf));
+                            let vx = row.x + row.width - 6.0f32 - vw;
+                            draw_text_baseline(ctx, FONT_MONO_BOLD, 9.2f32, vx, row.y + 16.2f32, String::as_str(&vbuf), with_alpha(col, 0.96f32));
+
+                            let nbuf = if(str_len(&rec.sci_name) > 0usize) {
+                                rec.sci_name
+                            } else {
+                                let mut fb = String::from_str("Clade #C");
+                                let cs = fmt_i32(rec.clade_id);
+                                push_s(&mut fb, &cs);
+                                fb
+                            };
+                            let nx = row.x + 70.0f32;
+                            let nw = max_f32(16.0f32, vx - nx - 5.0f32);
+                            let g = push_clip(ctx, Rect::new(nx - 1.0f32, row.y, nw + 2.0f32, row.height));
+                            draw_text_baseline(
+                                ctx, FONT_ITALIC, 9.8f32, nx, row.y + 16.2f32,
+                                String::as_str(&nbuf),
+                                rgba(0.90f32, 0.96f32, 1.0f32, if(hov) { 1.0f32 } else { 0.90f32 })
+                            );
+                            pop_clip(ctx, g);
+                            set_tooltip_if_hovered(st, row, h_tip[cat]);
+                        },
+                    None =>
+                        draw_text_baseline(
+                            ctx, FONT_ITALIC, 9.6f32, row.x + 50.0f32, row.y + 16.5f32,
+                            "Awaiting record holder...", rgba(0.56f32, 0.70f32, 0.82f32, 0.55f32)
+                        )
+                };
+        };
+    }
+}
+
+// ---------------------------------------------------------------- Floating Hover Tag
+
+fn draw_hover_tag(ctx: &mut DrawCtx, st: &UiState, tw: &TreeWorld) {
+    let blocked = st.hide_ui != 0i32 or { st.hover_active == 0i32 }
+        or { st.show_start_menu != 0i32 } or { st.show_tree != 0i32 }
+        or { st.show_help != 0i32 } or { st.show_designer != 0i32 }
+        or { st.show_runs != 0i32 }
+        or { st.show_charts != 0i32 and { st.min_charts == 0i32 } and { st.max_pane == 1i32 } }
+        or { pointer_over_hud(st, st.mouse_x, st.mouse_y) };
+    if(blocked) { () } else {
+        let (title, sub, dcol) = if(st.hover_alive < 0i32) {
+            let mut t = String::from_str("Drifting Corpse #");
+            let gs = fmt_i32(st.hover_gid);
+            push_s(&mut t, &gs);
+            let mut s = String::from_str("Carrion · ");
+            let ps = fmt_i32(floor(st.hover_energy * 100.0f32 + 0.5f32) as i32);
+            push_s(&mut s, &ps);
+            String::push_str(&mut s, "% biomass");
+            (t, s, rgba(0.84f32, 0.80f32, 0.64f32, 1.0f32))
+        } else {
+            let t = if(st.hover_clade > 0i32) {
+                match(find_clade_by_id(tw, st.hover_clade)) {
+                    Some(cl) =>
+                        if(str_len(&cl.sci_name) > 0usize) { cl.sci_name } else {
+                            let mut fb = String::from_str("Swimmer #");
+                            let gs = fmt_i32(st.hover_gid);
+                            push_s(&mut fb, &gs);
+                            fb
+                        },
+                    None =>
+                        let mut fb = String::from_str("Swimmer #");
+                        let gs = fmt_i32(st.hover_gid);
+                        push_s(&mut fb, &gs);
+                        fb
+                }
+            } else {
+                let mut fb = String::from_str("Swimmer #");
+                let gs = fmt_i32(st.hover_gid);
+                push_s(&mut fb, &gs);
+                fb
+            };
+            let mut s = String::from_str("Gen ");
+            let gn = fmt_i32(st.hover_gen);
+            let sg = fmt_i32(st.hover_segs);
+            push_s(&mut s, &gn);
+            String::push_str(&mut s, " · ");
+            push_s(&mut s, &sg);
+            String::push_str(&mut s, " segs");
+            let c = if(st.hover_diet < 0.35f32) { rgba(0.24f32, 0.94f32, 0.56f32, 1.0f32) }
+                    else if(st.hover_diet > 0.65f32) { rgba(1.00f32, 0.36f32, 0.40f32, 1.0f32) }
+                    else { rgba(1.00f32, 0.78f32, 0.24f32, 1.0f32) };
+            (t, s, c)
+        };
+
+        let w1 = measure_text(ctx, FONT_ITALIC, 11.4f32, String::as_str(&title));
+        let w2 = measure_text(ctx, FONT_MONO, 9.8f32, String::as_str(&sub));
+        let tw = max_f32(122.0f32, max_f32(w1, w2) + 26.0f32);
+        let th = 44.0f32;
+        let wf = st.width as f32;
+        let mut tx = st.hover_sx + 16.0f32;
+        let mut ty = st.hover_sy - 28.0f32;
+        if(tx + tw > wf - 10.0f32) { tx = st.hover_sx - tw - 16.0f32; };
+        if(tx < 10.0f32) { tx = 10.0f32; };
+        if(ty < 56.0f32) { ty = st.hover_sy + 18.0f32; };
+        if(ty + th > st.layout.dock.y - 8.0f32) { ty = st.layout.dock.y - th - 8.0f32; };
+
+        let tr = Rect::new(tx, ty, tw, th);
+        draw_glass_panel_alpha(ctx, tr, 9.0f32, 0.88f32, glass_border_default());
+        circle(ctx, tx + 10.0f32, ty + 13.0f32, 3.6f32, with_alpha(dcol, 0.98f32));
+        draw_text_baseline(ctx, FONT_ITALIC, 11.4f32, tx + 18.0f32, ty + 16.5f32, String::as_str(&title), rgba(0.96f32, 0.99f32, 1.0f32, 0.98f32));
+        draw_text_baseline(ctx, FONT_MONO, 9.6f32, tx + 10.0f32, ty + 30.0f32, String::as_str(&sub), rgba(0.72f32, 0.86f32, 0.96f32, 0.88f32));
+
+        let ef = clamp_f32(st.hover_energy, 0.0f32, 1.0f32);
+        let bw = tw - 20.0f32;
+        fill_rrect(ctx, Rect::new(tx + 10.0f32, ty + 35.5f32, bw, 4.0f32), 2.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.12f32));
+        if(ef > 0.01f32) {
+            fill_rrect(ctx, Rect::new(tx + 10.0f32, ty + 35.5f32, max_f32(4.0f32, bw * ef), 4.0f32), 2.0f32, with_alpha(dcol, 0.95f32));
+        };
+    }
+}
+
+// ---------------------------------------------------------------- Tool Brush Feedback & Toast
+
+fn draw_toast_and_brush(ctx: &mut DrawCtx, st: &UiState) {
+    let modal_open = st.show_start_menu != 0i32 or { st.show_help != 0i32 }
+        or { st.show_tree != 0i32 } or { st.show_designer != 0i32 } or { st.show_runs != 0i32 };
+    let mx = st.mouse_x;
+    let my = st.mouse_y;
+
+    // Visual tool brush feedback (Tools 2..8)
+    if(st.hide_ui == 0i32 and { not(modal_open) }
+        and { st.active_tool >= 2i32 } and { st.active_tool <= 8i32 }
+        and { not(pointer_over_hud(st, mx, my)) }) {
+        let bc: [Color; 7] = [
+            rgba(0.34f32, 0.92f32, 1.00f32, 1.0f32),
+            rgba(0.24f32, 0.96f32, 0.56f32, 1.0f32),
+            rgba(1.00f32, 0.36f32, 0.40f32, 1.0f32),
+            rgba(0.82f32, 0.48f32, 1.00f32, 1.0f32),
+            rgba(0.98f32, 0.78f32, 0.34f32, 1.0f32),
+            rgba(0.96f32, 0.32f32, 0.96f32, 1.0f32),
+            rgba(1.00f32, 0.86f32, 0.28f32, 1.0f32)
+        ];
+        let bcol = bc[(st.active_tool - 2i32) as usize];
+        let sc_div = if(st.ui_scale > 0u32) { st.ui_scale as f32 } else { 1.0f32 };
+        let rad = max_f32(10.0f32,
+            if(st.active_tool == 5i32) { 18.0f32 }
+            else if(st.active_tool == 8i32) { 22.0f32 }
+            else { st.brush_radius_px / sc_div }
+        );
+
+        circle(ctx, mx, my, rad, with_alpha(bcol, 0.075f32));
+        ring(ctx, mx, my, rad, 1.45f32, with_alpha(bcol, 0.72f32));
+
+        // Tool 2 Stir: directional velocity vector arrow
+        if(st.active_tool == 2i32) {
+            let mut vx = st.mouse_dx * 3.2f32;
+            let mut vy = st.mouse_dy * 3.2f32;
+            let vlen = sqrt(vx * vx + vy * vy);
+            if(vlen > 4.0f32) {
+                let cap = max_f32(rad * 1.15f32, 56.0f32);
+                let eff_len = if(vlen > cap) {
+                    let s = cap / vlen;
+                    vx = vx * s;
+                    vy = vy * s;
+                    cap
+                } else { vlen };
+                let ex = mx + vx;
+                let ey = my + vy;
+                let ux = vx / eff_len;
+                let uy = vy / eff_len;
+                let px = 0.0f32 - uy;
+                let py = ux;
+                let acol = rgba(0.50f32, 0.96f32, 1.0f32, 0.92f32);
+                line(ctx, mx, my, ex, ey, 2.2f32, acol);
+
+                // Arrowhead wings at +/- 0.52 rad (cos=0.867819, sin=0.496880)
+                let ah = 9.0f32;
+                let ca = 0.86781918f32;
+                let sa = 0.49688014f32;
+                line(ctx, ex, ey, ex - ah * (ux * ca + px * sa), ey - ah * (uy * ca + py * sa), 2.2f32, acol);
+                line(ctx, ex, ey, ex - ah * (ux * ca - px * sa), ey - ah * (uy * ca - py * sa), 2.2f32, acol);
+            };
+        };
+
+        // Tool 6 Sculpt: LMB Raise / RMB Carve micro-hint
+        if(st.active_tool == 6i32) {
+            let hint = "LMB Raise / RMB Carve";
+            let hw = measure_text(ctx, FONT_MONO_BOLD, 9.6f32, hint) + 14.0f32;
+            let hh = 19.0f32;
+            let wf = st.width as f32;
+            let mut hx = mx - hw * 0.5f32;
+            let mut hy = my + rad + 8.0f32;
+            if(hy + hh > st.layout.dock.y - 6.0f32) { hy = my - rad - hh - 8.0f32; };
+            if(hx < 8.0f32) { hx = 8.0f32; };
+            if(hx + hw > wf - 8.0f32) { hx = wf - hw - 8.0f32; };
+            let hr = Rect::new(hx, hy, hw, hh);
+            fill_rrect(ctx, hr, 6.0f32, rgba(0.04f32, 0.09f32, 0.15f32, 0.84f32));
+            stroke_rrect(ctx, hr, 6.0f32, 0.9f32, rgba(0.98f32, 0.78f32, 0.34f32, 0.65f32));
+            draw_text_baseline(ctx, FONT_MONO_BOLD, 9.6f32, hx + 7.0f32, hy + 13.0f32, hint, rgba(1.0f32, 0.88f32, 0.56f32, 0.96f32));
+        };
+
+        // Tool 7 Mutagen: animated dashed radiation ring
+        if(st.active_tool == 7i32) {
+            ring_dashed(
+                ctx, mx, my, rad * 0.72f32, 1.3f32,
+                6.0f32, 5.0f32, st.anim_time_s * 24.0f32,
+                rgba(1.0f32, 0.48f32, 1.0f32, 0.80f32)
+            );
+        };
+
+        // Tool 8 Grab: 4 crosshair ticks
+        if(st.active_tool == 8i32) {
+            let gcol = rgba(1.0f32, 0.90f32, 0.42f32, 0.90f32);
+            let r0 = rad - 6.0f32;
+            let r1 = rad + 4.0f32;
+            line(ctx, mx + r0, my, mx + r1, my, 1.5f32, gcol);
+            line(ctx, mx - r0, my, mx - r1, my, 1.5f32, gcol);
+            line(ctx, mx, my + r0, mx, my + r1, 1.5f32, gcol);
+            line(ctx, mx, my - r0, mx, my - r1, 1.5f32, gcol);
+        };
+    };
+
+    // Toast notification banner (rendered even in Aquarium Mode when hide_ui != 0)
+    if(st.toast_active != 0i32 and { str_len(&st.toast) > 0usize } and { not(modal_open) }) {
+        let tstr = String::as_str(&st.toast);
+        let tw = measure_text(ctx, FONT_BOLD, 12.2f32, tstr) + 32.0f32;
+        let tx = ((st.width as f32) - tw) * 0.5f32;
+        let ty = if(st.hide_ui != 0i32) { 16.0f32 } else { st.layout.top_bar.y + st.layout.top_bar.height + 10.0f32 };
+        let tr = Rect::new(tx, ty, tw, 30.0f32);
+        draw_glass_panel_alpha(ctx, tr, 10.0f32, 0.88f32, glass_border_default());
+        draw_text_baseline(ctx, FONT_BOLD, 12.2f32, tx + 16.0f32, ty + 19.5f32, tstr, rgba(0.34f32, 0.96f32, 0.72f32, 0.98f32));
+    };
+}
+
+// ---------------------------------------------------------------- Global Hover Tooltip
+
+fn draw_tooltip(ctx: &mut DrawCtx, st: &UiState) {
+    if(st.hide_ui != 0i32 or { str_len(&st.tooltip) == 0usize }) { () } else {
+        let tip = String::as_str(&st.tooltip);
+        let tw = measure_text(ctx, FONT_SANS, 11.0f32, tip) + 18.0f32;
+        let th = 24.0f32;
+        let wf = st.width as f32;
+        let hf = st.height as f32;
+        let mut tx = st.mouse_x + 14.0f32;
+        let mut ty = st.mouse_y - 32.0f32;
+        if(ty < 8.0f32) { ty = st.mouse_y + 20.0f32; };
+        if(tx + tw > wf - 8.0f32) { tx = wf - tw - 8.0f32; };
+        if(tx < 8.0f32) { tx = 8.0f32; };
+        if(ty + th > hf - 8.0f32) { ty = hf - th - 8.0f32; };
+
+        let tr = Rect::new(tx, ty, tw, th);
+        draw_glass_panel_alpha(ctx, tr, 7.0f32, 0.93f32, glass_border_default());
+        draw_text_baseline(ctx, FONT_SANS, 11.0f32, tx + 9.0f32, ty + 15.8f32, tip, rgba(0.92f32, 0.97f32, 1.0f32, 0.98f32));
+    }
+}
+
+// ---------------------------------------------------------------- Primary Entry Points (Frozen)
+
+pub fn ui_render(ctx: &mut DrawCtx, st: &mut UiState, tw: &TreeWorld, pdb: &PelagicDb) {
+    DrawCtx::clear(ctx);
+    st.tooltip = String::new();
+    compute_layout(st);
+
+    if(st.show_start_menu != 0i32) {
+        // Pure Main Menu title screen over the live ocean backdrop (no in-game HUD clutter)
+        draw_start_menu_modal(ctx, st, pdb);
+        draw_tooltip(ctx, st);
+    } else {
+        if(st.hide_ui == 0i32) {
+            draw_top_bar(ctx, st);
+
+            if(st.show_lab != 0i32) {
+                if(st.min_lab != 0i32) {
+                    draw_min_pill_tip(
+                        ctx, st, st.layout.lab_card, "Ocean Lab",
+                        rgba(0.24f32, 0.94f32, 0.68f32, 1.0f32),
+                        "Click to expand Ocean Lab & Sandbox Controls"
+                    );
+                } else {
+                    draw_lab_drawer(ctx, st);
+                    draw_pane_ctrl_tip(ctx, st, st.layout.btn_lab_min, 0i32, "Minimize Ocean Lab to compact pill");
+                };
+            };
+
+            draw_dock(ctx, st);
+
+            if(st.min_charts != 0i32 or { st.max_pane != 1i32 }) {
+                draw_charts_card(ctx, st, tw);
+            };
+            draw_minimap_card(ctx, st);
+            draw_leaders_card(ctx, st, tw);
+            draw_hall_card(ctx, st, tw);
+
+            if(st.has_selected != 0i32) {
+                if(st.min_inspect != 0i32) {
+                    let mut ilbl = String::new();
+                    if(st.sel_lineage > 0i32) {
+                        String::push_str(&mut ilbl, "Inspect #C");
+                        let cs = fmt_i32(st.sel_lineage);
+                        push_s(&mut ilbl, &cs);
+                    } else {
+                        String::push_str(&mut ilbl, "Inspect #");
+                        let gs = fmt_i32(st.sel_global_id);
+                        push_s(&mut ilbl, &gs);
+                    };
+                    String::push_str(&mut ilbl, " · G");
+                    let gen_s = fmt_i32(st.sel_gen);
+                    push_s(&mut ilbl, &gen_s);
+                    draw_min_pill_tip(
+                        ctx, st, st.layout.inspect_card, String::as_str(&ilbl),
+                        rgba(0.34f32, 0.90f32, 1.00f32, 1.0f32),
+                        "Click to expand Creature Inspector"
+                    );
+                } else {
+                    draw_inspector_card(ctx, st, tw);
+                    draw_pane_ctrl_tip(ctx, st, st.layout.btn_ins_min, 0i32, "Minimize Inspector to compact pill");
+                    let is_ins_max = st.max_pane == 2i32;
+                    draw_pane_ctrl_tip(
+                        ctx, st, st.layout.btn_ins_max,
+                        if(is_ins_max) { 2i32 } else { 1i32 },
+                        if(is_ins_max) { "Restore Inspector card size" }
+                        else { "Expand Inspector for large Connectome & Anatomy" }
+                    );
+                };
+            };
+
+            // Maximized Charts overlay sits cleanly above normal HUD cards
+            if(st.show_charts != 0i32 and { st.min_charts == 0i32 } and { st.max_pane == 1i32 }) {
+                st.tooltip = String::new();
+                draw_charts_card(ctx, st, tw);
+            };
+
+            if(st.show_tree != 0i32 or { st.show_designer != 0i32 }
+                or { st.show_runs != 0i32 } or { st.show_help != 0i32 }) {
+                st.tooltip = String::new();
+            };
+
+            if(st.show_tree != 0i32) { draw_tree_modal(ctx, st, tw); };
+            if(st.show_designer != 0i32) { draw_designer_modal(ctx, st, pdb); };
+            if(st.show_runs != 0i32) { draw_runs_modal(ctx, st, pdb); };
+            if(st.show_help != 0i32) { draw_help_modal(ctx, st); };
+        };
+
+        draw_hover_tag(ctx, st, tw);
+        draw_toast_and_brush(ctx, st);
+        draw_tooltip(ctx, st);
+    }
+}
+
+// ---------------------------------------------------------------- Mouse Input Dispatch
+
+fn update_minimap_click_uv(st: &mut UiState, mx: f32, my: f32) {
+    let img = st.layout.minimap_img;
+    let u = if(img.width > 1.0f32) { (mx - img.x) / img.width } else { 0.5f32 };
+    let v = if(img.height > 1.0f32) { (my - img.y) / img.height } else { 0.5f32 };
+    st.minimap_click_u = clamp_f32(u, 0.0f32, 1.0f32);
+    st.minimap_click_v = clamp_f32(v, 0.0f32, 1.0f32);
+}
+
+fn handle_top_bar_click(st: &mut UiState, mx: f32, my: f32) -> i32 {
+    if(pt_in(st.layout.btn_menu, mx, my)) { UI_ACT_TOGGLE_START }
+    else if(pt_in(st.layout.btn_lab, mx, my)) {
+        if(st.show_lab != 0i32 and { st.min_lab != 0i32 }) {
+            st.min_lab = 0i32;
+            UI_ACT_CONSUMED
+        } else { UI_ACT_TOGGLE_LAB }
+    }
+    else if(pt_in(st.layout.btn_tree, mx, my))    { UI_ACT_TOGGLE_TREE }
+    else if(pt_in(st.layout.btn_design, mx, my))  { UI_ACT_TOGGLE_DESIGNER }
+    else if(pt_in(st.layout.btn_runs, mx, my))    { UI_ACT_TOGGLE_RUNS }
+    else if(pt_in(st.layout.btn_hall, mx, my)) {
+        if(st.show_hall != 0i32 and { st.min_hall != 0i32 }) {
+            st.min_hall = 0i32;
+            UI_ACT_CONSUMED
+        } else { UI_ACT_TOGGLE_HALL }
+    }
+    else if(pt_in(st.layout.btn_charts, mx, my)) {
+        if(st.show_charts != 0i32 and { st.min_charts != 0i32 }) {
+            st.min_charts = 0i32;
+            UI_ACT_CONSUMED
+        } else { UI_ACT_TOGGLE_CHARTS }
+    }
+    else if(pt_in(st.layout.btn_plast, mx, my))   { UI_ACT_TOGGLE_PLAST }
+    else if(pt_in(st.layout.btn_fullscr, mx, my)) { UI_ACT_TOGGLE_FULLSCR }
+    else if(pt_in(st.layout.btn_help, mx, my))    { UI_ACT_TOGGLE_HELP }
+    else if(pt_in(st.layout.btn_hide, mx, my))    { UI_ACT_HIDE_UI }
+    else { UI_ACT_CONSUMED }
+}
+
+fn handle_dock_click(st: &mut UiState, mx: f32, my: f32) -> i32 {
+    if(pt_in(st.layout.btn_play, mx, my)) { UI_ACT_TOGGLE_PAUSE }
+    else if(pt_in(st.layout.slider_track, mx, my)) {
+        st.dragging_id = 0i32;
+        st.speed_norm = slider_t_from_x(st.layout.slider_track, mx);
+        UI_ACT_SET_SPEED
+    } else if(pt_in(st.layout.btn_f5, mx, my))  { UI_ACT_BOOKMARK }
+    else if(pt_in(st.layout.btn_f9, mx, my))    { UI_ACT_REWIND }
+    else if(pt_in(st.layout.btn_f10, mx, my))   { UI_ACT_FORWARD }
+    else {
+        let mut res = UI_ACT_CONSUMED;
+        for(0usize..4usize) {
+            i =>
+                if(res == UI_ACT_CONSUMED and { pt_in(st.layout.btn_spd[i], mx, my) }) {
+                    res = UI_ACT_SPEED_PRESET_0 + (i as i32);
+                };
+        };
+        let tool_acts: [i32; 8] = [
+            UI_ACT_TOOL_1, UI_ACT_TOOL_2, UI_ACT_TOOL_3, UI_ACT_TOOL_4,
+            UI_ACT_TOOL_5, UI_ACT_TOOL_6, UI_ACT_TOOL_7, UI_ACT_TOOL_8
+        ];
+        for(0usize..8usize) {
+            i =>
+                if(res == UI_ACT_CONSUMED and { pt_in(st.layout.btn_tool[i], mx, my) }) {
+                    res = tool_acts[i];
+                };
+        };
+        let ov_acts: [i32; 6] = [
+            UI_ACT_OVERLAY_0, UI_ACT_OVERLAY_1, UI_ACT_OVERLAY_2,
+            UI_ACT_OVERLAY_3, UI_ACT_OVERLAY_4, UI_ACT_OVERLAY_5
+        ];
+        for(0usize..6usize) {
+            i =>
+                if(res == UI_ACT_CONSUMED and { pt_in(st.layout.btn_ov[i], mx, my) }) {
+                    res = ov_acts[i];
+                };
+        };
+        res
+    }
+}
+
+fn handle_charts_click(st: &mut UiState, mx: f32, my: f32) -> i32 {
+    if(pt_in(st.layout.btn_charts_min, mx, my)) {
+        st.min_charts = 1i32;
+        if(st.max_pane == 1i32) { st.max_pane = 0i32; };
+        UI_ACT_CONSUMED
+    } else if(pt_in(st.layout.btn_charts_max, mx, my)) {
+        st.max_pane = if(st.max_pane == 1i32) { 0i32 } else { 1i32 };
+        UI_ACT_CONSUMED
+    } else {
+        for(0usize..2usize) {
+            i =>
+                if(pt_in(st.layout.btn_chart_mode[i], mx, my)) {
+                    st.chart_mode = i as i32;
+                };
+        };
+        if(st.chart_mode == 1i32) {
+            for(0usize..3usize) {
+                i =>
+                    if(pt_in(st.layout.btn_niche_axis[i], mx, my)) {
+                        st.niche_axes = i as i32;
+                    };
+            };
+        };
+        UI_ACT_CONSUMED
+    }
+}
+
+pub fn ui_handle_mouse_ext(
+    st: &mut UiState,
+    tw: &TreeWorld,
+    pdb: &PelagicDb,
+    fb_mx: f32,
+    fb_my: f32,
+    buttons: u32,
+    scroll_y: f32
+) -> i32 {
+    let inv_sc = if(st.ui_scale > 1u32) { 1.0f32 / (st.ui_scale as f32) } else { 1.0f32 };
+    let mx = fb_mx * inv_sc;
+    let my = fb_my * inv_sc;
+    st.mouse_x = mx;
+    st.mouse_y = my;
+
+    let left_down = (buttons & 1u32) != 0u32;
+    let prev_left = (st.prev_buttons & 1u32) != 0u32;
+    let prev_right = (st.prev_buttons & 2u32) != 0u32;
+    let left_click = left_down and { not(prev_left) };
+    let left_rel = not(left_down) and { prev_left };
+    let right_click = ((buttons & 2u32) != 0u32) and { not(prev_right) };
+    st.prev_buttons = buttons;
+
+    if(st.hide_ui != 0i32) {
+        st.dragging_id = -1i32;
+        UI_ACT_NONE
+    } else {
+        compute_layout(st);
+
+        // 1. Active drags owned by core HUD (speed slider, minimap, lab sliders, morph scrubber)
+        if(st.dragging_id == 0i32) {
+            if(not(left_down) or { left_rel }) {
+                st.dragging_id = -1i32;
+                UI_ACT_CONSUMED
+            } else {
+                st.speed_norm = slider_t_from_x(st.layout.slider_track, mx);
+                UI_ACT_SET_SPEED
+            }
+        } else if(st.dragging_id == 7i32) {
+            if(not(left_down) or { left_rel }) {
+                st.dragging_id = -1i32;
+                UI_ACT_CONSUMED
+            } else {
+                update_minimap_click_uv(st, mx, my);
+                UI_ACT_MINIMAP_JUMP
+            }
+        } else if(st.dragging_id >= 1i32 and { st.dragging_id <= 6i32 }) {
+            if(not(left_down) or { left_rel }) {
+                st.dragging_id = -1i32;
+                UI_ACT_CONSUMED
+            } else {
+                let si = (st.dragging_id - 1i32) as usize;
+                let t = slider_t_from_x(st.layout.lab_slider[si], mx);
+                st.lab_val[si] = LAB_MIN[si] + t * (LAB_MAX[si] - LAB_MIN[si]);
+                UI_ACT_LAB_SLIDER
+            }
+        } else if(st.dragging_id == 20i32) {
+            if(st.show_tree == 0i32 or { not(left_down) } or { left_rel }) {
+                st.dragging_id = -1i32;
+                UI_ACT_CONSUMED
+            } else {
+                st.tree_morph_playing = 0i32;
+                st.tree_morph_t = slider_t_from_x(st.layout.tree_morph_track, mx);
+                UI_ACT_CONSUMED
+            }
+        } else if(st.dragging_id == 21i32 and { st.show_start_menu == 0i32 }) {
+            st.dragging_id = -1i32;
+            UI_ACT_CONSUMED
+        } else if(st.dragging_id >= 10i32 and { st.dragging_id <= 16i32 } and { st.show_designer == 0i32 }) {
+            st.dragging_id = -1i32;
+            UI_ACT_CONSUMED
+        }
+        // 2. Blocking Modals (Start Menu top priority, then Help / Designer / Runs, then Tree)
+        else if(st.show_start_menu != 0i32 or { st.show_help != 0i32 }
+            or { st.show_designer != 0i32 } or { st.show_runs != 0i32 }) {
+            let act = handle_modals_mouse(st, pdb, mx, my, left_click, right_click, left_down, scroll_y);
+            if(act != UI_ACT_NONE) { act } else { UI_ACT_CONSUMED }
+        } else if(st.show_tree != 0i32) {
+            let act = handle_tree_mouse(st, tw, mx, my, left_click, right_click, left_down, scroll_y);
+            if(act != UI_ACT_NONE) { act } else { UI_ACT_CONSUMED }
+        }
+        // 3. Top Status Bar
+        else if(pt_in(st.layout.top_bar, mx, my)) {
+            if(left_click) { handle_top_bar_click(st, mx, my) } else { UI_ACT_CONSUMED }
+        }
+        // 3b. Maximized Charts Viewport Overlay
+        else if(st.show_charts != 0i32 and { st.min_charts == 0i32 } and { st.max_pane == 1i32 }
+            and { pt_in(st.layout.charts_card, mx, my) }) {
+            if(left_click) { handle_charts_click(st, mx, my) } else { UI_ACT_CONSUMED }
+        } else if(st.show_charts != 0i32 and { st.min_charts == 0i32 } and { st.max_pane == 1i32 }
+            and { left_click } and { not(pt_in(st.layout.dock, mx, my)) }) {
+            st.max_pane = 0i32;
+            UI_ACT_CONSUMED
+        }
+        // 4. Bottom Dock
+        else if(pt_in(st.layout.dock, mx, my)) {
+            if(left_click) { handle_dock_click(st, mx, my) } else { UI_ACT_CONSUMED }
+        }
+        // 5. Lab Drawer (non-blocking, minimizable pill)
+        else if(st.show_lab != 0i32 and { pt_in(st.layout.lab_card, mx, my) }) {
+            if(st.min_lab != 0i32) {
+                if(left_click) { st.min_lab = 0i32; };
+                UI_ACT_CONSUMED
+            } else if(left_click and { pt_in(st.layout.btn_lab_min, mx, my) }) {
+                st.min_lab = 1i32;
+                UI_ACT_CONSUMED
+            } else {
+                let act = handle_modals_mouse(st, pdb, mx, my, left_click, right_click, left_down, scroll_y);
+                if(act != UI_ACT_NONE) { act } else { UI_ACT_CONSUMED }
+            }
+        }
+        // 6. Creature Inspector Card
+        else if(st.has_selected != 0i32 and { pt_in(st.layout.inspect_card, mx, my) }) {
+            if(st.min_inspect != 0i32) {
+                if(left_click) { st.min_inspect = 0i32; };
+                UI_ACT_CONSUMED
+            } else if(left_click and { pt_in(st.layout.btn_ins_min, mx, my) }) {
+                st.min_inspect = 1i32;
+                if(st.max_pane == 2i32) { st.max_pane = 0i32; };
+                UI_ACT_CONSUMED
+            } else if(left_click and { pt_in(st.layout.btn_ins_max, mx, my) }) {
+                st.max_pane = if(st.max_pane == 2i32) { 0i32 } else { 2i32 };
+                UI_ACT_CONSUMED
+            } else {
+                let act = handle_inspector_mouse(st, mx, my, left_click, right_click);
+                if(act != UI_ACT_NONE) { act } else { UI_ACT_CONSUMED }
+            }
+        }
+        // 7. Interactive Minimap / Ocean Radar
+        else if(st.show_minimap != 0i32 and { pt_in(st.layout.minimap_card, mx, my) }) {
+            if(st.min_minimap != 0i32) {
+                if(left_click) { st.min_minimap = 0i32; };
+                UI_ACT_CONSUMED
+            } else if(left_click and { pt_in(st.layout.btn_minimap_min, mx, my) }) {
+                st.min_minimap = 1i32;
+                UI_ACT_CONSUMED
+            } else if(left_click and { pt_in(st.layout.minimap_img, mx, my) }) {
+                st.dragging_id = 7i32;
+                update_minimap_click_uv(st, mx, my);
+                UI_ACT_MINIMAP_JUMP
+            } else {
+                UI_ACT_CONSUMED
+            }
+        }
+        // 8. Top-5 Living Species Leaderboard
+        else if(st.show_leaders != 0i32 and { pt_in(st.layout.leaders_card, mx, my) }) {
+            if(st.min_leaders != 0i32) {
+                if(left_click) { st.min_leaders = 0i32; };
+                UI_ACT_CONSUMED
+            } else if(left_click and { pt_in(st.layout.btn_leaders_min, mx, my) }) {
+                st.min_leaders = 1i32;
+                UI_ACT_CONSUMED
+            } else if(left_click) {
+                let mut res = UI_ACT_CONSUMED;
+                for(0usize..5usize) {
+                    i =>
+                        if(res == UI_ACT_CONSUMED and { st.leader_clade_ids[i] > 0i32 }
+                            and { pt_in(st.layout.leader_row[i], mx, my) }) {
+                            st.leader_clicked_clade = st.leader_clade_ids[i];
+                            res = UI_ACT_LEADER_LOCATE;
+                        };
+                };
+                res
+            } else {
+                UI_ACT_CONSUMED
+            }
+        }
+        // 8b. Ocean Hall of Fame Floating Card
+        else if(st.show_hall != 0i32 and { pt_in(st.layout.hall_card, mx, my) }) {
+            if(st.min_hall != 0i32) {
+                if(left_click) { st.min_hall = 0i32; };
+                UI_ACT_CONSUMED
+            } else if(left_click and { pt_in(st.layout.btn_hall_min, mx, my) }) {
+                st.min_hall = 1i32;
+                UI_ACT_CONSUMED
+            } else if(left_click) {
+                let mut res = UI_ACT_CONSUMED;
+                for(0usize..HALL_COUNT) {
+                    i =>
+                        if(res == UI_ACT_CONSUMED and { pt_in(st.layout.hall_row[i], mx, my) }) {
+                            match(get_hall_record(tw, i as i32)) {
+                                Some(rec) =>
+                                    if(rec.valid) {
+                                        st.hall_clicked_cat = i as i32;
+                                        res = UI_ACT_HALL_JUMP;
+                                    } else {
+                                        ()
+                                    },
+                                None => ()
+                            };
+                        };
+                };
+                res
+            } else {
+                UI_ACT_CONSUMED
+            }
+        }
+        // 9. Evolution Charts Card
+        else if(st.show_charts != 0i32 and { pt_in(st.layout.charts_card, mx, my) }) {
+            if(st.min_charts != 0i32) {
+                if(left_click) { st.min_charts = 0i32; };
+                UI_ACT_CONSUMED
+            } else if(left_click) {
+                handle_charts_click(st, mx, my)
+            } else {
+                UI_ACT_CONSUMED
+            }
+        } else {
+            UI_ACT_NONE
+        }
+    }
+}
+
+pub fn ui_handle_mouse(st: &mut UiState, tw: &TreeWorld, pdb: &PelagicDb, fb_mx: f32, fb_my: f32, buttons: u32) -> i32 {
+    ui_handle_mouse_ext(st, tw, pdb, fb_mx, fb_my, buttons, 0.0f32)
+}
+
+// ---------------------------------------------------------------- State Setters / Getters (1:1 with `pelagic_ui_*`)
+
+pub fn ui_resize(ctx: &mut DrawCtx, st: &mut UiState, fb_w: u32, fb_h: u32) {
+    if(fb_w == st.fb_width and { fb_h == st.fb_height }
+        and { ctx.canvas.width == (st.width as usize) }
+        and { ctx.canvas.height == (st.height as usize) }) {
+        ()
+    } else {
+        let (sc, uw, uh) = compute_ui_scale(fb_w, fb_h);
+        st.fb_width = fb_w;
+        st.fb_height = fb_h;
+        st.ui_scale = sc;
+        st.width = uw;
+        st.height = uh;
+        DrawCtx::resize(ctx, uw as usize, uh as usize);
+        compute_layout(st);
+    }
+}
+
+pub fn ui_width(st: &UiState) -> u32  { st.width }
+pub fn ui_height(st: &UiState) -> u32 { st.height }
+pub fn ui_scale(st: &UiState) -> u32  { st.ui_scale }
+pub fn ui_pixels_ptr(ctx: &DrawCtx) -> u64   { DrawCtx::pixels_ptr(ctx) }
+pub fn ui_pixels_bytes(ctx: &DrawCtx) -> u64 { DrawCtx::pixels_bytes(ctx) }
+
+pub fn ui_set_metrics(
+    st: &mut UiState,
+    fps: i32, sim_x: i32, speed_target_x: f32, speed_norm: f32, paused: i32,
+    sim_min: f32, pop: i32, herbs: i32, omnis: i32, carns: i32, corpses: i32,
+    max_gen: i32, avg_arm: f32, avg_jaw: f32, avg_tox: f32,
+    plasticity: i32, abiogenesis: i32, upkeep_scale: f32,
+    active_tool: i32, overlay: i32,
+    show_charts: i32, show_lab: i32, show_tree: i32, show_help: i32, hide_ui: i32, follow_cam: i32,
+    vsync_mode: i32, is_fullscreen: i32, show_caustics: i32,
+    cur_world_size: i32, cur_world_style: i32, next_world_size: i32, next_world_style: i32,
+    db_run_id: i64, db_snap_id: i64, db_snap_count: i32,
+    cam_zoom: f32, brush_radius_px: f32, total_births: u64, total_bites: u64
+) {
+    st.fps = fps;
+    st.sim_x = sim_x;
+    st.speed_target_x = speed_target_x;
+    st.speed_norm = speed_norm;
+    st.paused = paused;
+    st.sim_min = sim_min;
+    st.pop = pop;
+    st.herbs = herbs;
+    st.omnis = omnis;
+    st.carns = carns;
+    st.corpses = corpses;
+    st.max_gen = max_gen;
+    st.avg_arm = avg_arm;
+    st.avg_jaw = avg_jaw;
+    st.avg_tox = avg_tox;
+    st.plasticity = plasticity;
+    st.abiogenesis = abiogenesis;
+    st.lab_val[LAB_UPKEEP] = upkeep_scale;
+    st.active_tool = active_tool;
+    st.overlay = overlay;
+    st.show_charts = show_charts;
+    st.show_lab = show_lab;
+    st.show_tree = show_tree;
+    st.show_help = show_help;
+    st.hide_ui = hide_ui;
+    st.follow_cam = follow_cam;
+    st.vsync_mode = vsync_mode;
+    st.is_fullscreen = is_fullscreen;
+    st.show_caustics = show_caustics;
+    st.cur_world_size = cur_world_size;
+    st.cur_world_style = cur_world_style;
+    st.next_world_size = next_world_size;
+    st.next_world_style = next_world_style;
+    st.db_run_id = db_run_id;
+    st.db_snap_id = db_snap_id;
+    st.db_snap_count = db_snap_count;
+    st.cam_zoom = cam_zoom;
+    st.brush_radius_px = brush_radius_px;
+    st.total_births = total_births;
+    st.total_bites = total_bites;
+}
+
+pub fn ui_set_lab_param(st: &mut UiState, idx: i32, val: f32) {
+    if(idx >= 0i32 and { idx < 6i32 }) {
+        let i = idx as usize;
+        st.lab_val[i] = clamp_f32(val, LAB_MIN[i], LAB_MAX[i]);
+    };
+}
+
+pub fn ui_get_lab_param(st: &UiState, idx: i32) -> f32 {
+    if(idx >= 0i32 and { idx < 6i32 }) { st.lab_val[idx as usize] } else { 1.0f32 }
+}
+
+pub fn ui_set_selected(
+    st: &mut UiState,
+    has_selected: i32, alive: i32, global_id: i32,
+    gen: i32, lineage: i32, age_s: f32, size: f32,
+    energy_frac: f32, plant_gut: f32, meat_gut: f32,
+    diet: f32, arm: f32, jaw: f32, tox: f32,
+    brain16: Option<&Vec<f32>>, body8: Option<&Vec<u32>>,
+    weights128: Option<&Vec<u32>>, uid: u32
+) {
+    let prev_sel = st.has_selected;
+    let prev_gid = st.sel_global_id;
+    st.has_selected = has_selected;
+    if(has_selected == 0i32) {
+        st.min_inspect = 0i32;
+        st.sel_has_life = 0i32;
+        st.sel_chunk_sz = 0.0f32;
+        st.sel_is_healing = 0i32;
+        if(st.max_pane == 2i32) { st.max_pane = 0i32; };
+    } else if(prev_sel == 0i32 or { global_id != prev_gid }) {
+        st.min_inspect = 0i32;
+    } else {
+        ()
+    };
+    st.sel_alive = alive;
+    st.sel_global_id = global_id;
+    st.sel_uid = uid;
+    st.sel_gen = gen;
+    st.sel_lineage = lineage;
+    st.sel_age_s = age_s;
+    st.sel_size = size;
+    st.sel_energy_frac = energy_frac;
+    st.sel_plant_gut = plant_gut;
+    st.sel_meat_gut = meat_gut;
+    st.sel_diet = diet;
+    st.sel_arm = arm;
+    st.sel_jaw = jaw;
+    st.sel_tox = tox;
+    match(brain16) {
+        Some(br) =>
+            let n = if(Vec::len(br) < 16usize) { Vec::len(br) } else { 16usize };
+            for(0usize..n) { i => *Vec::index_mut(&mut st.sel_brain, i) = *Vec::index(br, i); },
+        None => ()
+    };
+    match(body8) {
+        Some(bd) =>
+            let n = if(Vec::len(bd) < 8usize) { Vec::len(bd) } else { 8usize };
+            for(0usize..n) { i => *Vec::index_mut(&mut st.sel_body, i) = *Vec::index(bd, i); },
+        None => ()
+    };
+    match(weights128) {
+        Some(wt) =>
+            let n = if(Vec::len(wt) < 128usize) { Vec::len(wt) } else { 128usize };
+            for(0usize..n) { i => *Vec::index_mut(&mut st.sel_weights, i) = *Vec::index(wt, i); };
+            st.sel_has_weights = 1i32,
+        None => st.sel_has_weights = 0i32
+    };
+}
+
+pub fn ui_set_selected_life(
+    st: &mut UiState,
+    cur_mat: f32, wear: f32, longevity_mult: f32, repro_mat_min: f32,
+    mut_global: f32, mut_bw: f32, mut_bc: f32, mut_bg: f32, mut_bs: f32
+) {
+    st.sel_cur_mat = cur_mat;
+    st.sel_wear = wear;
+    st.sel_longevity = longevity_mult;
+    st.sel_repro_mat_min = repro_mat_min;
+    st.sel_mut_global = mut_global;
+    st.sel_mut_bw = mut_bw;
+    st.sel_mut_bc = mut_bc;
+    st.sel_mut_bg = mut_bg;
+    st.sel_mut_bs = mut_bs;
+    st.sel_has_life = 1i32;
+}
+
+pub fn ui_set_selected_digestion(st: &mut UiState, chunk_sz: f32, is_healing: i32) {
+    st.sel_chunk_sz = clamp_f32(chunk_sz, 0.0f32, 1.0f32);
+    st.sel_is_healing = if(is_healing != 0i32) { 1i32 } else { 0i32 };
+}
+
+pub fn ui_set_camera_box(
+    st: &mut UiState,
+    cam_u: f32, cam_v: f32, view_du: f32, view_dv: f32,
+    anim_time_s: f32, mdx: f32, mdy: f32
+) {
+    let inv_sc = if(st.ui_scale > 1u32) { 1.0f32 / (st.ui_scale as f32) } else { 1.0f32 };
+    st.cam_u = cam_u;
+    st.cam_v = cam_v;
+    st.view_du = view_du;
+    st.view_dv = view_dv;
+    st.anim_time_s = anim_time_s;
+    st.mouse_dx = mdx * inv_sc;
+    st.mouse_dy = mdy * inv_sc;
+}
+
+pub fn ui_set_extra_flags(
+    st: &mut UiState,
+    show_designer: i32, show_runs: i32, show_minimap: i32,
+    show_leaders: i32, auto_follow_child: i32, highlight_clade_id: i32
+) {
+    st.show_designer = show_designer;
+    st.show_runs = show_runs;
+    st.show_minimap = show_minimap;
+    st.show_leaders = show_leaders;
+    st.auto_follow_child = auto_follow_child;
+    st.highlight_clade_id = highlight_clade_id;
+}
+
+pub fn ui_set_hover(
+    st: &mut UiState,
+    active: i32, sx: f32, sy: f32, gid: i32, clade_id: i32,
+    gen: i32, alive: i32, diet: f32, energy_frac: f32, segs: i32
+) {
+    let inv_sc = if(st.ui_scale > 1u32) { 1.0f32 / (st.ui_scale as f32) } else { 1.0f32 };
+    st.hover_active = active;
+    st.hover_sx = sx * inv_sc;
+    st.hover_sy = sy * inv_sc;
+    st.hover_gid = gid;
+    st.hover_clade = clade_id;
+    st.hover_gen = gen;
+    st.hover_alive = alive;
+    st.hover_diet = diet;
+    st.hover_energy = energy_frac;
+    st.hover_segs = segs;
+}
+
+pub fn ui_set_minimap_rgba(st: &mut UiState, rgba_160x96: &Vec<u32>) {
+    let need = MINIMAP_W * MINIMAP_H;
+    if(Vec::len(rgba_160x96) < need) {
+        st.minimap_ready = 0i32;
+    } else {
+        for(0usize..need) { i => *Vec::index_mut(&mut st.minimap_px, i) = *Vec::index(rgba_160x96, i); };
+        st.minimap_ready = 1i32;
+    }
+}
+
+pub fn ui_minimap_click_u(st: &UiState) -> f32 { st.minimap_click_u }
+pub fn ui_minimap_click_v(st: &UiState) -> f32 { st.minimap_click_v }
+pub fn ui_leader_clicked_clade(st: &UiState) -> i32 { st.leader_clicked_clade }
+pub fn ui_tree_selected_clade(st: &UiState) -> i32 { st.tree_sel_clade_id }
+
+pub fn ui_select_tree_clade(st: &mut UiState, clade_id: i32) {
+    if(clade_id > 0i32) { st.tree_sel_clade_id = clade_id; };
+}
+
+pub fn ui_set_world_cfg(st: &mut UiState, world_cfg: u32) { st.world_cfg = world_cfg; }
+
+pub fn ui_set_tree_mode(st: &mut UiState, view_mode: i32, color_mode: i32) {
+    if(view_mode >= 0i32 and { view_mode <= 3i32 }) { st.tree_view_mode = view_mode; };
+    if(color_mode >= 0i32 and { color_mode <= 4i32 }) { st.tree_color_mode = color_mode; };
+}
+
+pub fn ui_sim_flags(st: &UiState) -> u32 { st.sim_flags }
+pub fn ui_set_sim_flags(st: &mut UiState, flags: u32) { st.sim_flags = flags; }
+pub fn ui_start_sim_flags(st: &UiState) -> u32 { st.start_sim_flags }
+pub fn ui_start_genesis(st: &UiState) -> i32 { st.start_genesis }
+pub fn ui_start_pop(st: &UiState) -> i32 { st.start_pop }
+pub fn ui_hall_clicked_cat(st: &UiState) -> i32 { st.hall_clicked_cat }
+
+pub fn ui_set_show_start(st: &mut UiState, show: i32) {
+    st.show_start_menu = if(show != 0i32) { 1i32 } else { 0i32 };
+}
+
+pub fn ui_set_show_hall(st: &mut UiState, show: i32) {
+    st.show_hall = if(show != 0i32) { 1i32 } else { 0i32 };
+    if(show != 0i32) { st.min_hall = 0i32; };
+}
+
+pub fn ui_set_env_status(st: &mut UiState, sun_cyc: f32, climate_val: f32) {
+    st.env_sun_cyc = sun_cyc;
+    st.env_climate_val = climate_val;
+}
+
+pub fn ui_set_winter_rem(st: &mut UiState, rem_min: f32) {
+    st.solar_winter_rem_min = if(rem_min > 0.0f32) { rem_min } else { 0.0f32 };
+}
+
+pub fn ui_designer_body_ptr(st: &UiState) -> usize {
+    ptr_address(ptr_const(Vec::as_mut_ptr(&st.design_body)))
+}
+
+pub fn ui_designer_diet(st: &UiState) -> f32 { st.design_diet }
+
+pub fn ui_designer_rgb(st: &UiState, ch: i32) -> f32 {
+    if(ch >= 0i32 and { ch <= 2i32 }) { st.design_rgb[ch as usize] } else { 0.5f32 }
+}
+
+pub fn ui_designer_life_gene(st: &UiState) -> u32 { designer_life_gene(st) }
+pub fn ui_designer_evo_gene(st: &UiState) -> u32  { designer_evo_gene(st) }
+pub fn ui_zoo_selected_idx(st: &UiState) -> i32   { st.zoo_sel_idx }
+pub fn ui_req_run_id(st: &UiState) -> i64         { st.req_run_id }
+pub fn ui_req_event_snap_id(st: &UiState) -> i64  { st.req_event_snap_id }
+pub fn ui_slider_norm(st: &UiState) -> f32        { st.speed_norm }
+
+pub fn ui_set_toast(st: &mut UiState, msg: &str, active: i32) {
+    st.toast_active = active;
+    if(active != 0i32) {
+        st.toast = String::from_str(msg);
+    } else {
+        st.toast = String::new();
+    }
+}
+
+pub fn ui_clear_history(st: &mut UiState) {
+    st.hist_count = 0i32;
+    st.hist_life_count = 0i32;
+}
+
+pub fn ui_push_history(
+    st: &mut UiState,
+    sim_min: f32, herbs: f32, omnis: f32, carns: f32,
+    avg_arm: f32, avg_jaw: f32, avg_tox: f32, max_gen: f32
+) {
+    if((st.hist_count as usize) >= UI_MAX_HISTORY) {
+        let total = (UI_MAX_HISTORY - 1usize) * UI_HIST_STRIDE;
+        for(0usize..total) {
+            i => *Vec::index_mut(&mut st.history, i) = *Vec::index(&st.history, i + UI_HIST_STRIDE);
+        };
+        st.hist_count = (UI_MAX_HISTORY - 1usize) as i32;
+    };
+    let base = (st.hist_count as usize) * UI_HIST_STRIDE;
+    *Vec::index_mut(&mut st.history, base + 0usize) = sim_min;
+    *Vec::index_mut(&mut st.history, base + 1usize) = herbs;
+    *Vec::index_mut(&mut st.history, base + 2usize) = omnis;
+    *Vec::index_mut(&mut st.history, base + 3usize) = carns;
+    *Vec::index_mut(&mut st.history, base + 4usize) = avg_arm;
+    *Vec::index_mut(&mut st.history, base + 5usize) = avg_jaw;
+    *Vec::index_mut(&mut st.history, base + 6usize) = avg_tox;
+    *Vec::index_mut(&mut st.history, base + 7usize) = max_gen;
+    st.hist_count = st.hist_count + 1i32;
+}
+
+pub fn ui_push_history_life(st: &mut UiState, avg_long: f32, avg_rmat: f32, avg_mutg: f32) {
+    if((st.hist_life_count as usize) >= UI_MAX_HISTORY) {
+        let total = (UI_MAX_HISTORY - 1usize) * 3usize;
+        for(0usize..total) {
+            i => *Vec::index_mut(&mut st.history_life, i) = *Vec::index(&st.history_life, i + 3usize);
+        };
+        st.hist_life_count = (UI_MAX_HISTORY - 1usize) as i32;
+    };
+    let base = (st.hist_life_count as usize) * 3usize;
+    *Vec::index_mut(&mut st.history_life, base + 0usize) = avg_long;
+    *Vec::index_mut(&mut st.history_life, base + 1usize) = avg_rmat;
+    *Vec::index_mut(&mut st.history_life, base + 2usize) = avg_mutg;
+    st.hist_life_count = st.hist_life_count + 1i32;
+}
+
+pub fn ui_load_history_buf(st: &mut UiState, buf: &Vec<f32>, count: i32) {
+    if(count <= 0i32) {
+        st.hist_count = 0i32;
+    } else {
+        let mut cnt = count as usize;
+        let mut src_off = 0usize;
+        if(cnt > UI_MAX_HISTORY) {
+            src_off = (cnt - UI_MAX_HISTORY) * UI_HIST_STRIDE;
+            cnt = UI_MAX_HISTORY;
+        };
+        let n_floats = cnt * UI_HIST_STRIDE;
+        let avail = Vec::len(buf);
+        for(0usize..n_floats) {
+            i =>
+                let si = src_off + i;
+                let v = if(si < avail) { *Vec::index(buf, si) } else { 0.0f32 };
+                *Vec::index_mut(&mut st.history, i) = v;
+        };
+        st.hist_count = cnt as i32;
+    }
+}
+
+pub fn ui_load_history_life_buf(st: &mut UiState, buf3: &Vec<f32>, count: i32) {
+    if(count <= 0i32) {
+        st.hist_life_count = 0i32;
+    } else {
+        let mut cnt = count as usize;
+        let mut src_off = 0usize;
+        if(cnt > UI_MAX_HISTORY) {
+            src_off = (cnt - UI_MAX_HISTORY) * 3usize;
+            cnt = UI_MAX_HISTORY;
+        };
+        let n_floats = cnt * 3usize;
+        let avail = Vec::len(buf3);
+        for(0usize..n_floats) {
+            i =>
+                let si = src_off + i;
+                let v = if(si < avail) { *Vec::index(buf3, si) } else { 0.0f32 };
+                *Vec::index_mut(&mut st.history_life, i) = v;
+        };
+        st.hist_life_count = cnt as i32;
+    }
+}

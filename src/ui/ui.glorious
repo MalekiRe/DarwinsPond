@@ -1,0 +1,31 @@
+// Pelagic Pure-Glorious Observatory UI (`covey_ui`) Module Root
+
+pub mod ffi_data;
+pub mod ctx;
+pub mod state;
+pub mod inspect;
+pub mod tree;
+pub mod modals;
+pub mod hud;
+
+pub use ctx::{DrawCtx, FontSet, FONT_SANS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_MONO_BOLD, rgba, rgb};
+pub use state::{UiState, UiLayout, compute_layout};
+pub use tree::{export_tree_png};
+pub use hud::{
+    ui_render, ui_handle_mouse_ext, ui_handle_mouse,
+    ui_resize, ui_width, ui_height, ui_scale, ui_pixels_ptr, ui_pixels_bytes,
+    ui_set_metrics, ui_set_lab_param, ui_get_lab_param,
+    ui_set_selected, ui_set_selected_life, ui_set_selected_digestion,
+    ui_set_camera_box, ui_set_extra_flags, ui_set_hover,
+    ui_set_minimap_rgba, ui_minimap_click_u, ui_minimap_click_v,
+    ui_leader_clicked_clade, ui_tree_selected_clade, ui_select_tree_clade,
+    ui_set_world_cfg, ui_set_tree_mode,
+    ui_sim_flags, ui_set_sim_flags, ui_start_sim_flags, ui_start_genesis, ui_start_pop,
+    ui_hall_clicked_cat, ui_set_show_start, ui_set_show_hall,
+    ui_set_env_status, ui_set_winter_rem,
+    ui_designer_body_ptr, ui_designer_diet, ui_designer_rgb,
+    ui_designer_life_gene, ui_designer_evo_gene,
+    ui_zoo_selected_idx, ui_req_run_id, ui_req_event_snap_id, ui_slider_norm,
+    ui_set_toast, ui_clear_history, ui_push_history, ui_push_history_life,
+    ui_load_history_buf, ui_load_history_life_buf
+};

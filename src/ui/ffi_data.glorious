@@ -1,0 +1,434 @@
+// Pelagic Observatory — Pure-Glorious Read-Only UI Data Layer
+//
+// Reads phylogeny clades, eras, food web edges, Hall of Fame records, niche dots,
+// SQLite runs, Zoo specimens, and milestone events directly from `sim_tree::TreeWorld`
+// and `db::PelagicDb` with ZERO C FFI or raw pointers!
+
+use std::vec::{Vec};
+use std::text::{String};
+
+use sim_tree::{self, TreeWorld};
+use db::{self, PelagicDb};
+
+// ---------------------------------------------------------------- Public Data Structs
+
+pub struct CladeInfo {
+    pub id: i32,
+    pub parent_id: i32,
+    pub depth: i32,
+    pub extinct_cause: i32,
+    pub live_pop: i32,
+    pub peak_pop: i32,
+    pub max_gen: i32,
+    pub spec_tag: i32,
+    pub anc_segs: i32,
+    pub cur_segs: i32,
+    pub anc_gen: i32,
+
+    pub born_min: f32,
+    pub extinct_min: f32,
+    pub sample_wx: f32,
+    pub sample_wy: f32,
+    pub anc_diet: f32,
+    pub anc_mass: f32,
+    pub anc_arm: f32,
+    pub anc_jaw: f32,
+    pub anc_tox: f32,
+    pub cur_diet: f32,
+    pub cur_mass: f32,
+    pub cur_arm: f32,
+    pub cur_jaw: f32,
+    pub cur_tox: f32,
+    pub div_from_parent: f32,
+    pub anc_r: f32,
+    pub anc_g: f32,
+    pub anc_b: f32,
+    pub cur_r: f32,
+    pub cur_g: f32,
+    pub cur_b: f32,
+
+    pub anc_body: Vec<u32>,
+    pub cur_body: Vec<u32>,
+    pub anc_tissues: Vec<i32>,
+    pub cur_tissues: Vec<i32>,
+    pub pop_hist: Vec<u16>,
+    pub range_map: Vec<u8>,
+    pub sci_name: String,
+    pub mut_badge: String
+}
+
+pub struct EraInfo {
+    pub sim_min: f32,
+    pub kind: i32,
+    pub title: String
+}
+
+pub struct FoodEdge {
+    pub pred_clade_id: i32,
+    pub prey_clade_id: i32,
+    pub bites_per_min: f32,
+    pub total_bites: u64
+}
+impl Use<[0, *]> for FoodEdge {}
+
+pub struct HallRec {
+    pub valid: Bool,
+    pub entity_uid: u32,
+    pub gid: i32,
+    pub clade_id: i32,
+    pub gen: i32,
+    pub category: i32,
+    pub value: f32,
+    pub wx: f32,
+    pub wy: f32,
+    pub diet: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub body: Vec<u32>,
+    pub sci_name: String
+}
+
+pub struct NicheDot {
+    pub diet: f32,
+    pub mass: f32,
+    pub longevity: f32,
+    pub repro_mat: f32,
+    pub mut_global: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub clade_id: i32
+}
+impl Use<[0, *]> for NicheDot {}
+
+pub struct RunInfo {
+    pub id: i64,
+    pub created_at: i64,
+    pub world_cfg: u32,
+    pub sim_flags: u32,
+    pub snap_count: i32,
+    pub max_gen: i32,
+    pub last_pop: i32,
+    pub max_sim_min: f32,
+    pub name: String
+}
+
+pub struct SpecimenInfo {
+    pub id: i64,
+    pub gen: i32,
+    pub clade_id: i32,
+    pub has_weights: Bool,
+    pub diet: f32,
+    pub mass: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub body: Vec<u32>,
+    pub life_state: u32,
+    pub evo_gene: u32,
+    pub name: String
+}
+
+pub struct EventRow {
+    pub id: i64,
+    pub run_id: i64,
+    pub snap_id: i64,
+    pub sim_min: f32,
+    pub kind: i32,
+    pub title: String
+}
+
+pub struct BodyAnalysis {
+    pub tissues: Vec<i32>,
+    pub segs: i32
+}
+
+// ---------------------------------------------------------------- Pure Terrain & Body Helpers
+
+pub fn terrain_eval(wx: f32, wy: f32, world_cfg: u32) -> f32 {
+    sim_tree::terrain_eval(wx, wy, world_cfg)
+}
+
+pub fn analyze_body(body8: &Vec<u32>) -> BodyAnalysis {
+    let (tis, segs) = sim_tree::analyze_body(body8);
+    BodyAnalysis { tissues: tis, segs: segs }
+}
+
+// ---------------------------------------------------------------- TreeWorld Queries
+
+pub fn tree_clade_count(tw: &TreeWorld) -> i32 {
+    sim_tree::tree_clade_count(tw)
+}
+
+pub fn tree_living_count(tw: &TreeWorld) -> i32 {
+    sim_tree::tree_living_count(tw)
+}
+
+pub fn tree_max_time(tw: &TreeWorld) -> f32 {
+    sim_tree::tree_max_time(tw)
+}
+
+pub fn tree_find_index_by_id(tw: &TreeWorld, clade_id: i32) -> i32 {
+    sim_tree::tree_find_index_by_id(tw, clade_id)
+}
+
+pub fn tree_top_living(tw: &TreeWorld, max_k: i32) -> Vec<i32> {
+    sim_tree::tree_top_living(tw, max_k)
+}
+
+pub fn tree_ancestor_chain(tw: &TreeWorld, clade_id: i32, max_len: i32) -> Vec<i32> {
+    sim_tree::tree_ancestor_chain(tw, clade_id, max_len)
+}
+
+pub fn tree_hist_count(tw: &TreeWorld) -> i32 {
+    sim_tree::tree_hist_count(tw)
+}
+
+pub fn tree_hist_time(tw: &TreeWorld, idx: i32) -> f32 {
+    sim_tree::tree_hist_time(tw, idx)
+}
+
+pub fn tree_hist_all(tw: &TreeWorld) -> Vec<f32> {
+    sim_tree::tree_export_hist(tw, 48i32)
+}
+
+pub fn get_clade(tw: &TreeWorld, idx: i32) -> Option<CladeInfo> {
+    if(idx < 0i32 or { (idx as usize) >= Vec::len(&tw.clades) }) {
+        None
+    } else {
+        let c = Vec::index(&tw.clades, idx as usize);
+        let mut anc_body: Vec<u32> = Vec::with_capacity(8usize);
+        let mut cur_body: Vec<u32> = Vec::with_capacity(8usize);
+        for(0usize..8usize) { k =>
+            Vec::push(&mut anc_body, c.anc_body[k]);
+            Vec::push(&mut cur_body, c.cur_body[k]);
+        };
+        let mut anc_tis: Vec<i32> = Vec::with_capacity(7usize);
+        let mut cur_tis: Vec<i32> = Vec::with_capacity(7usize);
+        for(0usize..7usize) { k =>
+            Vec::push(&mut anc_tis, c.anc_tissues[k]);
+            Vec::push(&mut cur_tis, c.cur_tissues[k]);
+        };
+        let mut pop_hist: Vec<u16> = Vec::filled(48usize, 0u16);
+        let ph_n = if(Vec::len(&c.pop_hist) < 48usize) { Vec::len(&c.pop_hist) } else { 48usize };
+        for(0usize..ph_n) { k => *Vec::index_mut(&mut pop_hist, k) = *Vec::index(&c.pop_hist, k); };
+        let mut range_map: Vec<u8> = Vec::filled(240usize, 0u8);
+        let rm_n = if(Vec::len(&c.range_map) < 240usize) { Vec::len(&c.range_map) } else { 240usize };
+        for(0usize..rm_n) { k => *Vec::index_mut(&mut range_map, k) = *Vec::index(&c.range_map, k); };
+
+        Some(CladeInfo {
+            id: c.id,
+            parent_id: c.parent_id,
+            depth: c.depth,
+            extinct_cause: c.extinct_cause,
+            live_pop: c.live_pop,
+            peak_pop: c.peak_pop,
+            max_gen: c.max_gen,
+            spec_tag: c.spec_tag,
+            anc_segs: c.anc_segs,
+            cur_segs: c.cur_segs,
+            anc_gen: c.anc_gen,
+            born_min: c.born_min,
+            extinct_min: c.extinct_min,
+            sample_wx: c.sample_wx,
+            sample_wy: c.sample_wy,
+            anc_diet: c.anc_diet,
+            anc_mass: c.anc_mass,
+            anc_arm: c.anc_arm,
+            anc_jaw: c.anc_jaw,
+            anc_tox: c.anc_tox,
+            cur_diet: c.cur_diet,
+            cur_mass: c.cur_mass,
+            cur_arm: c.cur_arm,
+            cur_jaw: c.cur_jaw,
+            cur_tox: c.cur_tox,
+            div_from_parent: c.div_from_parent,
+            anc_r: c.anc_rgb[0],
+            anc_g: c.anc_rgb[1],
+            anc_b: c.anc_rgb[2],
+            cur_r: c.cur_rgb[0],
+            cur_g: c.cur_rgb[1],
+            cur_b: c.cur_rgb[2],
+            anc_body: anc_body,
+            cur_body: cur_body,
+            anc_tissues: anc_tis,
+            cur_tissues: cur_tis,
+            pop_hist: pop_hist,
+            range_map: range_map,
+            sci_name: String::from_str(String::as_str(&c.sci_name)),
+            mut_badge: String::from_str(String::as_str(&c.mut_badge))
+        })
+    }
+}
+
+pub fn find_clade_by_id(tw: &TreeWorld, clade_id: i32) -> Option<CladeInfo> {
+    let idx = tree_find_index_by_id(tw, clade_id);
+    if(idx < 0i32) { None } else { get_clade(tw, idx) }
+}
+
+pub fn tree_era_count(tw: &TreeWorld) -> i32 {
+    sim_tree::tree_era_count(tw)
+}
+
+pub fn get_era(tw: &TreeWorld, idx: i32) -> Option<EraInfo> {
+    if(idx < 0i32 or { (idx as usize) >= Vec::len(&tw.eras) }) {
+        None
+    } else {
+        let e = Vec::index(&tw.eras, idx as usize);
+        Some(EraInfo {
+            sim_min: e.sim_min,
+            kind: e.kind,
+            title: String::from_str(String::as_str(&e.title))
+        })
+    }
+}
+
+pub fn foodweb_edge_count(tw: &TreeWorld) -> i32 {
+    sim_tree::foodweb_edge_count(tw)
+}
+
+pub fn get_food_edge(tw: &TreeWorld, idx: i32) -> Option<FoodEdge> {
+    if(idx < 0i32 or { (idx as usize) >= Vec::len(&tw.fw_edges) }) {
+        None
+    } else {
+        let e = *Vec::index(&tw.fw_edges, idx as usize);
+        Some(FoodEdge {
+            pred_clade_id: e.pred_clade_id,
+            prey_clade_id: e.prey_clade_id,
+            bites_per_min: e.bites_per_min,
+            total_bites: e.total_bites
+        })
+    }
+}
+
+pub fn get_hall_record(tw: &TreeWorld, cat: i32) -> Option<HallRec> {
+    if(cat < 0i32 or { (cat as usize) >= Vec::len(&tw.hall) }) {
+        None
+    } else {
+        let h = Vec::index(&tw.hall, cat as usize);
+        let mut body: Vec<u32> = Vec::with_capacity(8usize);
+        for(0usize..8usize) { k => Vec::push(&mut body, h.body[k]); };
+        Some(HallRec {
+            valid: h.valid,
+            entity_uid: h.entity_uid,
+            gid: h.gid,
+            clade_id: h.clade_id,
+            gen: h.gen,
+            category: h.category,
+            value: h.value,
+            wx: h.wx,
+            wy: h.wy,
+            diet: h.diet,
+            r: h.rgb[0],
+            g: h.rgb[1],
+            b: h.rgb[2],
+            body: body,
+            sci_name: String::from_str(String::as_str(&h.sci_name))
+        })
+    }
+}
+
+pub fn niche_dot_count(tw: &TreeWorld) -> i32 {
+    sim_tree::niche_dot_count(tw)
+}
+
+pub fn get_niche_dot(tw: &TreeWorld, idx: i32) -> Option<NicheDot> {
+    if(idx < 0i32 or { (idx as usize) >= Vec::len(&tw.niche_dots) }) {
+        None
+    } else {
+        let d = *Vec::index(&tw.niche_dots, idx as usize);
+        Some(NicheDot {
+            diet: d.diet,
+            mass: d.mass,
+            longevity: d.longevity,
+            repro_mat: d.repro_mat,
+            mut_global: d.mut_global,
+            r: d.rgb[0],
+            g: d.rgb[1],
+            b: d.rgb[2],
+            clade_id: d.clade_id
+        })
+    }
+}
+
+// ---------------------------------------------------------------- PelagicDb Queries
+
+pub fn db_run_count(pdb: &PelagicDb) -> i32 {
+    db::db_run_count(pdb)
+}
+
+pub fn get_run(pdb: &PelagicDb, idx: i32) -> Option<RunInfo> {
+    if(idx < 0i32 or { (idx as usize) >= Vec::len(&pdb.runs) }) {
+        None
+    } else {
+        let r = Vec::index(&pdb.runs, idx as usize);
+        Some(RunInfo {
+            id: r.id,
+            created_at: r.created_at,
+            world_cfg: r.world_cfg,
+            sim_flags: r.sim_flags,
+            snap_count: r.snap_count,
+            max_gen: r.max_gen,
+            last_pop: r.last_pop,
+            max_sim_min: r.max_sim_min,
+            name: String::from_str(String::as_str(&r.name))
+        })
+    }
+}
+
+pub fn db_specimen_count(pdb: &PelagicDb) -> i32 {
+    db::db_specimen_count(pdb)
+}
+
+pub fn get_specimen(pdb: &PelagicDb, idx: i32) -> Option<SpecimenInfo> {
+    if(idx < 0i32 or { (idx as usize) >= Vec::len(&pdb.specimens) }) {
+        None
+    } else {
+        let s = Vec::index(&pdb.specimens, idx as usize);
+        let mut body: Vec<u32> = Vec::filled(8usize, 0u32);
+        let bn = if(Vec::len(&s.body) < 8usize) { Vec::len(&s.body) } else { 8usize };
+        for(0usize..bn) { k => *Vec::index_mut(&mut body, k) = *Vec::index(&s.body, k); };
+        Some(SpecimenInfo {
+            id: s.id,
+            gen: s.gen,
+            clade_id: s.clade_id,
+            has_weights: s.has_weights,
+            diet: s.diet,
+            mass: s.mass,
+            r: s.r,
+            g: s.g,
+            b: s.b,
+            body: body,
+            life_state: s.life_state,
+            evo_gene: s.evo_gene,
+            name: String::from_str(String::as_str(&s.name))
+        })
+    }
+}
+
+pub fn get_specimen_weights(pdb: &PelagicDb, idx: i32) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    let ok = db::db_get_zoo_weights(pdb, idx, &mut out);
+    if(ok == 0i32) { None } else { Some(out) }
+}
+
+pub fn db_event_count(pdb: &PelagicDb) -> i32 {
+    db::db_event_count(pdb)
+}
+
+pub fn get_event(pdb: &PelagicDb, idx: i32) -> Option<EventRow> {
+    if(idx < 0i32 or { (idx as usize) >= Vec::len(&pdb.events) }) {
+        None
+    } else {
+        let e = Vec::index(&pdb.events, idx as usize);
+        Some(EventRow {
+            id: e.id,
+            run_id: e.run_id,
+            snap_id: e.snap_id,
+            sim_min: e.sim_min,
+            kind: e.kind,
+            title: String::from_str(String::as_str(&e.title))
+        })
+    }
+}

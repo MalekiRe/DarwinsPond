@@ -1,0 +1,2850 @@
+// Pelagic Observatory — Pure-Glorious Ocean Lab Drawer, 7-Tissue Creature Designer &
+// SQLite Specimen Zoo, Saved Runs / Milestones Manager, Start / Scenario Setup Menu
+// & Help Modal (1:1 port of `native/pelagic_ui_modals.c` on `covey_ui`)
+
+use std::vec::{Vec};
+use std::text::{String};
+use covey_ui::layout::{Rect, Color};
+
+use super::ctx::{
+    DrawCtx, FONT_SANS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_MONO_BOLD,
+    min_f32, max_f32, clamp_f32, rgba, rgb, pt_in, slider_t_from_x,
+    fmt_u64, fmt_i64, fmt_i32, fmt_f1, fmt_f2,
+    push_clip, pop_clip, fill_rrect, stroke_rrect, fill_rrect_grad, stroke_rrect_grad,
+    line, circle, ring, measure_text, draw_text_baseline, draw_text_centered,
+    draw_text_right_baseline, draw_glass_panel_alpha, glass_border_default,
+    draw_pill_btn_sized, draw_min_pill, draw_pane_ctrl_btn
+};
+use super::state::{
+    UiState, TREE_TISSUE_COUNT,
+    SIM_FLAG_DAY_NIGHT, SIM_FLAG_CLIMATE, SIM_FLAG_BIOMES, SIM_FLAG_VENTS,
+    SIM_FLAG_PLASTICITY, SIM_FLAG_ABIOGENESIS, SIM_FLAG_EGGS, SIM_FLAG_NUTRIENTS,
+    SIM_FLAG_SEXUAL,
+    GENESIS_LUCA, GENESIS_RANDOM_SOUP,
+    LAB_UPKEEP, LAB_BRUSH_SZ, LAB_MIN, LAB_MAX,
+    UI_ACT_NONE, UI_ACT_CONSUMED, UI_ACT_TOGGLE_HELP, UI_ACT_LAB_SLIDER,
+    UI_ACT_CYCLE_VSYNC, UI_ACT_TOGGLE_CAUSTICS, UI_ACT_TOGGLE_ABIO,
+    UI_ACT_EVENT_BLOOM, UI_ACT_EVENT_CULL, UI_ACT_EVENT_PREDS, UI_ACT_EVENT_HERBS,
+    UI_ACT_RESET_LAB, UI_ACT_NEW_OCEAN,
+    UI_ACT_SET_WSIZE_0, UI_ACT_SET_WSIZE_1, UI_ACT_SET_WSIZE_2, UI_ACT_SET_WSIZE_3,
+    UI_ACT_SET_WSTYLE_0,
+    UI_ACT_TOGGLE_DESIGNER, UI_ACT_TOGGLE_RUNS, UI_ACT_DESIGNER_SPAWN,
+    UI_ACT_ZOO_SPAWN, UI_ACT_ZOO_DELETE, UI_ACT_RUN_LOAD, UI_ACT_RUN_FORK,
+    UI_ACT_RUN_EXPORT_CSV, UI_ACT_EVENT_JUMP,
+    UI_ACT_START_RESUME, UI_ACT_START_NEW, UI_ACT_START_DELETE, UI_ACT_TOGGLE_START,
+    UI_ACT_SIM_FLAG_CHANGED,
+    pack_body_node, default_design_body, set_tooltip_if_hovered
+};
+use sim_tree::{TreeWorld};
+use db::{PelagicDb};
+use super::ffi_data::{
+    analyze_body, find_clade_by_id,
+    db_run_count, get_run, db_specimen_count, get_specimen, db_event_count, get_event
+};
+use super::inspect::{draw_modular_body_animated};
+
+// =========================================================================
+// SHARED PALETTE, RULE FLAGS, MATH & FORMATTING HELPERS
+// =========================================================================
+
+fn tis_full_name(t: usize) -> &'static str {
+    if(t == 0usize) { "Muscle" }
+    else if(t == 1usize) { "Digest" }
+    else if(t == 2usize) { "Armor" }
+    else if(t == 3usize) { "Sensor" }
+    else if(t == 4usize) { "Storage" }
+    else if(t == 5usize) { "Venom" }
+    else { "Brood" }
+}
+
+fn tis_rgb(t: usize) -> (f32, f32, f32) {
+    if(t == 0usize) { (0.34f32, 0.88f32, 0.98f32) }
+    else if(t == 1usize) { (0.36f32, 0.92f32, 0.56f32) }
+    else if(t == 2usize) { (0.78f32, 0.86f32, 0.96f32) }
+    else if(t == 3usize) { (0.44f32, 0.94f32, 1.00f32) }
+    else if(t == 4usize) { (0.98f32, 0.78f32, 0.28f32) }
+    else if(t == 5usize) { (0.82f32, 0.36f32, 1.00f32) }
+    else { (0.98f32, 0.56f32, 0.74f32) }
+}
+
+fn tis_tip(t: usize) -> &'static str {
+    if(t == 0usize) { "Muscle Fin: increases swim thrust, speed & maneuvering" }
+    else if(t == 1usize) { "Digestive / Jaw: dual-mode grazing & actuated carnivorous bite yield" }
+    else if(t == 2usize) { "Armor Plate: hardens carapace against bites (adds mass)" }
+    else if(t == 3usize) { "Sensor Eye: expands vision range & sensory awareness" }
+    else if(t == 4usize) { "Storage Sac: expands energy reserve & starvation buffer" }
+    else if(t == 5usize) { "Venom Gland: adds toxic sting potency on bite & contact" }
+    else { "Brood / Egg Sac: invests energy into larger, tougher hatchlings (small = rapid drifting eggs)" }
+}
+
+fn flag_bit(i: usize) -> u32 {
+    if(i == 0usize) { SIM_FLAG_DAY_NIGHT }
+    else if(i == 1usize) { SIM_FLAG_CLIMATE }
+    else if(i == 2usize) { SIM_FLAG_BIOMES }
+    else if(i == 3usize) { SIM_FLAG_VENTS }
+    else if(i == 4usize) { SIM_FLAG_EGGS }
+    else if(i == 5usize) { SIM_FLAG_PLASTICITY }
+    else if(i == 6usize) { SIM_FLAG_ABIOGENESIS }
+    else if(i == 7usize) { SIM_FLAG_NUTRIENTS }
+    else { SIM_FLAG_SEXUAL }
+}
+
+fn flag_rgb(i: usize) -> (f32, f32, f32) {
+    if(i == 0usize) { (1.00f32, 0.82f32, 0.34f32) }
+    else if(i == 1usize) { (0.46f32, 0.78f32, 1.00f32) }
+    else if(i == 2usize) { (0.28f32, 0.94f32, 0.64f32) }
+    else if(i == 3usize) { (1.00f32, 0.52f32, 0.32f32) }
+    else if(i == 4usize) { (0.98f32, 0.56f32, 0.74f32) }
+    else if(i == 5usize) { (0.80f32, 0.52f32, 1.00f32) }
+    else if(i == 6usize) { (0.32f32, 0.94f32, 0.88f32) }
+    else if(i == 7usize) { (0.46f32, 0.96f32, 0.36f32) }
+    else { (1.00f32, 0.46f32, 0.82f32) }
+}
+
+fn lab_flag_lbl(i: usize) -> &'static str {
+    if(i == 0usize) { "Day/Night" }
+    else if(i == 1usize) { "Climate" }
+    else if(i == 2usize) { "Biomes" }
+    else if(i == 3usize) { "Vents" }
+    else if(i == 4usize) { "Eggs" }
+    else if(i == 5usize) { "Plast" }
+    else if(i == 6usize) { "Abio" }
+    else if(i == 7usize) { "Nutrients" }
+    else { "Mutual Mate" }
+}
+
+fn lab_flag_tip(i: usize) -> &'static str {
+    if(i == 0usize) { "Toggle live Solar Day/Night photosynthesis cycle & circadian waves" }
+    else if(i == 1usize) { "Toggle live slow Climate Eras (Bloom / Drought / Ice Age)" }
+    else if(i == 2usize) { "Toggle live Regional Biomes (Polar / Equatorial / Deep Trench)" }
+    else if(i == 3usize) { "Toggle live Hydrothermal Vents & deep chemosynthetic plumes" }
+    else if(i == 4usize) { "Toggle live Tissue 6 Brood/Egg Sacs & physical drifting eggs" }
+    else if(i == 5usize) { "Toggle live Bounded Sensory Hebbian Plasticity (lifetime learning)" }
+    else if(i == 6usize) { "Toggle live spontaneous abiogenesis near vents if population collapses" }
+    else if(i == 7usize) { "Corpse decay & hydrothermal vents enrich local water nutrients; heavy grazing depletes them, driving migrating herds & upwelling blooms." }
+    else { "Option 1 Sexual Selection: touching a neighbor also firing N4 shares ~18% egg energy & crosses genes; defaults to asexual when solo." }
+}
+
+fn start_flag_lbl(i: usize) -> &'static str {
+    if(i == 0usize) { "Day/Night" }
+    else if(i == 1usize) { "Climate Eras" }
+    else if(i == 2usize) { "Regional Biomes" }
+    else if(i == 3usize) { "Hydro Vents" }
+    else if(i == 4usize) { "Eggs & Brood" }
+    else if(i == 5usize) { "Plasticity" }
+    else if(i == 6usize) { "Abiogenesis" }
+    else if(i == 7usize) { "Nutrients" }
+    else { "Mutual Mate" }
+}
+
+fn start_flag_tip(i: usize) -> &'static str {
+    if(i == 0usize) { "Solar Day/Night cycle: oscillating sunlight drives diurnal grazing & ambush waves" }
+    else if(i == 1usize) { "Climate Eras: slow multi-generation Bloom, Drought & Ice Age environmental cycles" }
+    else if(i == 2usize) { "Regional Biomes: Polar, Equatorial & Deep Trench zones with distinct ecology" }
+    else if(i == 3usize) { "Hydrothermal Vents: deep thermal oases sustaining chemosynthetic life" }
+    else if(i == 4usize) { "Eggs & Brood: Tissue 6 Brood/Egg Sacs lay physical drifting eggs & tougher hatchlings" }
+    else if(i == 5usize) { "Plasticity: bounded sensory Hebbian learning lets swimmers adapt within one lifetime" }
+    else if(i == 6usize) { "Abiogenesis: spontaneously re-seeds primordial spores near vents if population collapses" }
+    else if(i == 7usize) { "Corpse decay & hydrothermal vents enrich local water nutrients; heavy grazing depletes them, driving migrating herds & upwelling blooms." }
+    else { "Option 1 Sexual Selection: touching a neighbor also firing N4 shares ~18% egg energy & crosses genes; defaults to asexual when solo." }
+}
+
+fn run_badge_lbl(i: usize) -> &'static str {
+    if(i == 0usize) { "Day" }
+    else if(i == 1usize) { "Clim" }
+    else if(i == 2usize) { "Bio" }
+    else if(i == 3usize) { "Vent" }
+    else if(i == 4usize) { "Eggs" }
+    else if(i == 5usize) { "Plast" }
+    else if(i == 6usize) { "Abio" }
+    else if(i == 7usize) { "Nutr" }
+    else { "Mate" }
+}
+
+fn wsize_action(idx: usize) -> i32 {
+    if(idx == 0usize) { UI_ACT_SET_WSIZE_0 }
+    else if(idx == 1usize) { UI_ACT_SET_WSIZE_1 }
+    else if(idx == 2usize) { UI_ACT_SET_WSIZE_2 }
+    else { UI_ACT_SET_WSIZE_3 }
+}
+
+fn clamp_round_u32(v: f32, lo: i32, hi: i32) -> u32 {
+    let mut q = floor(v + 0.5f32) as i32;
+    if(q < lo) { q = lo; };
+    if(q > hi) { q = hi; };
+    q as u32
+}
+
+fn sqrt_f32(x: f32) -> f32 {
+    if(x <= 0.0f32) {
+        0.0f32
+    } else {
+        let mut g = if(x < 0.0001f32) { 0.01f32 } else { 0.5f32 * (x + 1.0f32) };
+        for(0usize..10usize) {
+            _ => g = 0.5f32 * (g + x / g);
+        };
+        g
+    }
+}
+
+fn cbrt_f32(x: f32) -> f32 {
+    if(x <= 0.0f32) {
+        0.0f32
+    } else {
+        let mut g = if(x < 0.0001f32) { 0.05f32 } else { 0.5f32 * (x + 1.0f32) };
+        for(0usize..12usize) {
+            _ => g = (2.0f32 * g + x / (g * g)) * 0.33333334f32;
+        };
+        g
+    }
+}
+
+fn start_pop_max_for_size(wsize: i32) -> i32 {
+    if(wsize == 0i32) { 2300i32 }
+    else if(wsize == 1i32) { 9200i32 }
+    else if(wsize == 2i32) { 20000i32 }
+    else { 40000i32 }
+}
+
+fn clamp_start_pop(pop: i32, wsize: i32) -> i32 {
+    let hi = start_pop_max_for_size(wsize);
+    let mut p = pop;
+    if(p < 32i32) { p = 32i32; };
+    if(p > hi) { p = hi; };
+    p
+}
+
+fn start_pop_to_slider(pop: i32, wsize: i32) -> f32 {
+    let hi = start_pop_max_for_size(wsize);
+    let p = clamp_start_pop(pop, wsize);
+    if(hi <= 32i32) {
+        0.0f32
+    } else {
+        let frac = clamp_f32(((p - 32i32) as f32) / ((hi - 32i32) as f32), 0.0f32, 1.0f32);
+        cbrt_f32(frac * frac)
+    }
+}
+
+fn start_pop_from_slider(t: f32, wsize: i32) -> i32 {
+    let ct = clamp_f32(t, 0.0f32, 1.0f32);
+    let hi = start_pop_max_for_size(wsize);
+    let curved = ct * sqrt_f32(ct);
+    let pop = 32i32 + (floor(curved * ((hi - 32i32) as f32) + 0.5f32) as i32);
+    clamp_start_pop(pop, wsize)
+}
+
+fn push_2digit(out: &mut String, v: i32) {
+    let clamped = if(v < 0i32) { 0i32 } else if(v > 99i32) { 99i32 } else { v };
+    String::push(out, (((clamped / 10i32) + 48i32) as u8) as char);
+    String::push(out, (((clamped % 10i32) + 48i32) as u8) as char);
+}
+
+fn format_age_short(sim_min: f32) -> String {
+    let mut tot_m = floor(sim_min + 0.5f32) as i32;
+    if(tot_m < 0i32) { tot_m = 0i32; };
+    let days = tot_m / 1440i32;
+    let hrs  = (tot_m % 1440i32) / 60i32;
+    let mins = tot_m % 60i32;
+    let mut s = String::new();
+    if(days > 0i32) {
+        let ds = fmt_i32(days);
+        let hs = fmt_i32(hrs);
+        String::push_str(&mut s, String::as_str(&ds));
+        String::push_str(&mut s, "d ");
+        String::push_str(&mut s, String::as_str(&hs));
+        String::push(&mut s, 'h');
+    } else if(hrs > 0i32) {
+        let hs = fmt_i32(hrs);
+        String::push_str(&mut s, String::as_str(&hs));
+        String::push_str(&mut s, "h ");
+        push_2digit(&mut s, mins);
+        String::push(&mut s, 'm');
+    } else {
+        let ms = fmt_i32(mins);
+        String::push_str(&mut s, String::as_str(&ms));
+        String::push(&mut s, 'm');
+    };
+    s
+}
+
+fn fmt_signed_int(v: i32) -> String {
+    let mut s = String::new();
+    if(v >= 0i32) {
+        String::push(&mut s, '+');
+    };
+    let ns = fmt_i32(v);
+    String::push_str(&mut s, String::as_str(&ns));
+    s
+}
+
+fn str_contains_middledot(text: &str) -> Bool {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut found = false;
+    while({ i + 1usize < n and { not(found) } }) {
+        if(b[i] == 194u8 and { b[i + 1usize] == 183u8 }) {
+            found = true;
+        };
+        i = i + 1usize
+    };
+    found
+}
+
+fn compute_active_nodes(body8: &Vec<u32>) -> [i32; 8] {
+    let mut act: [i32; 8] = [0i32; 8];
+    act[0] = 1i32;
+    let n = Vec::len(body8);
+    for(1usize..8usize) {
+        k =>
+            if(k < n) {
+                let par = ((*Vec::index(body8, k)) & 7u32) as usize;
+                act[k] = if(par < k and { act[par] != 0i32 }) { 1i32 } else { 0i32 };
+            };
+    };
+    act
+}
+
+fn clamp_sel_node(st: &mut UiState) -> usize {
+    if(st.design_sel_node < 0i32) { st.design_sel_node = 0i32; };
+    if(st.design_sel_node > 7i32) { st.design_sel_node = 7i32; };
+    st.design_sel_node as usize
+}
+
+fn clamp_scroll(scroll: i32, count: i32, vis: i32) -> i32 {
+    let v = if(vis < 1i32) { 1i32 } else { vis };
+    let mut max_s = count - v;
+    if(max_s < 0i32) { max_s = 0i32; };
+    let mut sc = scroll;
+    if(sc < 0i32) { sc = 0i32; };
+    if(sc > max_s) { sc = max_s; };
+    sc
+}
+
+fn list_scroll_btns(list_r: Rect) -> (Rect, Rect) {
+    let bw = 20.0f32;
+    let bh = 18.0f32;
+    let r_up = Rect::new(list_r.x + list_r.width - bw * 2.0f32 - 10.0f32, list_r.y + 4.0f32, bw, bh);
+    let r_dn = Rect::new(list_r.x + list_r.width - bw - 6.0f32, list_r.y + 4.0f32, bw, bh);
+    (r_up, r_dn)
+}
+
+fn draw_scroll_controls(ctx: &mut DrawCtx, st: &mut UiState, list_r: Rect, scroll: i32, count: i32, vis: i32) {
+    if(count <= vis) { () } else {
+        let (r_up, r_dn) = list_scroll_btns(list_r);
+        let acc = rgb(0.32f32, 0.88f32, 1.00f32);
+        draw_pill_btn_sized(ctx, r_up, "^", scroll > 0i32, pt_in(r_up, st.mouse_x, st.mouse_y), acc, 10.0f32);
+        draw_pill_btn_sized(ctx, r_dn, "v", scroll + vis < count, pt_in(r_dn, st.mouse_x, st.mouse_y), acc, 10.0f32);
+        set_tooltip_if_hovered(st, r_up, "Scroll list up");
+        set_tooltip_if_hovered(st, r_dn, "Scroll list down");
+
+        let track_x = list_r.x + list_r.width - 5.0f32;
+        let track_y = list_r.y + 26.0f32;
+        let track_h = max_f32(24.0f32, list_r.height - 32.0f32);
+        fill_rrect(ctx, Rect::new(track_x, track_y, 3.0f32, track_h), 1.5f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.10f32));
+
+        let thumb_h = max_f32(16.0f32, track_h * ((vis as f32) / (count as f32)));
+        let max_s = (count - vis) as f32;
+        let frac = if(max_s > 0.0f32) { (scroll as f32) / max_s } else { 0.0f32 };
+        let thumb_y = track_y + frac * (track_h - thumb_h);
+        fill_rrect(ctx, Rect::new(track_x, thumb_y, 3.0f32, thumb_h), 1.5f32, rgba(0.34f32, 0.88f32, 1.00f32, 0.65f32));
+    }
+}
+
+fn draw_slider_bar(
+    ctx: &mut DrawCtx,
+    r: Rect,
+    name: &str,
+    vbuf: &str,
+    norm_in: f32,
+    cr_r: f32,
+    cr_g: f32,
+    cr_b: f32,
+    dragging: Bool,
+    dimmed: Bool
+) {
+    let norm = clamp_f32(norm_in, 0.0f32, 1.0f32);
+    let a_mul = if(dimmed) { 0.42f32 } else { 1.0f32 };
+
+    draw_text_baseline(ctx, FONT_SANS, 11.2f32, r.x, r.y + 11.0f32, name, rgba(0.82f32, 0.91f32, 0.98f32, 0.94f32 * a_mul));
+    draw_text_right_baseline(
+        ctx, FONT_MONO_BOLD, 10.8f32, r.x + r.width - 2.0f32, r.y + 11.0f32,
+        vbuf, rgba(cr_r, cr_g, cr_b, 0.96f32 * a_mul)
+    );
+
+    let tx0 = r.x + 6.0f32;
+    let tw  = max_f32(16.0f32, r.width - 12.0f32);
+    let ty  = r.y + min_f32(r.height - 7.0f32, 23.0f32);
+
+    fill_rrect(ctx, Rect::new(tx0, ty - 2.5f32, tw, 5.0f32), 2.5f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.12f32 * a_mul));
+    fill_rrect(ctx, Rect::new(tx0, ty - 2.5f32, max_f32(4.0f32, tw * norm), 5.0f32), 2.5f32, rgba(cr_r, cr_g, cr_b, 0.92f32 * a_mul));
+
+    let kx = tx0 + tw * norm;
+    let kr = if(dragging) { 6.6f32 } else { 5.2f32 };
+    circle(ctx, kx, ty, kr, rgba(0.97f32, 0.99f32, 1.0f32, 0.98f32 * a_mul));
+    ring(ctx, kx, ty, kr, 1.3f32, rgba(cr_r, cr_g, cr_b, 0.95f32 * a_mul));
+}
+
+// =========================================================================
+// 1. FROZEN STAGE 1 HELPERS & MODULAR CREATURE DESIGNER LOGIC
+// =========================================================================
+
+pub fn init_designer_defaults(st: &mut UiState) {
+    st.design_body = default_design_body();
+    st.design_diet = 0.25f32;
+    st.design_rgb = [0.28f32, 0.88f32, 0.96f32];
+    st.des_longevity = 1.45f32;
+    st.des_repro_mat = 0.65f32;
+    st.des_mut_global = 1.00f32;
+    st.design_sel_node = 1i32;
+}
+
+fn load_designer_life_from_genes(st: &mut UiState, life_state: u32, evo_gene: u32) {
+    if(life_state != 0u32) {
+        let lq = (life_state >> 24u32) & 255u32;
+        st.des_longevity = 1.10f32 + (lq as f32) * (3.40f32 / 255.0f32);
+    } else {
+        st.des_longevity = 1.45f32;
+    };
+    if(evo_gene != 0u32) {
+        let rq = evo_gene & 63u32;
+        let mq = (evo_gene >> 6u32) & 63u32;
+        st.des_repro_mat  = 0.35f32 + (rq as f32) * (0.60f32 / 63.0f32);
+        st.des_mut_global = 0.15f32 + (mq as f32) * (3.35f32 / 63.0f32);
+    } else {
+        st.des_repro_mat  = 0.65f32;
+        st.des_mut_global = 1.00f32;
+    };
+}
+
+fn decode_specimen_longevity(life_state: u32) -> f32 {
+    if(life_state == 0u32) {
+        1.45f32
+    } else {
+        let lq = (life_state >> 24u32) & 255u32;
+        1.10f32 + (lq as f32) * (3.40f32 / 255.0f32)
+    }
+}
+
+pub fn load_designer_from_clade(st: &mut UiState, tw: &TreeWorld, clade_id: i32) {
+    match(find_clade_by_id(tw, clade_id)) {
+        Some(c) =>
+            let mut body: Vec<u32> = Vec::with_capacity(8usize);
+            for(0usize..8usize) {
+                k =>
+                    let w = if(k < Vec::len(&c.cur_body)) {
+                        (*Vec::index(&c.cur_body, k)) & 16777215u32
+                    } else {
+                        0u32
+                    };
+                    Vec::push(&mut body, w);
+            };
+            st.design_body = body;
+            st.design_diet = clamp_f32(c.cur_diet, 0.0f32, 1.0f32);
+            st.design_rgb = [c.cur_r, c.cur_g, c.cur_b];
+            st.des_longevity = 1.45f32;
+            st.des_repro_mat = 0.65f32;
+            st.des_mut_global = 1.00f32;
+            st.design_sel_node = 0i32,
+        None => ()
+    }
+}
+
+pub fn designer_life_gene(st: &UiState) -> u32 {
+    let long_q = clamp_round_u32((st.des_longevity - 1.10f32) * (255.0f32 / 3.40f32), 0i32, 255i32);
+    4095u32 | (long_q << 24u32)
+}
+
+pub fn designer_evo_gene(st: &UiState) -> u32 {
+    let rmat_q = clamp_round_u32((st.des_repro_mat - 0.35f32) * (63.0f32 / 0.60f32), 0i32, 63i32);
+    let mutg_q = clamp_round_u32((st.des_mut_global - 0.15f32) * (63.0f32 / 3.35f32), 0i32, 63i32);
+    rmat_q
+        | (mutg_q << 6u32)
+        | (9u32 << 12u32)
+        | (9u32 << 17u32)
+        | (9u32 << 22u32)
+        | (9u32 << 27u32)
+}
+
+fn apply_designer_slider(st: &mut UiState, si: usize, t_in: f32) {
+    let t = clamp_f32(t_in, 0.0f32, 1.0f32);
+    if(si == 3usize) {
+        st.design_diet = t;
+    } else if(si == 4usize) {
+        st.des_longevity = 1.10f32 + t * (4.50f32 - 1.10f32);
+    } else if(si == 5usize) {
+        st.des_repro_mat = 0.35f32 + t * (0.95f32 - 0.35f32);
+    } else if(si == 6usize) {
+        st.des_mut_global = 0.15f32 + t * (3.50f32 - 0.15f32);
+    } else {
+        let k = clamp_sel_node(st);
+        let active = compute_active_nodes(&st.design_body);
+        if(active[k] != 0i32 and { k < Vec::len(&st.design_body) }) {
+            let nd  = *Vec::index(&st.design_body, k);
+            let hi  = nd & 4278190080u32; // 0xFF000000
+            let par = nd & 7u32;
+            let tis = (nd >> 3u32) & 7u32;
+            let mut aq  = (nd >> 6u32) & 63u32;
+            let mut lq  = (nd >> 12u32) & 31u32;
+            let mut rq  = (nd >> 17u32) & 31u32;
+            let sym = (nd >> 22u32) & 1u32;
+            let jch = (nd >> 23u32) & 1u32;
+            if(si == 0usize) {
+                if(k > 0usize) { aq = clamp_round_u32(t * 63.0f32, 0i32, 63i32); };
+            } else if(si == 1usize) {
+                lq = clamp_round_u32(t * 31.0f32, 0i32, 31i32);
+            } else if(si == 2usize) {
+                rq = clamp_round_u32(t * 31.0f32, 0i32, 31i32);
+            } else { () };
+            *Vec::index_mut(&mut st.design_body, k) = hi | pack_body_node(par, tis, aq, lq, rq, sym, jch);
+        };
+    };
+}
+
+fn designer_set_tissue(st: &mut UiState, new_tis_in: u32) {
+    let new_tis = if((new_tis_in as usize) >= TREE_TISSUE_COUNT) { 0u32 } else { new_tis_in };
+    let k = clamp_sel_node(st);
+    let active = compute_active_nodes(&st.design_body);
+    if(k < Vec::len(&st.design_body)) {
+        let nd  = *Vec::index(&st.design_body, k);
+        let hi  = nd & 4278190080u32;
+        let mut par = nd & 7u32;
+        let aq  = (nd >> 6u32) & 63u32;
+        let mut lq  = (nd >> 12u32) & 31u32;
+        let mut rq  = (nd >> 17u32) & 31u32;
+        let sym = (nd >> 22u32) & 1u32;
+        let jch = (nd >> 23u32) & 1u32;
+        if(active[k] == 0i32 and { k > 0usize }) {
+            par = 0u32;
+            if(lq < 4u32) { lq = 10u32; };
+            if(rq < 3u32) { rq = 6u32; };
+        };
+        *Vec::index_mut(&mut st.design_body, k) = hi | pack_body_node(par, new_tis, aq, lq, rq, sym, jch);
+    };
+}
+
+fn designer_cycle_parent(st: &mut UiState, dir: i32) {
+    let k = clamp_sel_node(st);
+    if(k == 0usize or { k >= Vec::len(&st.design_body) }) { () } else {
+        let active = compute_active_nodes(&st.design_body);
+        if(active[k] == 0i32) { () } else {
+            let mut valid: [u32; 8] = [0u32; 8];
+            let mut vcnt = 0usize;
+            for(0usize..k) {
+                p =>
+                    if(active[p] != 0i32) {
+                        valid[vcnt] = p as u32;
+                        vcnt = vcnt + 1usize;
+                    };
+            };
+            if(vcnt > 1usize) {
+                let nd  = *Vec::index(&st.design_body, k);
+                let hi  = nd & 4278190080u32;
+                let par = nd & 7u32;
+                let mut cur_i = 0i32;
+                let mut idx = 0usize;
+                let mut found = false;
+                while({ idx < vcnt and { not(found) } }) {
+                    if(valid[idx] == par) {
+                        cur_i = idx as i32;
+                        found = true;
+                    };
+                    idx = idx + 1usize
+                };
+                let vc_i = vcnt as i32;
+                let nxt = ((cur_i + dir + vc_i) % vc_i) as usize;
+                let new_par = valid[nxt];
+                let cleared = nd & 4294967288u32; // ~7u32
+                *Vec::index_mut(&mut st.design_body, k) = hi | cleared | (new_par & 7u32);
+            };
+        }
+    }
+}
+
+fn designer_toggle_sym(st: &mut UiState) {
+    let k = clamp_sel_node(st);
+    if(k > 0usize and { k < Vec::len(&st.design_body) }) {
+        let active = compute_active_nodes(&st.design_body);
+        if(active[k] != 0i32) {
+            let cur = *Vec::index(&st.design_body, k);
+            *Vec::index_mut(&mut st.design_body, k) = cur ^ (1u32 << 22u32);
+        };
+    };
+}
+
+fn designer_add_node(st: &mut UiState) {
+    let active = compute_active_nodes(&st.design_body);
+    let sel = clamp_sel_node(st);
+
+    let mut target = -1i32;
+    if(sel >= 1usize and { active[sel] == 0i32 }) {
+        target = sel as i32;
+    } else {
+        let mut j = 1usize;
+        while({ j < 8usize and { target < 0i32 } }) {
+            if(active[j] == 0i32) { target = j as i32; };
+            j = j + 1usize
+        };
+    };
+
+    if(target >= 1i32 and { (target as usize) < Vec::len(&st.design_body) }) {
+        let t = target as usize;
+        let par = if(sel < t and { active[sel] != 0i32 }) { sel as u32 } else { 0u32 };
+        let def_tis: [u32; 8] = [4u32, 0u32, 1u32, 3u32, 0u32, 2u32, 5u32, 0u32];
+        let def_ang: [u32; 8] = [32u32, 0u32, 32u32, 40u32, 49u32, 22u32, 54u32, 12u32];
+        let tis = def_tis[t];
+        let aq  = def_ang[t];
+        let sym = if(t >= 3usize) { 1u32 } else { 0u32 };
+        let jch = if(tis == 0u32) { 1u32 } else { 0u32 };
+        let hi  = (*Vec::index(&st.design_body, t)) & 4278190080u32;
+        *Vec::index_mut(&mut st.design_body, t) = hi | pack_body_node(par, tis, aq, 10u32, 6u32, sym, jch);
+        st.design_sel_node = target;
+    };
+}
+
+fn designer_prune_node(st: &mut UiState) {
+    let mut active = compute_active_nodes(&st.design_body);
+    let mut k = clamp_sel_node(st) as i32;
+
+    if(k <= 0i32 or { active[k as usize] == 0i32 }) {
+        k = -1i32;
+        let mut j = 7i32;
+        while({ j >= 1i32 and { k < 0i32 } }) {
+            if(active[j as usize] != 0i32) { k = j; };
+            j = j - 1i32
+        };
+    };
+
+    if(k >= 1i32 and { (k as usize) < Vec::len(&st.design_body) }) {
+        let ku = k as usize;
+        let mask = 4294967288u32; // ~7u32
+        let cur = *Vec::index(&st.design_body, ku);
+        *Vec::index_mut(&mut st.design_body, ku) = (cur & mask) | 7u32;
+
+        active = compute_active_nodes(&st.design_body);
+        for(1usize..8usize) {
+            j =>
+                if(active[j] == 0i32 and { j < Vec::len(&st.design_body) }) {
+                    let cj = *Vec::index(&st.design_body, j);
+                    *Vec::index_mut(&mut st.design_body, j) = (cj & mask) | 7u32;
+                };
+        };
+
+        let mut prev = k - 1i32;
+        let mut found = false;
+        while({ prev >= 0i32 and { not(found) } }) {
+            if(active[prev as usize] != 0i32) {
+                st.design_sel_node = prev;
+                found = true;
+            };
+            prev = prev - 1i32
+        };
+    };
+}
+
+// =========================================================================
+// 2. LAB SETTINGS & SANDBOX DRAWER (`draw_lab_drawer`)
+// =========================================================================
+
+pub fn draw_lab_drawer(ctx: &mut DrawCtx, st: &mut UiState) {
+    if(st.show_lab == 0i32) { () } else {
+        let allow_tips = st.show_help == 0i32
+            and { st.show_start_menu == 0i32 }
+            and { st.show_tree == 0i32 }
+            and { st.show_designer == 0i32 }
+            and { st.show_runs == 0i32 };
+
+        let l = st.layout;
+
+        if(st.min_lab == 1i32) {
+            let hov = pt_in(l.lab_card, st.mouse_x, st.mouse_y);
+            draw_min_pill(ctx, l.lab_card, "Ocean Lab", rgb(0.28f32, 0.94f32, 0.72f32), hov);
+            if(allow_tips) {
+                set_tooltip_if_hovered(st, l.lab_card, "Expand Ocean Lab & Live Simulation Rules");
+            };
+        } else {
+            draw_glass_panel_alpha(ctx, l.lab_card, 14.0f32, 0.84f32, glass_border_default());
+
+            let x = l.lab_card.x + 14.0f32;
+            let y = l.lab_card.y + 24.0f32;
+            draw_text_baseline(ctx, FONT_BOLD, 13.0f32, x, y, "OCEAN LAB & SANDBOX CONTROLS", rgba(0.28f32, 0.94f32, 0.72f32, 0.98f32));
+
+            if(l.btn_lab_min.width > 1.0f32) {
+                draw_pane_ctrl_btn(ctx, l.btn_lab_min, 0i32, pt_in(l.btn_lab_min, st.mouse_x, st.mouse_y));
+                if(allow_tips) {
+                    set_tooltip_if_hovered(st, l.btn_lab_min, "Minimize Ocean Lab to a compact corner pill");
+                };
+            };
+
+            // 6 Continuous Lab Sliders
+            let s_names: [&'static str; 6] = [
+                "Algae Growth", "Mutation Rate", "Metabolic Tax",
+                "Ocean Currents", "Bite Force", "Tool Brush Size"
+            ];
+            let s_tips: [&'static str; 6] = [
+                "Phytoplankton photosynthesis & nutrient bloom speed (0.20x - 3.00x)",
+                "Genome & modular body-plan mutation frequency (0.25x - 4.00x)",
+                "Base metabolic energy upkeep cost per tick (30% - 250%)",
+                "Ambient ocean gyre & hydrothermal current strength (0.00x - 2.50x)",
+                "Predatory jaw-snap bite damage & scavenging yield (0.00x - 2.00x)",
+                "Radius of interactive god-tool brushes (Stir, Algae, Meat, Sculpt, Mutate)"
+            ];
+            let s_r: [f32; 6] = [0.24f32, 0.82f32, 1.00f32, 0.26f32, 1.00f32, 0.72f32];
+            let s_g: [f32; 6] = [0.94f32, 0.48f32, 0.78f32, 0.88f32, 0.36f32, 0.88f32];
+            let s_b: [f32; 6] = [0.56f32, 1.00f32, 0.24f32, 1.00f32, 0.40f32, 0.98f32];
+
+            for(0usize..6usize) {
+                i =>
+                    let r = l.lab_slider[i];
+                    let val = st.lab_val[i];
+                    let norm = (val - LAB_MIN[i]) / (LAB_MAX[i] - LAB_MIN[i]);
+                    let vbuf = if(i == LAB_UPKEEP) {
+                        let p = floor(val * 100.0f32 + 0.5f32) as i32;
+                        let mut s = fmt_i32(p);
+                        String::push(&mut s, '%');
+                        s
+                    } else if(i == LAB_BRUSH_SZ) {
+                        let px = floor(val * (st.width as f32) + 0.5f32) as i32;
+                        let mut s = fmt_i32(px);
+                        String::push_str(&mut s, " px");
+                        s
+                    } else {
+                        let mut s = fmt_f2(val);
+                        String::push(&mut s, 'x');
+                        s
+                    };
+                    draw_slider_bar(
+                        ctx, r, s_names[i], String::as_str(&vbuf), norm,
+                        s_r[i], s_g[i], s_b[i],
+                        st.dragging_id == (1i32 + (i as i32)), false
+                    );
+                    if(allow_tips) { set_tooltip_if_hovered(st, r, s_tips[i]); };
+            };
+
+            // Frame pacing & optics toggles (VSync / Mailbox / Uncap + Caustics + Biolum)
+            let vs_lbl = if(st.vsync_mode == 0i32) { "VSync" }
+                else if(st.vsync_mode == 1i32) { "Mailbox" }
+                else { "Uncap" };
+            let caust_lbl = if(st.show_caustics != 0i32) { "Caustics + Biolum" } else { "No Caust + Biolum" };
+            draw_pill_btn_sized(
+                ctx, l.btn_vsync, vs_lbl, st.vsync_mode == 0i32,
+                pt_in(l.btn_vsync, st.mouse_x, st.mouse_y), rgb(0.28f32, 0.88f32, 1.0f32), 10.5f32
+            );
+            draw_pill_btn_sized(
+                ctx, l.btn_caust, caust_lbl, st.show_caustics != 0i32,
+                pt_in(l.btn_caust, st.mouse_x, st.mouse_y), rgb(0.28f32, 0.88f32, 1.0f32), 10.2f32
+            );
+            if(allow_tips) {
+                set_tooltip_if_hovered(st, l.btn_vsync, "Cycle Vulkan present mode: VSync / Mailbox / Uncapped");
+                set_tooltip_if_hovered(st, l.btn_caust, "Toggle daytime underwater solar caustics & nocturnal creature bioluminescence");
+            };
+
+            // 3x3 Live Simulation Rules Grid (all 9 flags)
+            if(l.btn_lab_flag[0].width > 1.0f32) {
+                draw_text_baseline(
+                    ctx, FONT_BOLD, 10.2f32, x, l.btn_lab_flag[0].y - 5.0f32,
+                    "LIVE SIMULATION RULES", rgba(0.54f32, 0.88f32, 1.00f32, 0.90f32)
+                );
+                for(0usize..9usize) {
+                    i =>
+                        let fr = l.btn_lab_flag[i];
+                        let on = (st.sim_flags & flag_bit(i)) != 0u32;
+                        let (cr, cg, cb) = flag_rgb(i);
+                        draw_pill_btn_sized(
+                            ctx, fr, lab_flag_lbl(i), on,
+                            pt_in(fr, st.mouse_x, st.mouse_y), rgb(cr, cg, cb), 10.0f32
+                        );
+                        if(allow_tips) { set_tooltip_if_hovered(st, fr, lab_flag_tip(i)); };
+                };
+            };
+
+            // Disaster Lab · Shocks (+ active Solar Winter countdown badge!)
+            draw_text_baseline(
+                ctx, FONT_BOLD, 10.5f32, x, l.btn_ev_bloom.y - 6.0f32,
+                "DISASTER LAB · SHOCKS", rgba(0.98f32, 0.72f32, 0.44f32, 0.92f32)
+            );
+
+            let winter_on = st.solar_winter_rem_min > 0.01f32;
+            if(winter_on) {
+                let mut wbadge = String::from_str("WINTER ");
+                let wnum = fmt_f1(st.solar_winter_rem_min);
+                String::push_str(&mut wbadge, String::as_str(&wnum));
+                String::push(&mut wbadge, 'm');
+                let tw = measure_text(ctx, FONT_MONO_BOLD, 9.2f32, String::as_str(&wbadge));
+                let bw = tw + 14.0f32;
+                let bh = 15.0f32;
+                let bx = l.btn_ev_cull.x + l.btn_ev_cull.width - bw;
+                let by = l.btn_ev_bloom.y - 17.5f32;
+                let br = Rect::new(bx, by, bw, bh);
+                fill_rrect(ctx, br, 7.5f32, rgba(0.16f32, 0.48f32, 0.78f32, 0.38f32));
+                stroke_rrect(ctx, br, 7.5f32, 0.9f32, rgba(0.44f32, 0.86f32, 1.00f32, 0.85f32));
+                draw_text_centered(
+                    ctx, FONT_MONO_BOLD, 9.2f32, bx + bw * 0.5f32, by + bh * 0.5f32,
+                    String::as_str(&wbadge), rgba(0.78f32, 0.95f32, 1.00f32, 0.98f32)
+                );
+            };
+
+            let wbtn_lbl = if(winter_on) {
+                let mut s = String::from_str("Winter (");
+                let wn = fmt_i32(floor(st.solar_winter_rem_min + 0.5f32) as i32);
+                String::push_str(&mut s, String::as_str(&wn));
+                String::push_str(&mut s, "m)");
+                s
+            } else {
+                String::from_str("Solar Winter")
+            };
+            draw_pill_btn_sized(
+                ctx, l.btn_ev_bloom, String::as_str(&wbtn_lbl), winter_on,
+                pt_in(l.btn_ev_bloom, st.mouse_x, st.mouse_y), rgb(0.36f32, 0.80f32, 1.00f32), 10.8f32
+            );
+            draw_pill_btn_sized(
+                ctx, l.btn_ev_cull, "Nutrient Drought", false,
+                pt_in(l.btn_ev_cull, st.mouse_x, st.mouse_y), rgb(0.98f32, 0.64f32, 0.24f32), 10.6f32
+            );
+            draw_pill_btn_sized(
+                ctx, l.btn_ev_preds, "Mass Mutator", false,
+                pt_in(l.btn_ev_preds, st.mouse_x, st.mouse_y), rgb(0.82f32, 0.44f32, 1.00f32), 10.8f32
+            );
+            draw_pill_btn_sized(
+                ctx, l.btn_ev_herbs, "Apex Invasion", false,
+                pt_in(l.btn_ev_herbs, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.34f32, 0.38f32), 10.8f32
+            );
+            if(allow_tips) {
+                set_tooltip_if_hovered(st, l.btn_ev_bloom, "30-min Solar Winter: dims algae growth & boosts cold upkeep, then auto-restores (logs Tree Era)");
+                set_tooltip_if_hovered(st, l.btn_ev_cull,  "Nutrient Drought: strips 90% dissolved nutrients & 65% ocean algae to drive starvation selection");
+                set_tooltip_if_hovered(st, l.btn_ev_preds, "Mass Mutator: global radiation pulse mutating ~35% of living brains, bodies & life genes");
+                set_tooltip_if_hovered(st, l.btn_ev_herbs, "Apex Invasion: unleash a hunting pod of saved Zoo apex predators (or built-in carnivores)");
+            };
+
+            // New Scenario World Size (4) & Map Style (3)
+            let cur_sz_s = if(st.cur_world_size == 0i32) { "3.8k" }
+                else if(st.cur_world_size == 1i32) { "15.4k" }
+                else if(st.cur_world_size == 2i32) { "34.6k" }
+                else { "66.6k" };
+            let cur_st_s = if(st.cur_world_style == 0i32) { "Archip." }
+                else if(st.cur_world_style == 1i32) { "Atolls" }
+                else { "Open" };
+            let mut sc_hdr = String::from_str("NEW SCENARIO (Now: ");
+            String::push_str(&mut sc_hdr, cur_sz_s);
+            String::push(&mut sc_hdr, ' ');
+            String::push_str(&mut sc_hdr, cur_st_s);
+            String::push(&mut sc_hdr, ')');
+            draw_text_baseline(
+                ctx, FONT_BOLD, 10.5f32, x, l.btn_wsize[0].y - 6.0f32,
+                String::as_str(&sc_hdr), rgba(1.00f32, 0.80f32, 0.34f32, 0.92f32)
+            );
+
+            let sz_lbls: [&'static str; 4] = ["Small 3.8k", "Med 15k", "Large 34k", "Mega 65k"];
+            let sz_tips: [&'static str; 4] = [
+                "Next ocean capacity: Small (3,840 max swimmers — ultra-fast generations)",
+                "Next ocean capacity: Medium (15,360 max swimmers — balanced observatory)",
+                "Next ocean capacity: Large (34,560 max swimmers — vast archipelago)",
+                "Next ocean capacity: Mega (66,560 max swimmers — epic multi-biome archipelago)"
+            ];
+            let st_lbls: [&'static str; 3] = ["Archipelago", "Atolls", "Open Sea"];
+            let st_tips: [&'static str; 3] = [
+                "Next ocean topology: Winding volcanic archipelago islands & straits",
+                "Next ocean topology: Ringed coral atoll lagoons with narrow passes",
+                "Next ocean topology: Unbounded open pelagic sea with deep gyres"
+            ];
+            for(0usize..4usize) {
+                i =>
+                    draw_pill_btn_sized(
+                        ctx, l.btn_wsize[i], sz_lbls[i], st.next_world_size == (i as i32),
+                        pt_in(l.btn_wsize[i], st.mouse_x, st.mouse_y), rgb(0.28f32, 0.90f32, 1.00f32), 9.6f32
+                    );
+                    if(allow_tips) { set_tooltip_if_hovered(st, l.btn_wsize[i], sz_tips[i]); };
+            };
+            for(0usize..3usize) {
+                i =>
+                    draw_pill_btn_sized(
+                        ctx, l.btn_wstyle[i], st_lbls[i], st.next_world_style == (i as i32),
+                        pt_in(l.btn_wstyle[i], st.mouse_x, st.mouse_y), rgb(0.24f32, 0.94f32, 0.64f32), 10.2f32
+                    );
+                    if(allow_tips) { set_tooltip_if_hovered(st, l.btn_wstyle[i], st_tips[i]); };
+            };
+
+            draw_pill_btn_sized(
+                ctx, l.btn_lab_reset, "Reset Sliders", false,
+                pt_in(l.btn_lab_reset, st.mouse_x, st.mouse_y), rgb(0.65f32, 0.82f32, 0.96f32), 11.0f32
+            );
+            draw_pill_btn_sized(
+                ctx, l.btn_new_ocean, "New Ocean [R]", true,
+                pt_in(l.btn_new_ocean, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.78f32, 0.26f32), 11.0f32
+            );
+            if(allow_tips) {
+                set_tooltip_if_hovered(st, l.btn_lab_reset, "Restore all 6 lab physics & ecology sliders to defaults");
+                set_tooltip_if_hovered(st, l.btn_new_ocean, "Generate a fresh SQLite ocean run using selected Size & Map Style [R]");
+            };
+
+            // Telemetry footer
+            let mut tbuf = String::from_str("Births ");
+            let bs = fmt_u64(st.total_births);
+            let bt = fmt_u64(st.total_bites);
+            String::push_str(&mut tbuf, String::as_str(&bs));
+            String::push_str(&mut tbuf, " · Bites ");
+            String::push_str(&mut tbuf, String::as_str(&bt));
+            draw_text_baseline(
+                ctx, FONT_MONO, 10.0f32, x, l.lab_card.y + l.lab_card.height - 10.0f32,
+                String::as_str(&tbuf), rgba(0.58f32, 0.76f32, 0.88f32, 0.82f32)
+            );
+        }
+    }
+}
+
+// =========================================================================
+// 3. MODULAR CREATURE DESIGNER & SPECIMEN BANK / ZOO (`draw_designer_modal`)
+// =========================================================================
+
+fn zoo_list_metrics(list_r: Rect, count: i32) -> (i32, f32, f32) {
+    let hdr_pad = if(count > 0i32) { 26.0f32 } else { 8.0f32 };
+    let top_y = list_r.y + hdr_pad;
+    let pitch = 66.0f32;
+    let raw_vis = floor((list_r.y + list_r.height - top_y - 6.0f32) / pitch) as i32;
+    let vis = if(raw_vis < 1i32) { 1i32 } else { raw_vis };
+    (vis, top_y, pitch)
+}
+
+fn zoo_card_rect(list_r: Rect, top_y: f32, pitch: f32, slot: i32, has_scroll: Bool) -> Rect {
+    let pad_r = if(has_scroll) { 12.0f32 } else { 8.0f32 };
+    Rect::new(
+        list_r.x + 8.0f32,
+        top_y + (slot as f32) * pitch,
+        max_f32(40.0f32, list_r.width - 8.0f32 - pad_r),
+        pitch - 6.0f32
+    )
+}
+
+pub fn draw_designer_modal(ctx: &mut DrawCtx, st: &mut UiState, pdb: &PelagicDb) {
+    if(st.show_designer == 0i32) { () } else {
+        let l = st.layout;
+
+        // Dimmed backdrop
+        fill_rrect(ctx, Rect::new(0.0f32, 0.0f32, st.width as f32, st.height as f32), 0.0f32, rgba(0.01f32, 0.025f32, 0.055f32, 0.64f32));
+        draw_glass_panel_alpha(ctx, l.design_card, 16.0f32, 0.92f32, glass_border_default());
+
+        // Header
+        let hx = l.design_card.x + 20.0f32;
+        let hy = l.design_card.y + 32.0f32;
+        draw_text_baseline(ctx, FONT_BOLD, 17.5f32, hx, hy, "MODULAR CREATURE DESIGNER & SPECIMEN ZOO", rgba(0.34f32, 0.94f32, 0.86f32, 0.98f32));
+
+        draw_pill_btn_sized(
+            ctx, l.btn_design_close, "Close", false,
+            pt_in(l.btn_design_close, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.42f32, 0.42f32), 11.5f32
+        );
+        set_tooltip_if_hovered(st, l.btn_design_close, "Close Creature Designer & Specimen Zoo [B] or [Esc]");
+
+        // ---- LEFT COLUMN: LIVE MODULAR BLUEPRINT PREVIEW ----
+        let active = compute_active_nodes(&st.design_body);
+        let sel = clamp_sel_node(st);
+        let analysis = analyze_body(&st.design_body);
+
+        let left_x = l.design_card.x + 16.0f32;
+        let left_w = max_f32(220.0f32, l.btn_design_node[0].x - left_x - 16.0f32);
+        let prev_y = l.design_card.y + 56.0f32;
+        let prev_h = max_f32(220.0f32, l.design_card.height - 72.0f32);
+        let prev_box = Rect::new(left_x, prev_y, left_w, prev_h);
+
+        fill_rrect(ctx, prev_box, 12.0f32, rgba(0.012f32, 0.032f32, 0.068f32, 0.82f32));
+        stroke_rrect(ctx, prev_box, 12.0f32, 1.0f32, rgba(0.30f32, 0.84f32, 1.00f32, 0.28f32));
+
+        let stage_h = prev_box.height * 0.52f32;
+        let prev_clip = push_clip(ctx, Rect::new(prev_box.x + 1.0f32, prev_box.y + 1.0f32, prev_box.width - 2.0f32, prev_box.height - 2.0f32));
+
+        // Subtle blueprint grid lines inside upper preview stage
+        let gcol = rgba(0.34f32, 0.82f32, 1.00f32, 0.06f32);
+        let mut gx = prev_box.x + 24.0f32;
+        while({ gx < prev_box.x + prev_box.width }) {
+            line(ctx, gx, prev_box.y, gx, prev_box.y + stage_h, 0.7f32, gcol);
+            gx = gx + 24.0f32
+        };
+        let mut gy = prev_box.y + 24.0f32;
+        while({ gy < prev_box.y + stage_h }) {
+            line(ctx, prev_box.x, gy, prev_box.x + prev_box.width, gy, 0.7f32, gcol);
+            gy = gy + 24.0f32
+        };
+
+        draw_text_baseline(ctx, FONT_BOLD, 10.5f32, prev_box.x + 12.0f32, prev_box.y + 19.0f32, "LIVE MODULAR BLUEPRINT", rgba(0.56f32, 0.84f32, 0.96f32, 0.86f32));
+
+        // Live animated swimmer preview
+        let pcx = prev_box.x + prev_box.width * 0.50f32;
+        let pcy = prev_box.y + stage_h * 0.54f32;
+        let psc = max_f32(52.0f32, min_f32(prev_box.width * 0.64f32, stage_h * 0.70f32));
+        let dcol = rgb(st.design_rgb[0], st.design_rgb[1], st.design_rgb[2]);
+        draw_modular_body_animated(ctx, &st.design_body, pcx, pcy, psc * 0.5f32, dcol, st.design_diet, st.anim_time_s);
+
+        // Horizontal divider
+        let div_y = prev_box.y + stage_h;
+        line(ctx, prev_box.x + 12.0f32, div_y, prev_box.x + prev_box.width - 12.0f32, div_y, 1.0f32, rgba(0.34f32, 0.84f32, 1.00f32, 0.18f32));
+
+        // Live computed tissue summary
+        let sx = prev_box.x + 14.0f32;
+        let mut sy = div_y + 18.0f32;
+        let mut anat_s = String::from_str("ANATOMY (");
+        let seg_s = fmt_i32(analysis.segs);
+        String::push_str(&mut anat_s, String::as_str(&seg_s));
+        String::push_str(&mut anat_s, " SEGS)");
+        draw_text_baseline(ctx, FONT_BOLD, 12.0f32, sx, sy, String::as_str(&anat_s), rgba(0.34f32, 0.92f32, 1.00f32, 0.96f32));
+
+        sy = sy + 17.0f32;
+        let d_tag = if(st.design_diet < 0.35f32) { "Plant-Lean" }
+            else if(st.design_diet > 0.65f32) { "Meat-Lean" }
+            else { "Omnivore" };
+        let dr = 0.24f32 + st.design_diet * 0.76f32;
+        let dg = 0.92f32 - st.design_diet * 0.54f32;
+        let db = 0.54f32 - st.design_diet * 0.20f32;
+        let mut diet_s = String::from_str(d_tag);
+        String::push_str(&mut diet_s, " (");
+        let dpct = fmt_i32(floor(st.design_diet * 100.0f32 + 0.5f32) as i32);
+        String::push_str(&mut diet_s, String::as_str(&dpct));
+        String::push_str(&mut diet_s, "% meat)");
+        draw_text_baseline(ctx, FONT_MONO_BOLD, 10.8f32, sx, sy, String::as_str(&diet_s), rgba(dr, dg, db, 0.96f32));
+
+        // 7 Tissue counters (2 cols x 4 rows)
+        let tcol_w = max_f32(90.0f32, (prev_box.width - 28.0f32) * 0.5f32);
+        let ty0 = sy + 18.0f32;
+        for(0usize..TREE_TISSUE_COUNT) {
+            t =>
+                let tx = sx + ((t % 2usize) as f32) * tcol_w;
+                let ty = ty0 + ((t / 2usize) as f32) * 17.5f32;
+                let cnt = if(t < Vec::len(&analysis.tissues)) { *Vec::index(&analysis.tissues, t) } else { 0i32 };
+                let (tr, tg, tb) = tis_rgb(t);
+                circle(ctx, tx + 4.5f32, ty - 3.6f32, 3.5f32, rgba(tr, tg, tb, if(cnt > 0i32) { 0.96f32 } else { 0.28f32 }));
+                let mut tlbl = String::from_str(tis_full_name(t));
+                String::push_str(&mut tlbl, ": ");
+                let cs = fmt_i32(cnt);
+                String::push_str(&mut tlbl, String::as_str(&cs));
+                draw_text_baseline(ctx, FONT_MONO_BOLD, 10.4f32, tx + 13.0f32, ty, String::as_str(&tlbl), rgba(tr, tg, tb, if(cnt > 0i32) { 0.96f32 } else { 0.36f32 }));
+        };
+
+        // Compact Life-History & Evolvability summary pills
+        let lhy = ty0 + 4.0f32 * 17.5f32 + 8.0f32;
+        if(lhy + 18.0f32 < prev_box.y + prev_box.height - 24.0f32) {
+            let mut lh0 = String::from_str("Long ");
+            let ls = fmt_f2(st.des_longevity);
+            String::push_str(&mut lh0, String::as_str(&ls));
+            String::push_str(&mut lh0, "×");
+
+            let mut lh1 = String::from_str("Pub ");
+            let ps = fmt_i32(floor(st.des_repro_mat * 100.0f32 + 0.5f32) as i32);
+            String::push_str(&mut lh1, String::as_str(&ps));
+            String::push(&mut lh1, '%');
+
+            let mut lh2 = String::from_str("Mut ");
+            let ms = fmt_f2(st.des_mut_global);
+            String::push_str(&mut lh2, String::as_str(&ms));
+            String::push_str(&mut lh2, "×");
+
+            let lh_r: [f32; 3] = [0.965f32, 0.239f32, 0.784f32];
+            let lh_g: [f32; 3] = [0.788f32, 0.898f32, 0.486f32];
+            let lh_b: [f32; 3] = [0.341f32, 0.627f32, 1.000f32];
+            let bw3 = (prev_box.width - 28.0f32 - 10.0f32) / 3.0f32;
+
+            for(0usize..3usize) {
+                b =>
+                    let bx = sx + (bw3 + 5.0f32) * (b as f32);
+                    let pr = Rect::new(bx, lhy, bw3, 19.0f32);
+                    fill_rrect(ctx, pr, 4.5f32, rgba(lh_r[b], lh_g[b], lh_b[b], 0.14f32));
+                    stroke_rrect(ctx, pr, 4.5f32, 0.85f32, rgba(lh_r[b], lh_g[b], lh_b[b], 0.52f32));
+                    let txt = if(b == 0usize) { String::as_str(&lh0) }
+                        else if(b == 1usize) { String::as_str(&lh1) }
+                        else { String::as_str(&lh2) };
+                    draw_text_centered(
+                        ctx, FONT_MONO_BOLD, 9.6f32, bx + bw3 * 0.5f32, lhy + 9.5f32,
+                        txt, rgba(lh_r[b], lh_g[b], lh_b[b], 0.98f32)
+                    );
+            };
+        };
+
+        // Selected node info footer inside preview box
+        let sel_nd  = if(sel < Vec::len(&st.design_body)) { *Vec::index(&st.design_body, sel) } else { 0u32 };
+        let sel_par = sel_nd & 7u32;
+        let sel_tis_raw = ((sel_nd >> 3u32) & 7u32) as usize;
+        let sel_tis = if(sel_tis_raw >= TREE_TISSUE_COUNT) { 0usize } else { sel_tis_raw };
+        let sel_aq  = (sel_nd >> 6u32) & 63u32;
+        let sel_lq  = (sel_nd >> 12u32) & 31u32;
+        let sel_rq  = (sel_nd >> 17u32) & 31u32;
+        let sel_sym = sel > 0usize and { ((sel_nd >> 22u32) & 1u32) != 0u32 };
+
+        let mut foot_s = String::from_str("Selected: N");
+        let sel_ns = fmt_i32(sel as i32);
+        String::push_str(&mut foot_s, String::as_str(&sel_ns));
+        if(active[sel] != 0i32) {
+            if(sel == 0usize) {
+                String::push_str(&mut foot_s, " Root (");
+                String::push_str(&mut foot_s, tis_full_name(sel_tis));
+                String::push(&mut foot_s, ')');
+            } else {
+                String::push_str(&mut foot_s, " -> Parent N");
+                let par_s = fmt_i32(sel_par as i32);
+                String::push_str(&mut foot_s, String::as_str(&par_s));
+                String::push_str(&mut foot_s, " (");
+                String::push_str(&mut foot_s, tis_full_name(sel_tis));
+                if(sel_sym) { String::push_str(&mut foot_s, " x2"); };
+                String::push(&mut foot_s, ')');
+            };
+        } else {
+            String::push_str(&mut foot_s, " (Empty — click Add Node)");
+        };
+        draw_text_baseline(ctx, FONT_BOLD, 11.0f32, sx, prev_box.y + prev_box.height - 16.0f32, String::as_str(&foot_s), rgba(0.88f32, 0.95f32, 1.00f32, 0.94f32));
+        pop_clip(ctx, prev_clip);
+
+        // ---- CENTER COLUMN: BODY TREE NODES (N0..N7), TISSUES & 7 SLIDERS ----
+        draw_text_baseline(
+            ctx, FONT_BOLD, 11.0f32, l.btn_design_node[0].x, l.btn_design_node[0].y - 8.0f32,
+            "BODY TREE NODES (N0..N7) & TISSUE EDITOR", rgba(0.34f32, 0.90f32, 1.00f32, 0.94f32)
+        );
+
+        for(0usize..8usize) {
+            k =>
+                let nr = l.btn_design_node[k];
+                let nd = if(k < Vec::len(&st.design_body)) { *Vec::index(&st.design_body, k) } else { 0u32 };
+                let tis_r = ((nd >> 3u32) & 7u32) as usize;
+                let tis = if(tis_r >= TREE_TISSUE_COUNT) { 0usize } else { tis_r };
+                let mut nlbl = String::from_str("N");
+                let ks = fmt_i32(k as i32);
+                String::push_str(&mut nlbl, String::as_str(&ks));
+                if(active[k] == 0i32) { String::push_str(&mut nlbl, "·"); };
+
+                let (tr, tg, tb) = tis_rgb(tis);
+                let cr_r = if(active[k] != 0i32) { tr } else { 0.48f32 };
+                let cr_g = if(active[k] != 0i32) { tg } else { 0.58f32 };
+                let cr_b = if(active[k] != 0i32) { tb } else { 0.68f32 };
+                let hov = pt_in(nr, st.mouse_x, st.mouse_y);
+
+                draw_pill_btn_sized(ctx, nr, String::as_str(&nlbl), k == sel, hov, rgb(cr_r, cr_g, cr_b), 11.0f32);
+                if(active[k] != 0i32) {
+                    circle(ctx, nr.x + 8.0f32, nr.y + nr.height * 0.5f32, 3.0f32, rgba(cr_r, cr_g, cr_b, 0.95f32));
+                };
+                if(hov) {
+                    let mut tip = String::from_str("Node N");
+                    String::push_str(&mut tip, String::as_str(&ks));
+                    if(k == 0usize) {
+                        String::push_str(&mut tip, " (Root Core · ");
+                        String::push_str(&mut tip, tis_full_name(tis));
+                        String::push_str(&mut tip, ") — click to edit");
+                    } else if(active[k] != 0i32) {
+                        String::push_str(&mut tip, " (");
+                        String::push_str(&mut tip, tis_full_name(tis));
+                        String::push_str(&mut tip, ", Parent N");
+                        let ps = fmt_i32((nd & 7u32) as i32);
+                        String::push_str(&mut tip, String::as_str(&ps));
+                        if(((nd >> 22u32) & 1u32) != 0u32) { String::push_str(&mut tip, ", Mirrored"); };
+                        String::push_str(&mut tip, ") — click to edit");
+                    } else {
+                        String::push_str(&mut tip, " (Empty slot) — click then Add Node or pick a tissue");
+                    };
+                    set_tooltip_if_hovered(st, nr, String::as_str(&tip));
+                };
+        };
+
+        // 7 Tissue Type Pills
+        for(0usize..TREE_TISSUE_COUNT) {
+            t =>
+                let tr = l.btn_design_tis[t];
+                let is_act = active[sel] != 0i32 and { t == sel_tis };
+                let (cr, cg, cb) = tis_rgb(t);
+                draw_pill_btn_sized(
+                    ctx, tr, tis_full_name(t), is_act,
+                    pt_in(tr, st.mouse_x, st.mouse_y), rgb(cr, cg, cb), 10.6f32
+                );
+                set_tooltip_if_hovered(st, tr, tis_tip(t));
+        };
+
+        // Parent selector (< Par, Par >), Mirror, Add Node, Prune Node
+        let par_prev_lbl = if(sel == 0usize) {
+            String::from_str("< Root")
+        } else if(active[sel] != 0i32) {
+            let mut s = String::from_str("< Par ");
+            let ps = fmt_i32(sel_par as i32);
+            String::push_str(&mut s, String::as_str(&ps));
+            s
+        } else {
+            String::from_str("< Par")
+        };
+        let par_next_lbl = if(sel == 0usize) { "Root >" } else { "Par >" };
+
+        draw_pill_btn_sized(
+            ctx, l.btn_design_par_prev, String::as_str(&par_prev_lbl), false,
+            pt_in(l.btn_design_par_prev, st.mouse_x, st.mouse_y), rgb(0.34f32, 0.88f32, 1.00f32), 10.5f32
+        );
+        draw_pill_btn_sized(
+            ctx, l.btn_design_par_next, par_next_lbl, false,
+            pt_in(l.btn_design_par_next, st.mouse_x, st.mouse_y), rgb(0.34f32, 0.88f32, 1.00f32), 10.5f32
+        );
+        set_tooltip_if_hovered(st, l.btn_design_par_prev, "Attach selected node to previous active parent (0..k-1)");
+        set_tooltip_if_hovered(st, l.btn_design_par_next, "Attach selected node to next active parent (0..k-1)");
+
+        let sym_lbl = if(sel == 0usize) { "Mirror: Root" } else if(sel_sym) { "Mirror: ON" } else { "Mirror: OFF" };
+        draw_pill_btn_sized(
+            ctx, l.btn_design_sym, sym_lbl, sel > 0usize and { active[sel] != 0i32 } and { sel_sym },
+            pt_in(l.btn_design_sym, st.mouse_x, st.mouse_y), rgb(0.30f32, 0.92f32, 0.82f32), 10.5f32
+        );
+        set_tooltip_if_hovered(st, l.btn_design_sym, "Toggle bilateral symmetry (paired left/right limbs)");
+
+        draw_pill_btn_sized(
+            ctx, l.btn_design_add, "Add Node", false,
+            pt_in(l.btn_design_add, st.mouse_x, st.mouse_y), rgb(0.24f32, 0.94f32, 0.56f32), 10.5f32
+        );
+        draw_pill_btn_sized(
+            ctx, l.btn_design_del, "Prune Node", false,
+            pt_in(l.btn_design_del, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.38f32, 0.42f32), 10.5f32
+        );
+        set_tooltip_if_hovered(st, l.btn_design_add, "Add a new limb segment (up to 8 modular nodes)");
+        set_tooltip_if_hovered(st, l.btn_design_del, "Remove selected limb node and any attached children");
+
+        // 4 Geometry & Diet Sliders
+        let ang_deg = ((sel_aq as f32) - 32.0f32) * 5.625f32;
+        let len_val = 0.18f32 + (sel_lq as f32) * 0.024f32;
+        let rad_val = 0.09f32 + (sel_rq as f32) * 0.011f32;
+
+        let v0 = if(sel == 0usize) {
+            String::from_str("0 deg (root)")
+        } else {
+            let mut s = fmt_signed_int(floor(ang_deg + 0.5f32) as i32);
+            String::push_str(&mut s, " deg");
+            s
+        };
+        let v1 = fmt_f2(len_val);
+        let v2 = fmt_f2(rad_val);
+        let mut v3 = fmt_i32(floor(st.design_diet * 100.0f32 + 0.5f32) as i32);
+        String::push_str(&mut v3, "% Meat");
+
+        draw_slider_bar(
+            ctx, l.design_slider[0], "Angle", String::as_str(&v0),
+            (sel_aq as f32) / 63.0f32, 0.34f32, 0.88f32, 1.00f32,
+            st.dragging_id == 10i32, active[sel] == 0i32 or { sel == 0usize }
+        );
+        draw_slider_bar(
+            ctx, l.design_slider[1], "Length", String::as_str(&v1),
+            (sel_lq as f32) / 31.0f32, 0.24f32, 0.94f32, 0.68f32,
+            st.dragging_id == 11i32, active[sel] == 0i32
+        );
+        draw_slider_bar(
+            ctx, l.design_slider[2], "Radius", String::as_str(&v2),
+            (sel_rq as f32) / 31.0f32, 0.98f32, 0.78f32, 0.28f32,
+            st.dragging_id == 12i32, active[sel] == 0i32
+        );
+        draw_slider_bar(
+            ctx, l.design_slider[3], "Diet (0% Plant -> 100% Meat)", String::as_str(&v3),
+            st.design_diet, dr, dg, db,
+            st.dragging_id == 13i32, false
+        );
+
+        set_tooltip_if_hovered(st, l.design_slider[0], "Attachment angle relative to parent limb (-180 deg to +174 deg)");
+        set_tooltip_if_hovered(st, l.design_slider[1], "Capsule length of the selected body segment");
+        set_tooltip_if_hovered(st, l.design_slider[2], "Capsule thickness / radius of the selected body segment");
+        set_tooltip_if_hovered(st, l.design_slider[3], "Trophic specialization: 0% Herbivore -> 50% Omnivore -> 100% Carnivore");
+
+        // Divider + Life-History & Evolvability Genes (Sliders 4..6)
+        let lh_div_y = l.design_slider[3].y + l.design_slider[3].height + 8.0f32;
+        line(
+            ctx, l.design_slider[4].x, lh_div_y,
+            l.design_slider[4].x + l.design_slider[4].width, lh_div_y,
+            0.95f32, rgba(0.965f32, 0.788f32, 0.341f32, 0.24f32)
+        );
+        draw_text_baseline(
+            ctx, FONT_BOLD, 10.6f32, l.design_slider[4].x, l.design_slider[4].y - 7.0f32,
+            "LIFE-HISTORY & EVOLVABILITY GENES", rgba(0.965f32, 0.788f32, 0.341f32, 0.96f32)
+        );
+
+        let des_long = clamp_f32(st.des_longevity, 1.10f32, 4.50f32);
+        let des_rmat = clamp_f32(st.des_repro_mat, 0.35f32, 0.95f32);
+        let des_mutg = clamp_f32(st.des_mut_global, 0.15f32, 3.50f32);
+
+        let mut v4 = fmt_f2(des_long);
+        String::push_str(&mut v4, "×");
+        let mut v5 = fmt_i32(floor(des_rmat * 100.0f32 + 0.5f32) as i32);
+        String::push(&mut v5, '%');
+        let mut v6 = fmt_f2(des_mutg);
+        String::push_str(&mut v6, "×");
+
+        draw_slider_bar(
+            ctx, l.design_slider[4], "Repair / Longevity", String::as_str(&v4),
+            (des_long - 1.10f32) / (4.50f32 - 1.10f32),
+            0.965f32, 0.788f32, 0.341f32, st.dragging_id == 14i32, false
+        );
+        draw_slider_bar(
+            ctx, l.design_slider[5], "Puberty Gate", String::as_str(&v5),
+            (des_rmat - 0.35f32) / (0.95f32 - 0.35f32),
+            0.239f32, 0.898f32, 0.627f32, st.dragging_id == 15i32, false
+        );
+        draw_slider_bar(
+            ctx, l.design_slider[6], "Global Mutability", String::as_str(&v6),
+            (des_mutg - 0.15f32) / (3.50f32 - 0.15f32),
+            0.784f32, 0.486f32, 1.000f32, st.dragging_id == 16i32, false
+        );
+
+        set_tooltip_if_hovered(st, l.design_slider[4], "Somatic repair & longevity gene (1.10x - 4.50x): slows aging entropy & boosts N5 Heal yield");
+        set_tooltip_if_hovered(st, l.design_slider[5], "Genetic puberty maturity gate (35% - 95%): minimum growth required before N4 Repro can fire");
+        set_tooltip_if_hovered(st, l.design_slider[6], "Global evolvability / mutation rate multiplier (0.15x conservative proofreading - 3.50x hyper-mutator)");
+
+        // Top Builder Action Buttons
+        draw_pill_btn_sized(
+            ctx, l.btn_design_reset, "Reset Blueprint", false,
+            pt_in(l.btn_design_reset, st.mouse_x, st.mouse_y), rgb(0.66f32, 0.84f32, 0.98f32), 11.2f32
+        );
+        draw_pill_btn_sized(
+            ctx, l.btn_design_spawn, "Release Pod (6) into Ocean", true,
+            pt_in(l.btn_design_spawn, st.mouse_x, st.mouse_y), rgb(0.24f32, 0.94f32, 0.64f32), 11.4f32
+        );
+        set_tooltip_if_hovered(st, l.btn_design_reset, "Reset blueprint to the 5-node starter swimmer");
+        set_tooltip_if_hovered(st, l.btn_design_spawn, "Spawn a pod of 6 swimmers with this exact modular anatomy at camera center");
+
+        // ---- RIGHT COLUMN: SQLITE SPECIMEN BANK / ZOO ----
+        let scnt = db_specimen_count(pdb);
+        if(scnt <= 0i32) {
+            st.zoo_sel_idx = 0i32;
+        } else {
+            if(st.zoo_sel_idx < 0i32) { st.zoo_sel_idx = 0i32; };
+            if(st.zoo_sel_idx >= scnt) { st.zoo_sel_idx = scnt - 1i32; };
+        };
+
+        let zr = l.zoo_list_rect;
+        fill_rrect(ctx, zr, 12.0f32, rgba(0.012f32, 0.032f32, 0.068f32, 0.80f32));
+        stroke_rrect(ctx, zr, 12.0f32, 1.0f32, rgba(0.34f32, 0.84f32, 1.00f32, 0.24f32));
+
+        let mut zhdr = String::from_str("SQLITE SPECIMEN BANK / ZOO (");
+        let sc_s = fmt_i32(scnt);
+        String::push_str(&mut zhdr, String::as_str(&sc_s));
+        String::push(&mut zhdr, ')');
+        draw_text_baseline(ctx, FONT_BOLD, 11.2f32, zr.x + 12.0f32, zr.y + 18.0f32, String::as_str(&zhdr), rgba(1.00f32, 0.80f32, 0.34f32, 0.96f32));
+
+        let (vis_z, z_top_y, z_pitch) = zoo_list_metrics(zr, scnt);
+        st.zoo_scroll = clamp_scroll(st.zoo_scroll, scnt, vis_z);
+
+        if(scnt <= 0i32) {
+            draw_text_baseline(ctx, FONT_ITALIC, 12.0f32, zr.x + 16.0f32, zr.y + 52.0f32, "No specimens saved in the Zoo yet.", rgba(0.64f32, 0.78f32, 0.90f32, 0.82f32));
+            draw_text_baseline(ctx, FONT_ITALIC, 11.0f32, zr.x + 16.0f32, zr.y + 72.0f32, "Select any swimmer in the ocean and click 'Save Zoo'", rgba(0.56f32, 0.72f32, 0.86f32, 0.75f32));
+            draw_text_baseline(ctx, FONT_ITALIC, 11.0f32, zr.x + 16.0f32, zr.y + 88.0f32, "in the Inspector to archive its body & CTRNN brain!", rgba(0.56f32, 0.72f32, 0.86f32, 0.75f32));
+        } else {
+            let has_scroll = scnt > vis_z;
+            draw_scroll_controls(ctx, st, zr, st.zoo_scroll, scnt, vis_z);
+
+            let zclip = push_clip(ctx, Rect::new(zr.x + 2.0f32, z_top_y - 2.0f32, zr.width - 4.0f32, zr.y + zr.height - z_top_y - 2.0f32));
+            let mut slot = 0i32;
+            while({ slot < vis_z and { st.zoo_scroll + slot < scnt } }) {
+                let idx = st.zoo_scroll + slot;
+                match(get_specimen(pdb, idx)) {
+                    Some(sp) =>
+                        let card = zoo_card_rect(zr, z_top_y, z_pitch, slot, has_scroll);
+                        let is_sel = idx == st.zoo_sel_idx;
+                        let hov = pt_in(card, st.mouse_x, st.mouse_y);
+
+                        if(is_sel) {
+                            fill_rrect(ctx, card, 9.0f32, rgba(0.24f32, 0.86f32, 1.00f32, 0.18f32));
+                            stroke_rrect(ctx, card, 9.0f32, 1.3f32, rgba(0.34f32, 0.92f32, 1.00f32, 0.88f32));
+                        } else if(hov) {
+                            fill_rrect(ctx, card, 9.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.09f32));
+                            stroke_rrect(ctx, card, 9.0f32, 1.0f32, rgba(0.65f32, 0.90f32, 1.00f32, 0.36f32));
+                        } else {
+                            fill_rrect(ctx, card, 9.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.035f32));
+                            stroke_rrect(ctx, card, 9.0f32, 0.85f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.10f32));
+                        };
+
+                        // Miniature modular anatomy icon
+                        draw_modular_body_animated(
+                            ctx, &sp.body,
+                            card.x + 34.0f32, card.y + card.height * 0.5f32, 20.0f32,
+                            rgb(sp.r, sp.g, sp.b), sp.diet, 0.0f32
+                        );
+
+                        let sp_an = analyze_body(&sp.body);
+                        let tx = card.x + 70.0f32;
+                        let nm = if(String::as_str(&sp.name).as_bytes().len() > 0usize) {
+                            String::from_str(String::as_str(&sp.name))
+                        } else {
+                            let mut s = String::from_str("Specimen #");
+                            let ids = fmt_i64(sp.id);
+                            String::push_str(&mut s, String::as_str(&ids));
+                            s
+                        };
+
+                        let sp_long = decode_specimen_longevity(sp.life_state);
+                        let mut name_max_x = card.x + card.width - 8.0f32;
+
+                        if(sp.has_weights or { sp.life_state != 0u32 }) {
+                            let mut btxt = if(sp.has_weights) {
+                                String::from_str("Brain + ")
+                            } else {
+                                String::from_str("Long ")
+                            };
+                            let l1 = fmt_f1(sp_long);
+                            String::push_str(&mut btxt, String::as_str(&l1));
+                            String::push_str(&mut btxt, "×");
+
+                            let btw = measure_text(ctx, FONT_MONO_BOLD, 8.6f32, String::as_str(&btxt));
+                            let bpad = if(sp.has_weights) { 16.0f32 } else { 10.0f32 };
+                            let bw = btw + bpad;
+                            let bh = 16.0f32;
+                            let bx = card.x + card.width - bw - 7.0f32;
+                            let by = card.y + 8.0f32;
+                            if(bx > tx + 42.0f32) {
+                                let br = if(sp.has_weights) { 0.784f32 } else { 0.965f32 };
+                                let bg = if(sp.has_weights) { 0.486f32 } else { 0.788f32 };
+                                let bb = if(sp.has_weights) { 1.000f32 } else { 0.341f32 };
+                                let bpill = Rect::new(bx, by, bw, bh);
+                                fill_rrect(ctx, bpill, 4.5f32, rgba(br, bg, bb, 0.17f32));
+                                stroke_rrect(ctx, bpill, 4.5f32, 0.8f32, rgba(br, bg, bb, 0.62f32));
+                                let mut btx = bx + 5.0f32;
+                                if(sp.has_weights) {
+                                    circle(ctx, bx + 6.5f32, by + bh * 0.5f32, 2.3f32, rgba(0.965f32, 0.788f32, 0.341f32, 0.98f32));
+                                    btx = bx + 11.5f32;
+                                };
+                                draw_text_baseline(
+                                    ctx, FONT_MONO_BOLD, 8.6f32, btx, by + 11.2f32,
+                                    String::as_str(&btxt), rgba(0.92f32, 0.88f32, 1.00f32, 0.96f32)
+                                );
+                                name_max_x = bx - 6.0f32;
+                            };
+                        };
+
+                        // Specimen name strictly clipped left of badge pill
+                        let nclip = push_clip(ctx, Rect::new(tx - 1.0f32, card.y + 4.0f32, max_f32(16.0f32, name_max_x - tx + 1.0f32), 22.0f32));
+                        draw_text_baseline(
+                            ctx, FONT_BOLD, 11.8f32, tx, card.y + 21.0f32,
+                            String::as_str(&nm), rgba(if(is_sel) { 0.98f32 } else { 0.88f32 }, 0.96f32, 1.00f32, 0.96f32)
+                        );
+                        pop_clip(ctx, nclip);
+
+                        // Specimen metadata line
+                        let mut meta = String::from_str("Gen ");
+                        let gs = fmt_i32(sp.gen);
+                        let ds = fmt_i32(floor(sp.diet * 100.0f32 + 0.5f32) as i32);
+                        let ss = fmt_i32(sp_an.segs);
+                        String::push_str(&mut meta, String::as_str(&gs));
+                        String::push_str(&mut meta, " · Diet ");
+                        String::push_str(&mut meta, String::as_str(&ds));
+                        String::push_str(&mut meta, "% · ");
+                        String::push_str(&mut meta, String::as_str(&ss));
+                        String::push_str(&mut meta, " Segs");
+                        let mclip = push_clip(ctx, Rect::new(tx - 1.0f32, card.y + 26.0f32, max_f32(16.0f32, card.x + card.width - tx - 6.0f32), 22.0f32));
+                        draw_text_baseline(ctx, FONT_MONO, 10.0f32, tx, card.y + 40.0f32, String::as_str(&meta), rgba(0.68f32, 0.84f32, 0.94f32, 0.88f32));
+                        pop_clip(ctx, mclip);
+
+                        if(hov) {
+                            let mut tip = String::from_str("Click to load '");
+                            String::push_str(&mut tip, String::as_str(&nm));
+                            let l2 = fmt_f2(sp_long);
+                            if(sp.has_weights) {
+                                String::push_str(&mut tip, "' into Designer (preserves CTRNN brain & ");
+                                String::push_str(&mut tip, String::as_str(&l2));
+                                String::push_str(&mut tip, "x longevity)");
+                            } else {
+                                String::push_str(&mut tip, "' into Designer (");
+                                String::push_str(&mut tip, String::as_str(&l2));
+                                String::push_str(&mut tip, "x longevity)");
+                            };
+                            set_tooltip_if_hovered(st, card, String::as_str(&tip));
+                        } else { () },
+                    None => ()
+                };
+                slot = slot + 1i32
+            };
+            pop_clip(ctx, zclip);
+        };
+
+        let has_sel_spec = scnt > 0i32 and { st.zoo_sel_idx >= 0i32 } and { st.zoo_sel_idx < scnt };
+        draw_pill_btn_sized(
+            ctx, l.btn_zoo_spawn, "Spawn Specimen", has_sel_spec,
+            pt_in(l.btn_zoo_spawn, st.mouse_x, st.mouse_y), rgb(0.26f32, 0.90f32, 1.00f32), 11.2f32
+        );
+        draw_pill_btn_sized(
+            ctx, l.btn_zoo_del, "Delete", false,
+            pt_in(l.btn_zoo_del, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.36f32, 0.40f32), 11.2f32
+        );
+        set_tooltip_if_hovered(st, l.btn_zoo_spawn, "Spawn selected Zoo specimen (body + saved CTRNN brain) into the ocean");
+        set_tooltip_if_hovered(st, l.btn_zoo_del, "Permanently delete selected specimen from SQLite Zoo");
+    }
+}
+
+// =========================================================================
+// 4. RUNS, FORKING & AUTO-MILESTONE MANAGER MODAL (`draw_runs_modal`)
+// =========================================================================
+
+fn runs_list_metrics(list_r: Rect) -> (i32, f32, f32) {
+    let top_y = list_r.y + 28.0f32;
+    let pitch = 56.0f32;
+    let raw_vis = floor((list_r.y + list_r.height - top_y - 6.0f32) / pitch) as i32;
+    let vis = if(raw_vis < 1i32) { 1i32 } else { raw_vis };
+    (vis, top_y, pitch)
+}
+
+fn events_list_metrics(list_r: Rect) -> (i32, f32, f32) {
+    let top_y = list_r.y + 28.0f32;
+    let pitch = 48.0f32;
+    let raw_vis = floor((list_r.y + list_r.height - top_y - 6.0f32) / pitch) as i32;
+    let vis = if(raw_vis < 1i32) { 1i32 } else { raw_vis };
+    (vis, top_y, pitch)
+}
+
+fn list_row_rect(list_r: Rect, top_y: f32, pitch: f32, slot: i32, has_scroll: Bool) -> Rect {
+    let pad_r = if(has_scroll) { 12.0f32 } else { 8.0f32 };
+    Rect::new(
+        list_r.x + 8.0f32,
+        top_y + (slot as f32) * pitch,
+        max_f32(40.0f32, list_r.width - 8.0f32 - pad_r),
+        pitch - 6.0f32
+    )
+}
+
+fn decode_world_cfg(cfg: u32) -> (&'static str, &'static str) {
+    let bcols  = cfg & 255u32;
+    let wstyle = (cfg >> 16u32) & 15u32;
+    let sz_s = if(bcols > 34u32) { "Mega 65k" }
+        else if(bcols >= 25u32) { "Large 34k" }
+        else if(bcols >= 15u32) { "Med 15k" }
+        else { "Small 3.8k" };
+    let st_s = if(wstyle == 0u32) { "Archipelago" }
+        else if(wstyle == 1u32) { "Atolls" }
+        else { "Open Sea" };
+    (sz_s, st_s)
+}
+
+fn event_kind_style(kind: i32) -> (&'static str, f32, f32, f32) {
+    if(kind == 1i32) { ("CARNIVORE", 1.00f32, 0.36f32, 0.40f32) }
+    else if(kind == 2i32) { ("EXTINCTION", 1.00f32, 0.50f32, 0.24f32) }
+    else if(kind == 3i32) { ("SPECIATION", 0.24f32, 0.94f32, 0.60f32) }
+    else if(kind == 4i32) { ("GENERATION", 1.00f32, 0.80f32, 0.28f32) }
+    else if(kind == 5i32) { ("BOOKMARK", 0.80f32, 0.48f32, 1.00f32) }
+    else { ("MILESTONE", 0.30f32, 0.88f32, 1.00f32) }
+}
+
+fn draw_rule_badges_row(ctx: &mut DrawCtx, sim_flags: u32, start_x: f32, max_x: f32, by: f32, show_classic: Bool) {
+    let mut bx = start_x;
+    let mut any_badge = false;
+    let mut f = 0usize;
+    let mut stop = false;
+    while({ f < 9usize and { not(stop) } }) {
+        if((sim_flags & flag_bit(f)) != 0u32) {
+            any_badge = true;
+            let lbl = run_badge_lbl(f);
+            let tw = measure_text(ctx, FONT_MONO_BOLD, 8.4f32, lbl);
+            let bw = tw + 9.0f32;
+            if(bx + bw > max_x) {
+                stop = true;
+            } else {
+                let (fr, fg, fb) = flag_rgb(f);
+                let br = Rect::new(bx, by, bw, 14.5f32);
+                fill_rrect(ctx, br, 3.8f32, rgba(fr, fg, fb, 0.18f32));
+                stroke_rrect(ctx, br, 3.8f32, 0.75f32, rgba(fr, fg, fb, 0.68f32));
+                draw_text_centered(ctx, FONT_MONO_BOLD, 8.4f32, bx + bw * 0.5f32, by + 7.25f32, lbl, rgba(fr, fg, fb, 0.98f32));
+                bx = bx + bw + 4.0f32;
+            };
+        };
+        f = f + 1usize
+    };
+    if(not(any_badge) and { show_classic }) {
+        draw_text_baseline(ctx, FONT_MONO_BOLD, 8.4f32, start_x, by + 10.5f32, "Classic Rules", rgba(0.56f32, 0.70f32, 0.82f32, 0.66f32));
+    };
+}
+
+pub fn draw_runs_modal(ctx: &mut DrawCtx, st: &mut UiState, pdb: &PelagicDb) {
+    if(st.show_runs == 0i32) { () } else {
+        let l = st.layout;
+
+        fill_rrect(ctx, Rect::new(0.0f32, 0.0f32, st.width as f32, st.height as f32), 0.0f32, rgba(0.01f32, 0.025f32, 0.055f32, 0.64f32));
+        draw_glass_panel_alpha(ctx, l.runs_card, 16.0f32, 0.92f32, glass_border_default());
+
+        let hx = l.runs_card.x + 20.0f32;
+        let hy = l.runs_card.y + 32.0f32;
+        draw_text_baseline(ctx, FONT_BOLD, 17.5f32, hx, hy, "SAVED OCEAN RUNS, FORKING & AUTO-MILESTONES", rgba(1.00f32, 0.80f32, 0.30f32, 0.98f32));
+
+        draw_pill_btn_sized(
+            ctx, l.btn_runs_close, "Close", false,
+            pt_in(l.btn_runs_close, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.42f32, 0.42f32), 11.5f32
+        );
+        set_tooltip_if_hovered(st, l.btn_runs_close, "Close Runs & Milestones Manager [O] or [Esc]");
+
+        // ---- LEFT HALF: SAVED OCEAN RUNS ----
+        let rl = l.runs_list_rect;
+        fill_rrect(ctx, rl, 12.0f32, rgba(0.012f32, 0.032f32, 0.068f32, 0.80f32));
+        stroke_rrect(ctx, rl, 12.0f32, 1.0f32, rgba(0.32f32, 0.84f32, 1.00f32, 0.24f32));
+
+        let rcnt = db_run_count(pdb);
+        let mut rhdr = String::from_str("SAVED OCEAN RUNS (");
+        let rcs = fmt_i32(rcnt);
+        String::push_str(&mut rhdr, String::as_str(&rcs));
+        String::push_str(&mut rhdr, ") · Click to Switch");
+        draw_text_baseline(ctx, FONT_BOLD, 11.2f32, rl.x + 12.0f32, rl.y + 19.0f32, String::as_str(&rhdr), rgba(0.34f32, 0.90f32, 1.00f32, 0.96f32));
+
+        let (vis_r, r_top_y, r_pitch) = runs_list_metrics(rl);
+        st.runs_scroll = clamp_scroll(st.runs_scroll, rcnt, vis_r);
+
+        if(rcnt <= 0i32) {
+            draw_text_baseline(ctx, FONT_ITALIC, 12.0f32, rl.x + 16.0f32, rl.y + 52.0f32, "No saved ocean runs found in pelagic.db yet.", rgba(0.64f32, 0.78f32, 0.90f32, 0.82f32));
+        } else {
+            let has_scroll = rcnt > vis_r;
+            draw_scroll_controls(ctx, st, rl, st.runs_scroll, rcnt, vis_r);
+
+            let rclip = push_clip(ctx, Rect::new(rl.x + 2.0f32, r_top_y - 2.0f32, rl.width - 4.0f32, rl.y + rl.height - r_top_y - 2.0f32));
+            let mut slot = 0i32;
+            while({ slot < vis_r and { st.runs_scroll + slot < rcnt } }) {
+                let idx = st.runs_scroll + slot;
+                match(get_run(pdb, idx)) {
+                    Some(r) =>
+                        let row = list_row_rect(rl, r_top_y, r_pitch, slot, has_scroll);
+                        let is_active = r.id == st.db_run_id;
+                        let hov = pt_in(row, st.mouse_x, st.mouse_y);
+
+                        if(is_active) {
+                            fill_rrect(ctx, row, 9.0f32, rgba(0.22f32, 0.94f32, 0.66f32, 0.16f32));
+                            stroke_rrect(ctx, row, 9.0f32, 1.35f32, rgba(0.28f32, 0.96f32, 0.70f32, 0.88f32));
+                        } else if(hov) {
+                            fill_rrect(ctx, row, 9.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.09f32));
+                            stroke_rrect(ctx, row, 9.0f32, 1.0f32, rgba(0.64f32, 0.90f32, 1.00f32, 0.36f32));
+                        } else {
+                            fill_rrect(ctx, row, 9.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.035f32));
+                            stroke_rrect(ctx, row, 9.0f32, 0.85f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.10f32));
+                        };
+
+                        let (sz_s, st_s) = decode_world_cfg(r.world_cfg);
+                        let rname = String::as_str(&r.name);
+                        let ids = fmt_i64(r.id);
+                        let mut line1 = String::new();
+                        if(rname.as_bytes().len() > 0usize) {
+                            if(str_contains_middledot(rname)) {
+                                String::push(&mut line1, '#');
+                                String::push_str(&mut line1, String::as_str(&ids));
+                                String::push_str(&mut line1, " · ");
+                                String::push_str(&mut line1, rname);
+                            } else {
+                                String::push(&mut line1, '#');
+                                String::push_str(&mut line1, String::as_str(&ids));
+                                String::push(&mut line1, ' ');
+                                String::push_str(&mut line1, rname);
+                                String::push_str(&mut line1, " · ");
+                                String::push_str(&mut line1, sz_s);
+                                String::push(&mut line1, ' ');
+                                String::push_str(&mut line1, st_s);
+                            };
+                        } else {
+                            String::push_str(&mut line1, "Run #");
+                            String::push_str(&mut line1, String::as_str(&ids));
+                            String::push_str(&mut line1, " · ");
+                            String::push_str(&mut line1, sz_s);
+                            String::push(&mut line1, ' ');
+                            String::push_str(&mut line1, st_s);
+                        };
+
+                        let l1_max_w = if(is_active) { row.width - 78.0f32 } else { row.width - 20.0f32 };
+                        let l1c = push_clip(ctx, Rect::new(row.x + 10.0f32, row.y + 4.0f32, max_f32(20.0f32, l1_max_w), 22.0f32));
+                        draw_text_baseline(
+                            ctx, FONT_BOLD, 11.8f32, row.x + 12.0f32, row.y + 20.0f32,
+                            String::as_str(&line1),
+                            rgba(if(is_active) { 0.42f32 } else { 0.90f32 }, if(is_active) { 1.00f32 } else { 0.95f32 }, if(is_active) { 0.78f32 } else { 1.00f32 }, 0.96f32)
+                        );
+                        pop_clip(ctx, l1c);
+
+                        if(is_active) {
+                            let bw = 54.0f32;
+                            let ab = Rect::new(row.x + row.width - bw - 8.0f32, row.y + 6.0f32, bw, 17.0f32);
+                            fill_rrect(ctx, ab, 5.0f32, rgba(0.22f32, 0.94f32, 0.62f32, 0.25f32));
+                            stroke_rrect(ctx, ab, 5.0f32, 0.9f32, rgba(0.28f32, 0.96f32, 0.68f32, 0.85f32));
+                            draw_text_centered(ctx, FONT_MONO_BOLD, 9.2f32, ab.x + bw * 0.5f32, ab.y + 8.5f32, "ACTIVE", rgba(0.48f32, 1.00f32, 0.78f32, 0.98f32));
+                        };
+
+                        let mut tot_m = floor(r.max_sim_min + 0.5f32) as i32;
+                        if(tot_m < 0i32) { tot_m = 0i32; };
+                        let hrs  = tot_m / 60i32;
+                        let mins = tot_m % 60i32;
+                        let mut line2 = String::from_str("Gen ");
+                        let gs = fmt_i32(r.max_gen);
+                        let ps = fmt_i32(r.last_pop);
+                        let hs = fmt_i32(hrs);
+                        let ss = fmt_i32(r.snap_count);
+                        String::push_str(&mut line2, String::as_str(&gs));
+                        String::push_str(&mut line2, " · Pop ");
+                        String::push_str(&mut line2, String::as_str(&ps));
+                        String::push_str(&mut line2, " · ");
+                        String::push_str(&mut line2, String::as_str(&hs));
+                        String::push_str(&mut line2, "h ");
+                        push_2digit(&mut line2, mins);
+                        String::push_str(&mut line2, "m · ");
+                        String::push_str(&mut line2, String::as_str(&ss));
+                        String::push_str(&mut line2, " snaps");
+                        draw_text_baseline(ctx, FONT_MONO, 10.2f32, row.x + 12.0f32, row.y + 39.0f32, String::as_str(&line2), rgba(0.68f32, 0.84f32, 0.94f32, 0.88f32));
+
+                        // Compact active rule badges on the right of line2 when space permits
+                        let l2_w = measure_text(ctx, FONT_MONO, 10.2f32, String::as_str(&line2));
+                        let badge_x = row.x + 12.0f32 + l2_w + 10.0f32;
+                        if(badge_x + 36.0f32 < row.x + row.width - 8.0f32) {
+                            draw_rule_badges_row(ctx, r.sim_flags, badge_x, row.x + row.width - 8.0f32, row.y + 28.5f32, false);
+                        };
+
+                        if(hov) {
+                            let mut tip = if(is_active) {
+                                let mut s = String::from_str("Currently active Run #");
+                                String::push_str(&mut s, String::as_str(&ids));
+                                String::push_str(&mut s, " (click to reload latest snapshot)");
+                                s
+                            } else {
+                                let mut s = String::from_str("Click to switch to Run #");
+                                String::push_str(&mut s, String::as_str(&ids));
+                                String::push_str(&mut s, " (");
+                                String::push_str(&mut s, sz_s);
+                                String::push(&mut s, ' ');
+                                String::push_str(&mut s, st_s);
+                                String::push(&mut s, ')');
+                                s
+                            };
+                            set_tooltip_if_hovered(st, row, String::as_str(&tip));
+                        } else { () },
+                    None => ()
+                };
+                slot = slot + 1i32
+            };
+            pop_clip(ctx, rclip);
+        };
+
+        // Top Run Actions
+        draw_pill_btn_sized(
+            ctx, l.btn_runs_fork, "Fork Current Snapshot", true,
+            pt_in(l.btn_runs_fork, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.78f32, 0.28f32), 11.2f32
+        );
+        draw_pill_btn_sized(
+            ctx, l.btn_runs_csv, "Export Census CSV", false,
+            pt_in(l.btn_runs_csv, st.mouse_x, st.mouse_y), rgb(0.28f32, 0.90f32, 1.00f32), 11.2f32
+        );
+        set_tooltip_if_hovered(st, l.btn_runs_fork, "Branch the current snapshot into a new independent evolutionary timeline");
+        set_tooltip_if_hovered(st, l.btn_runs_csv,  "Export full trophic & trait census history of current run to CSV");
+
+        // ---- RIGHT HALF: AUTO-MILESTONE EVENT LOG ----
+        let el = l.events_list_rect;
+        fill_rrect(ctx, el, 12.0f32, rgba(0.012f32, 0.032f32, 0.068f32, 0.80f32));
+        stroke_rrect(ctx, el, 12.0f32, 1.0f32, rgba(0.80f32, 0.56f32, 1.00f32, 0.24f32));
+
+        let ecnt = db_event_count(pdb);
+        let mut ehdr = String::from_str("AUTO-MILESTONE EVENT LOG (");
+        let ecs = fmt_i32(ecnt);
+        String::push_str(&mut ehdr, String::as_str(&ecs));
+        String::push_str(&mut ehdr, ") · Click to Time-Travel");
+        draw_text_baseline(ctx, FONT_BOLD, 11.2f32, el.x + 12.0f32, el.y + 19.0f32, String::as_str(&ehdr), rgba(0.84f32, 0.58f32, 1.00f32, 0.96f32));
+
+        let (vis_e, e_top_y, e_pitch) = events_list_metrics(el);
+        st.events_scroll = clamp_scroll(st.events_scroll, ecnt, vis_e);
+
+        if(ecnt <= 0i32) {
+            draw_text_baseline(ctx, FONT_ITALIC, 12.0f32, el.x + 16.0f32, el.y + 52.0f32, "No evolutionary milestones recorded yet.", rgba(0.64f32, 0.78f32, 0.90f32, 0.82f32));
+            draw_text_baseline(ctx, FONT_ITALIC, 11.0f32, el.x + 16.0f32, el.y + 72.0f32, "First Carnivore, Armor, Venom, Gen milestones &", rgba(0.56f32, 0.72f32, 0.86f32, 0.75f32));
+            draw_text_baseline(ctx, FONT_ITALIC, 11.0f32, el.x + 16.0f32, el.y + 88.0f32, "Mass Extinctions auto-log here with snapshot links!", rgba(0.56f32, 0.72f32, 0.86f32, 0.75f32));
+        } else {
+            let has_scroll = ecnt > vis_e;
+            draw_scroll_controls(ctx, st, el, st.events_scroll, ecnt, vis_e);
+
+            let eclip = push_clip(ctx, Rect::new(el.x + 2.0f32, e_top_y - 2.0f32, el.width - 4.0f32, el.y + el.height - e_top_y - 2.0f32));
+            let mut slot = 0i32;
+            while({ slot < vis_e and { st.events_scroll + slot < ecnt } }) {
+                let idx = st.events_scroll + slot;
+                match(get_event(pdb, idx)) {
+                    Some(ev) =>
+                        let row = list_row_rect(el, e_top_y, e_pitch, slot, has_scroll);
+                        let is_sel = idx == st.events_sel_idx;
+                        let hov = pt_in(row, st.mouse_x, st.mouse_y);
+                        let has_snap = ev.snap_id > 0i64;
+                        let (k_lbl, kr, kg, kb) = event_kind_style(ev.kind);
+
+                        if(is_sel) {
+                            fill_rrect(ctx, row, 8.0f32, rgba(kr, kg, kb, 0.16f32));
+                            stroke_rrect(ctx, row, 8.0f32, 1.2f32, rgba(kr, kg, kb, 0.82f32));
+                        } else if(hov) {
+                            fill_rrect(ctx, row, 8.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.09f32));
+                            stroke_rrect(ctx, row, 8.0f32, 1.0f32, rgba(kr, kg, kb, 0.45f32));
+                        } else {
+                            fill_rrect(ctx, row, 8.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.035f32));
+                            stroke_rrect(ctx, row, 8.0f32, 0.85f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.10f32));
+                        };
+
+                        // Color-coded kind badge
+                        let badge_w = 74.0f32;
+                        let krect = Rect::new(row.x + 8.0f32, row.y + 6.0f32, badge_w, 16.0f32);
+                        fill_rrect(ctx, krect, 4.5f32, rgba(kr, kg, kb, 0.22f32));
+                        stroke_rrect(ctx, krect, 4.5f32, 0.85f32, rgba(kr, kg, kb, 0.78f32));
+                        draw_text_baseline(ctx, FONT_MONO_BOLD, 8.8f32, row.x + 13.0f32, row.y + 17.0f32, k_lbl, rgba(kr, kg, kb, 0.98f32));
+
+                        // Timestamp
+                        let tot_m = if(ev.sim_min > 0.0f32) { ev.sim_min as i32 } else { 0i32 };
+                        let hrs  = tot_m / 60i32;
+                        let mins = tot_m % 60i32;
+                        let mut tstr = String::from_str("t=");
+                        if(hrs > 0i32) {
+                            let hs = fmt_i32(hrs);
+                            String::push_str(&mut tstr, String::as_str(&hs));
+                            String::push(&mut tstr, 'h');
+                            push_2digit(&mut tstr, mins);
+                            String::push(&mut tstr, 'm');
+                        } else {
+                            let ms = fmt_f1(ev.sim_min);
+                            String::push_str(&mut tstr, String::as_str(&ms));
+                            String::push(&mut tstr, 'm');
+                        };
+                        draw_text_baseline(ctx, FONT_MONO_BOLD, 9.6f32, row.x + badge_w + 16.0f32, row.y + 17.0f32, String::as_str(&tstr), rgba(0.66f32, 0.82f32, 0.94f32, 0.86f32));
+
+                        // Snapshot tag pill on top-right
+                        let sids = fmt_i64(ev.snap_id);
+                        let stag = if(has_snap) {
+                            let mut s = String::from_str("Snap #");
+                            String::push_str(&mut s, String::as_str(&sids));
+                            String::push_str(&mut s, " >");
+                            s
+                        } else {
+                            String::from_str("Log")
+                        };
+                        let sw = if(has_snap) { 78.0f32 } else { 34.0f32 };
+                        let srect = Rect::new(row.x + row.width - sw - 8.0f32, row.y + 5.0f32, sw, 17.0f32);
+                        fill_rrect(
+                            ctx, srect, 4.5f32,
+                            rgba(if(has_snap) { 0.26f32 } else { 0.55f32 }, if(has_snap) { 0.88f32 } else { 0.65f32 }, if(has_snap) { 1.00f32 } else { 0.75f32 }, if(has_snap) { 0.18f32 } else { 0.10f32 })
+                        );
+                        stroke_rrect(
+                            ctx, srect, 4.5f32, 0.85f32,
+                            rgba(if(has_snap) { 0.34f32 } else { 0.55f32 }, if(has_snap) { 0.92f32 } else { 0.65f32 }, if(has_snap) { 1.00f32 } else { 0.75f32 }, if(has_snap) { 0.75f32 } else { 0.25f32 })
+                        );
+                        draw_text_centered(
+                            ctx, FONT_MONO_BOLD, 9.0f32, srect.x + sw * 0.5f32, srect.y + 8.5f32,
+                            String::as_str(&stag),
+                            rgba(if(has_snap) { 0.68f32 } else { 0.60f32 }, if(has_snap) { 0.96f32 } else { 0.72f32 }, if(has_snap) { 1.00f32 } else { 0.82f32 }, 0.95f32)
+                        );
+
+                        // Event title on second line
+                        let tclip = push_clip(ctx, Rect::new(row.x + 8.0f32, row.y + 22.0f32, max_f32(20.0f32, row.width - 16.0f32), 20.0f32));
+                        draw_text_baseline(ctx, FONT_SANS, 11.4f32, row.x + 10.0f32, row.y + 35.0f32, String::as_str(&ev.title), rgba(0.90f32, 0.96f32, 1.00f32, 0.95f32));
+                        pop_clip(ctx, tclip);
+
+                        if(hov) {
+                            let mut tip = if(has_snap) {
+                                let mut s = String::from_str("Click to time-travel directly to Snapshot #");
+                                String::push_str(&mut s, String::as_str(&sids));
+                                String::push_str(&mut s, " (");
+                                String::push_str(&mut s, String::as_str(&ev.title));
+                                String::push(&mut s, ')');
+                                s
+                            } else {
+                                let mut s = String::from_str("Milestone logged at ");
+                                String::push_str(&mut s, String::as_str(&tstr));
+                                String::push_str(&mut s, " (no linked snapshot)");
+                                s
+                            };
+                            set_tooltip_if_hovered(st, row, String::as_str(&tip));
+                        } else { () },
+                    None => ()
+                };
+                slot = slot + 1i32
+            };
+            pop_clip(ctx, eclip);
+        };
+    }
+}
+
+// =========================================================================
+// 5. START / SCENARIO SETUP MENU MODAL (`draw_start_menu_modal`)
+// =========================================================================
+
+fn start_runs_metrics(list_r: Rect) -> (i32, f32, f32) {
+    let top_y = list_r.y + 28.0f32;
+    let pitch = 68.0f32;
+    let raw_vis = floor((list_r.y + list_r.height - top_y - 6.0f32) / pitch) as i32;
+    let vis = if(raw_vis < 1i32) { 1i32 } else { raw_vis };
+    (vis, top_y, pitch)
+}
+
+fn draw_launch_cta_btn(ctx: &mut DrawCtx, r: Rect, label: &str, hovered: Bool) {
+    let rad = min_f32(10.0f32, r.height * 0.42f32);
+
+    // Outer emerald-to-gold ambient aura
+    let aura = Rect::new(r.x - 2.5f32, r.y - 2.5f32, r.width + 5.0f32, r.height + 5.0f32);
+    let ga = if(hovered) { 0.34f32 } else { 0.20f32 };
+    fill_rrect_grad(
+        ctx, aura, rad + 2.5f32,
+        r.x, r.y, rgba(0.16f32, 0.94f32, 0.66f32, ga),
+        r.x + r.width, r.y, rgba(1.00f32, 0.80f32, 0.24f32, ga)
+    );
+
+    // Rich emerald-to-gold gradient fill
+    if(hovered) {
+        fill_rrect_grad(
+            ctx, r, rad,
+            r.x, r.y, rgba(0.16f32, 0.86f32, 0.62f32, 0.96f32),
+            r.x + r.width, r.y + r.height * 0.35f32, rgba(1.00f32, 0.82f32, 0.28f32, 0.98f32)
+        );
+    } else {
+        fill_rrect_grad(
+            ctx, r, rad,
+            r.x, r.y, rgba(0.12f32, 0.72f32, 0.52f32, 0.90f32),
+            r.x + r.width, r.y + r.height * 0.35f32, rgba(0.94f32, 0.72f32, 0.22f32, 0.92f32)
+        );
+    };
+
+    // Specular highlight rim
+    stroke_rrect_grad(
+        ctx, r, rad, if(hovered) { 1.6f32 } else { 1.25f32 },
+        r.x, r.y, rgba(0.54f32, 1.00f32, 0.84f32, 0.95f32),
+        r.x + r.width, r.y, rgba(1.00f32, 0.92f32, 0.56f32, 0.95f32)
+    );
+
+    // Bold crisp label with subtle contrast shadow
+    let cx = r.x + r.width * 0.5f32;
+    let cy = r.y + r.height * 0.5f32;
+    draw_text_centered(ctx, FONT_BOLD, 13.0f32, cx, cy + 1.0f32, label, rgba(0.01f32, 0.05f32, 0.08f32, 0.58f32));
+    draw_text_centered(ctx, FONT_BOLD, 13.0f32, cx, cy, label, rgba(0.98f32, 1.00f32, 0.99f32, 0.99f32));
+}
+
+pub fn draw_start_menu_modal(ctx: &mut DrawCtx, st: &mut UiState, pdb: &PelagicDb) {
+    if(st.show_start_menu == 0i32) { () } else {
+        let l = st.layout;
+
+        // Dim deep-ocean backdrop
+        fill_rrect(ctx, Rect::new(0.0f32, 0.0f32, st.width as f32, st.height as f32), 0.0f32, rgba(0.008f32, 0.024f32, 0.055f32, 0.72f32));
+        draw_glass_panel_alpha(ctx, l.start_card, 18.0f32, 0.94f32, glass_border_default());
+
+        // ---- HEADER ----
+        let hx = l.start_card.x + 22.0f32;
+        let hy = l.start_card.y + 29.0f32;
+        draw_text_baseline(ctx, FONT_BOLD, 17.2f32, hx, hy, "PELAGIC — MAIN MENU & SCENARIO SETUP", rgba(0.34f32, 0.94f32, 0.92f32, 0.99f32));
+        draw_text_baseline(ctx, FONT_SANS, 11.4f32, hx, hy + 18.0f32, "Resume an evolving ocean or configure genesis, rules & biomes", rgba(0.66f32, 0.84f32, 0.95f32, 0.90f32));
+
+        draw_pill_btn_sized(
+            ctx, l.btn_start_close, "Close", false,
+            pt_in(l.btn_start_close, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.42f32, 0.42f32), 11.4f32
+        );
+        set_tooltip_if_hovered(st, l.btn_start_close, "Close Start Menu and return to ocean [Esc]");
+
+        let hdiv_y = min_f32(l.start_runs_rect.y - 8.0f32, l.start_card.y + 56.0f32);
+        line(
+            ctx, l.start_card.x + 18.0f32, hdiv_y,
+            l.start_card.x + l.start_card.width - 18.0f32, hdiv_y,
+            1.0f32, rgba(0.34f32, 0.86f32, 1.00f32, 0.16f32)
+        );
+
+        // ---- LEFT COLUMN: SAVED WORLDS ----
+        let rl = l.start_runs_rect;
+        fill_rrect(ctx, rl, 12.0f32, rgba(0.012f32, 0.032f32, 0.068f32, 0.82f32));
+        stroke_rrect(ctx, rl, 12.0f32, 1.0f32, rgba(0.32f32, 0.84f32, 1.00f32, 0.24f32));
+
+        let rcnt = db_run_count(pdb);
+        if(rcnt <= 0i32) {
+            st.start_sel_run_idx = 0i32;
+        } else {
+            if(st.start_sel_run_idx < 0i32) { st.start_sel_run_idx = 0i32; };
+            if(st.start_sel_run_idx >= rcnt) { st.start_sel_run_idx = rcnt - 1i32; };
+        };
+
+        let mut rhdr = String::from_str("SAVED WORLDS (");
+        let rcs = fmt_i32(rcnt);
+        String::push_str(&mut rhdr, String::as_str(&rcs));
+        String::push(&mut rhdr, ')');
+        draw_text_baseline(ctx, FONT_BOLD, 11.2f32, rl.x + 12.0f32, rl.y + 19.0f32, String::as_str(&rhdr), rgba(0.34f32, 0.90f32, 1.00f32, 0.96f32));
+
+        let (vis_r, r_top_y, r_pitch) = start_runs_metrics(rl);
+        st.start_runs_scroll = clamp_scroll(st.start_runs_scroll, rcnt, vis_r);
+
+        if(rcnt <= 0i32) {
+            draw_text_baseline(ctx, FONT_ITALIC, 12.0f32, rl.x + 16.0f32, rl.y + 56.0f32, "No saved ocean worlds in pelagic.db yet.", rgba(0.64f32, 0.78f32, 0.90f32, 0.84f32));
+            draw_text_baseline(ctx, FONT_ITALIC, 11.0f32, rl.x + 16.0f32, rl.y + 76.0f32, "Configure a scenario on the right and click", rgba(0.54f32, 0.72f32, 0.86f32, 0.76f32));
+            draw_text_baseline(ctx, FONT_ITALIC, 11.0f32, rl.x + 16.0f32, rl.y + 92.0f32, "Launch New Ocean to begin evolution!", rgba(0.54f32, 0.72f32, 0.86f32, 0.76f32));
+        } else {
+            let has_scroll = rcnt > vis_r;
+            draw_scroll_controls(ctx, st, rl, st.start_runs_scroll, rcnt, vis_r);
+
+            let rclip = push_clip(ctx, Rect::new(rl.x + 2.0f32, r_top_y - 2.0f32, rl.width - 4.0f32, rl.y + rl.height - r_top_y - 2.0f32));
+            let mut slot = 0i32;
+            while({ slot < vis_r and { st.start_runs_scroll + slot < rcnt } }) {
+                let idx = st.start_runs_scroll + slot;
+                match(get_run(pdb, idx)) {
+                    Some(r) =>
+                        let row = list_row_rect(rl, r_top_y, r_pitch, slot, has_scroll);
+                        let is_sel    = idx == st.start_sel_run_idx;
+                        let is_active = r.id == st.db_run_id;
+                        let hov       = pt_in(row, st.mouse_x, st.mouse_y);
+
+                        if(is_sel) {
+                            fill_rrect(ctx, row, 9.0f32, rgba(0.24f32, 0.88f32, 1.00f32, 0.18f32));
+                            stroke_rrect(ctx, row, 9.0f32, 1.35f32, rgba(0.34f32, 0.94f32, 1.00f32, 0.90f32));
+                        } else if(hov) {
+                            fill_rrect(ctx, row, 9.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.09f32));
+                            stroke_rrect(ctx, row, 9.0f32, 1.0f32, rgba(0.64f32, 0.90f32, 1.00f32, 0.38f32));
+                        } else {
+                            fill_rrect(ctx, row, 9.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.035f32));
+                            stroke_rrect(ctx, row, 9.0f32, 0.85f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.10f32));
+                        };
+
+                        let (sz_s, st_s) = decode_world_cfg(r.world_cfg);
+                        let rname = String::as_str(&r.name);
+                        let ids = fmt_i64(r.id);
+                        let mut line1 = String::new();
+                        if(rname.as_bytes().len() > 0usize) {
+                            if(str_contains_middledot(rname)) {
+                                String::push(&mut line1, '#');
+                                String::push_str(&mut line1, String::as_str(&ids));
+                                String::push_str(&mut line1, " · ");
+                                String::push_str(&mut line1, rname);
+                            } else {
+                                String::push_str(&mut line1, "Run #");
+                                String::push_str(&mut line1, String::as_str(&ids));
+                                String::push_str(&mut line1, " · ");
+                                String::push_str(&mut line1, rname);
+                                String::push_str(&mut line1, " · ");
+                                String::push_str(&mut line1, sz_s);
+                                String::push(&mut line1, ' ');
+                                String::push_str(&mut line1, st_s);
+                            };
+                        } else {
+                            String::push_str(&mut line1, "Run #");
+                            String::push_str(&mut line1, String::as_str(&ids));
+                            String::push_str(&mut line1, " · ");
+                            String::push_str(&mut line1, sz_s);
+                            String::push(&mut line1, ' ');
+                            String::push_str(&mut line1, st_s);
+                        };
+
+                        let l1_max_w = if(is_active) { row.width - 72.0f32 } else { row.width - 18.0f32 };
+                        let l1c = push_clip(ctx, Rect::new(row.x + 8.0f32, row.y + 3.0f32, max_f32(20.0f32, l1_max_w), 20.0f32));
+                        draw_text_baseline(
+                            ctx, FONT_BOLD, 11.6f32, row.x + 10.0f32, row.y + 17.5f32,
+                            String::as_str(&line1),
+                            rgba(if(is_sel) { 0.98f32 } else { 0.88f32 }, 0.96f32, 1.00f32, 0.98f32)
+                        );
+                        pop_clip(ctx, l1c);
+
+                        if(is_active) {
+                            let bw = 50.0f32;
+                            let ab = Rect::new(row.x + row.width - bw - 8.0f32, row.y + 5.0f32, bw, 15.5f32);
+                            fill_rrect(ctx, ab, 4.5f32, rgba(0.22f32, 0.94f32, 0.62f32, 0.24f32));
+                            stroke_rrect(ctx, ab, 4.5f32, 0.85f32, rgba(0.28f32, 0.96f32, 0.68f32, 0.85f32));
+                            draw_text_centered(ctx, FONT_MONO_BOLD, 8.6f32, ab.x + bw * 0.5f32, ab.y + 7.75f32, "ACTIVE", rgba(0.48f32, 1.00f32, 0.78f32, 0.98f32));
+                        };
+
+                        let age_buf = format_age_short(r.max_sim_min);
+                        let mut line2 = String::from_str(String::as_str(&age_buf));
+                        let gs = fmt_i32(r.max_gen);
+                        let ps = fmt_i32(r.last_pop);
+                        let ss = fmt_i32(r.snap_count);
+                        String::push_str(&mut line2, " · Gen ");
+                        String::push_str(&mut line2, String::as_str(&gs));
+                        String::push_str(&mut line2, " · Pop ");
+                        String::push_str(&mut line2, String::as_str(&ps));
+                        String::push_str(&mut line2, " · ");
+                        String::push_str(&mut line2, String::as_str(&ss));
+                        String::push_str(&mut line2, " snaps");
+                        draw_text_baseline(ctx, FONT_MONO, 9.8f32, row.x + 10.0f32, row.y + 33.0f32, String::as_str(&line2), rgba(0.68f32, 0.84f32, 0.94f32, 0.88f32));
+
+                        // Line 3: Crisp tiny Active Rule Badges from r.sim_flags
+                        draw_rule_badges_row(ctx, r.sim_flags, row.x + 10.0f32, row.x + row.width - 8.0f32, row.y + 40.5f32, true);
+
+                        if(hov) {
+                            let mut tip = String::from_str("Select Run #");
+                            String::push_str(&mut tip, String::as_str(&ids));
+                            String::push_str(&mut tip, " (");
+                            String::push_str(&mut tip, sz_s);
+                            String::push(&mut tip, ' ');
+                            String::push_str(&mut tip, st_s);
+                            String::push_str(&mut tip, " · ");
+                            String::push_str(&mut tip, String::as_str(&age_buf));
+                            String::push_str(&mut tip, " · Gen ");
+                            String::push_str(&mut tip, String::as_str(&gs));
+                            String::push(&mut tip, ')');
+                            set_tooltip_if_hovered(st, row, String::as_str(&tip));
+                        } else { () },
+                    None => ()
+                };
+                slot = slot + 1i32
+            };
+            pop_clip(ctx, rclip);
+        };
+
+        let has_sel_run = rcnt > 0i32 and { st.start_sel_run_idx >= 0i32 } and { st.start_sel_run_idx < rcnt };
+        draw_pill_btn_sized(
+            ctx, l.btn_start_resume, "Resume Selected Ocean", has_sel_run,
+            pt_in(l.btn_start_resume, st.mouse_x, st.mouse_y), rgb(0.24f32, 0.92f32, 0.74f32), 11.4f32
+        );
+        draw_pill_btn_sized(
+            ctx, l.btn_start_delete, "Delete", false,
+            pt_in(l.btn_start_delete, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.36f32, 0.40f32), 11.2f32
+        );
+        set_tooltip_if_hovered(st, l.btn_start_resume, "Load latest snapshot, phylogeny & rules from the selected ocean");
+        set_tooltip_if_hovered(st, l.btn_start_delete, "Permanently delete the selected saved ocean from pelagic.db");
+
+        // ---- RIGHT COLUMN: CREATE NEW OCEAN SCENARIO ----
+        let rx0 = l.btn_start_wsize[0].x;
+        let rx1 = max_f32(
+            l.btn_start_wsize[3].x + l.btn_start_wsize[3].width,
+            l.btn_start_wstyle[2].x + l.btn_start_wstyle[2].width
+        );
+        if(rx1 > rx0 + 40.0f32) {
+            let bx = max_f32(l.start_card.x + 12.0f32, rx0 - 12.0f32);
+            let bw = min_f32(l.start_card.x + l.start_card.width - 12.0f32, rx1 + 12.0f32) - bx;
+            let mut bh = max_f32(120.0f32, (l.btn_start_launch.y + l.btn_start_launch.height + 10.0f32) - rl.y);
+            if(rl.y + bh > l.start_card.y + l.start_card.height - 10.0f32) {
+                bh = l.start_card.y + l.start_card.height - 10.0f32 - rl.y;
+            };
+            let rbox = Rect::new(bx, rl.y, bw, bh);
+            fill_rrect(ctx, rbox, 12.0f32, rgba(0.012f32, 0.032f32, 0.068f32, 0.62f32));
+            stroke_rrect(ctx, rbox, 12.0f32, 1.0f32, rgba(0.28f32, 0.92f32, 0.76f32, 0.20f32));
+        };
+
+        // World Size (4)
+        draw_text_baseline(ctx, FONT_BOLD, 10.6f32, l.btn_start_wsize[0].x, l.btn_start_wsize[0].y - 6.0f32, "WORLD SIZE", rgba(0.34f32, 0.90f32, 1.00f32, 0.94f32));
+        let s_wsize_lbl: [&'static str; 4] = ["Small 3.8k", "Med 15k", "Large 34k", "Mega 65k"];
+        let s_wsize_tip: [&'static str; 4] = [
+            "Small Ocean (3,840 max swimmers — blazing-fast evolution & generations)",
+            "Medium Ocean (15,360 max swimmers — balanced multi-species ecosystem)",
+            "Large Ocean (34,560 max swimmers — vast archipelago & deep biodiversity)",
+            "Mega (66,560 max swimmers — epic multi-biome archipelago)"
+        ];
+        for(0usize..4usize) {
+            i =>
+                draw_pill_btn_sized(
+                    ctx, l.btn_start_wsize[i], s_wsize_lbl[i], st.next_world_size == (i as i32),
+                    pt_in(l.btn_start_wsize[i], st.mouse_x, st.mouse_y), rgb(0.28f32, 0.90f32, 1.00f32), 10.4f32
+                );
+                set_tooltip_if_hovered(st, l.btn_start_wsize[i], s_wsize_tip[i]);
+        };
+
+        // Map Topology (3)
+        draw_text_baseline(ctx, FONT_BOLD, 10.6f32, l.btn_start_wstyle[0].x, l.btn_start_wstyle[0].y - 6.0f32, "MAP TOPOLOGY", rgba(0.26f32, 0.94f32, 0.66f32, 0.94f32));
+        let s_wstyle_lbl: [&'static str; 3] = ["Archipelago", "Atolls", "Open Sea"];
+        let s_wstyle_tip: [&'static str; 3] = [
+            "Archipelago: winding volcanic islands, coves & narrow channels driving speciation",
+            "Atolls: ringed coral lagoons creating natural evolutionary refuges & bottlenecks",
+            "Open Sea: wide pelagic expanse with sweeping gyres & hydrothermal oases"
+        ];
+        for(0usize..3usize) {
+            i =>
+                draw_pill_btn_sized(
+                    ctx, l.btn_start_wstyle[i], s_wstyle_lbl[i], st.next_world_style == (i as i32),
+                    pt_in(l.btn_start_wstyle[i], st.mouse_x, st.mouse_y), rgb(0.24f32, 0.94f32, 0.64f32), 10.8f32
+                );
+                set_tooltip_if_hovered(st, l.btn_start_wstyle[i], s_wstyle_tip[i]);
+        };
+
+        // Genesis / Seeding Mode (3)
+        draw_text_baseline(ctx, FONT_BOLD, 10.6f32, l.btn_start_genesis[0].x, l.btn_start_genesis[0].y - 6.0f32, "GENESIS / SEEDING MODE", rgba(1.00f32, 0.82f32, 0.34f32, 0.96f32));
+        let s_gen_lbl: [&'static str; 3] = ["Single LUCA", "Random Soup", "Custom / Zoo"];
+        let s_gen_tip: [&'static str; 3] = [
+            "Single LUCA: start from 1 barely-surviving common ancestor for a unified Tree of Life (defaults to 128)",
+            "Random Soup: seed diverse randomized creatures across 6 primordial founders (defaults to 4096)",
+            "Custom / Zoo: populate the new ocean from your Creature Designer blueprint or Zoo specimen"
+        ];
+        let s_gen_desc: [&'static str; 3] = [
+            "Hand-tuned barely-surviving ancestor — 1 unified Tree of Life!",
+            "N randomized creatures seeded across 6 diverse primordial founders.",
+            "Seed the ocean directly from your Designer blueprint / Zoo specimen."
+        ];
+        for(0usize..3usize) {
+            i =>
+                draw_pill_btn_sized(
+                    ctx, l.btn_start_genesis[i], s_gen_lbl[i], st.start_genesis == (i as i32),
+                    pt_in(l.btn_start_genesis[i], st.mouse_x, st.mouse_y), rgb(1.00f32, 0.80f32, 0.30f32), 10.8f32
+                );
+                set_tooltip_if_hovered(st, l.btn_start_genesis[i], s_gen_tip[i]);
+        };
+        let gidx = if(st.start_genesis >= 0i32 and { st.start_genesis <= 2i32 }) { st.start_genesis as usize } else { 0usize };
+        draw_text_baseline(
+            ctx, FONT_ITALIC, 10.6f32,
+            l.btn_start_genesis[0].x + 2.0f32,
+            l.btn_start_genesis[0].y + l.btn_start_genesis[0].height + 14.0f32,
+            s_gen_desc[gidx], rgba(0.74f32, 0.89f32, 0.98f32, 0.90f32)
+        );
+
+        // Starter Population Slider
+        let spop = clamp_start_pop(if(st.start_pop > 0i32) { st.start_pop } else { 128i32 }, st.next_world_size);
+        let smax = start_pop_max_for_size(st.next_world_size);
+        let snorm = start_pop_to_slider(spop, st.next_world_size);
+        let mut slbl = String::from_str("Starter Population: ");
+        let pps = fmt_i32(spop);
+        String::push_str(&mut slbl, String::as_str(&pps));
+        String::push_str(&mut slbl, " creatures");
+        let mut svbuf = String::from_str("32 .. ");
+        let mxs = fmt_i32(smax);
+        String::push_str(&mut svbuf, String::as_str(&mxs));
+        draw_slider_bar(
+            ctx, l.start_pop_slider, String::as_str(&slbl), String::as_str(&svbuf),
+            snorm, 0.30f32, 0.94f32, 0.78f32, st.dragging_id == 21i32, false
+        );
+        set_tooltip_if_hovered(st, l.start_pop_slider, "Drag to set initial population seeded at t=0 (32 up to 60% of world cap)");
+
+        // Optional Environment & Evolution Rules (3x3 grid of all 9 flags)
+        draw_text_baseline(ctx, FONT_BOLD, 10.6f32, l.btn_start_flag[0].x, l.btn_start_flag[0].y - 6.0f32, "OPTIONAL ENVIRONMENT & EVOLUTION RULES", rgba(0.80f32, 0.64f32, 1.00f32, 0.96f32));
+        for(0usize..9usize) {
+            i =>
+                let fr = l.btn_start_flag[i];
+                let on = (st.start_sim_flags & flag_bit(i)) != 0u32;
+                let (cr, cg, cb) = flag_rgb(i);
+                draw_pill_btn_sized(
+                    ctx, fr, start_flag_lbl(i), on,
+                    pt_in(fr, st.mouse_x, st.mouse_y), rgb(cr, cg, cb), 10.4f32
+                );
+                set_tooltip_if_hovered(st, fr, start_flag_tip(i));
+        };
+
+        // Primary CTA Button: Glowing Emerald-to-Gold "Launch New Ocean"
+        draw_launch_cta_btn(ctx, l.btn_start_launch, "Launch New Ocean", pt_in(l.btn_start_launch, st.mouse_x, st.mouse_y));
+        set_tooltip_if_hovered(st, l.btn_start_launch, "Create & launch a brand-new SQLite ocean with your selected genesis, size & rules");
+    }
+}
+
+// =========================================================================
+// 6. HELP MODAL (`draw_help_modal`)
+// =========================================================================
+
+fn draw_help_row(ctx: &mut DrawCtx, x: f32, y: f32, key: &str, desc: &str) {
+    let ktw = measure_text(ctx, FONT_MONO_BOLD, 10.0f32, key);
+    let kw = max_f32(42.0f32, ktw + 12.0f32);
+    let kr = Rect::new(x, y - 11.5f32, kw, 16.5f32);
+    fill_rrect(ctx, kr, 4.5f32, rgba(0.24f32, 0.78f32, 1.00f32, 0.16f32));
+    stroke_rrect(ctx, kr, 4.5f32, 0.85f32, rgba(0.34f32, 0.86f32, 1.00f32, 0.45f32));
+    draw_text_centered(ctx, FONT_MONO_BOLD, 10.0f32, kr.x + kw * 0.5f32, kr.y + kr.height * 0.5f32, key, rgba(0.88f32, 0.97f32, 1.00f32, 0.98f32));
+    draw_text_baseline(ctx, FONT_SANS, 11.0f32, x + max_f32(92.0f32, kw + 8.0f32), y - 0.5f32, desc, rgba(0.82f32, 0.90f32, 0.97f32, 0.94f32));
+}
+
+pub fn draw_help_modal(ctx: &mut DrawCtx, st: &mut UiState) {
+    if(st.show_help == 0i32) { () } else {
+        let l = st.layout;
+
+        fill_rrect(ctx, Rect::new(0.0f32, 0.0f32, st.width as f32, st.height as f32), 0.0f32, rgba(0.01f32, 0.03f32, 0.06f32, 0.56f32));
+        draw_glass_panel_alpha(ctx, l.help_card, 16.0f32, 0.91f32, glass_border_default());
+
+        let x0   = l.help_card.x + 26.0f32;
+        let y0   = l.help_card.y + 30.0f32;
+        let col2 = l.help_card.x + l.help_card.width * 0.508f32;
+
+        draw_text_baseline(ctx, FONT_BOLD, 18.6f32, x0, y0, "PELAGIC — Living Ocean Evolution Observatory 3.0", rgba(0.34f32, 0.92f32, 1.00f32, 0.98f32));
+        draw_text_baseline(ctx, FONT_SANS, 11.2f32, x0, y0 + 19.0f32, "16-Sense/9-Motor CTRNN (512 syn) · Acid & Chunk Digestion · Emergent Aging & Repair · Tree 3.0", rgba(0.66f32, 0.82f32, 0.94f32, 0.90f32));
+
+        // ---- LEFT COLUMN: CAMERA/SPEED/PANES + 8 GOD TOOLS + 16S/9M BIOLOGY ----
+        let mut ly = y0 + 42.0f32;
+        draw_text_baseline(ctx, FONT_BOLD, 11.4f32, x0, ly, "CAMERA, NAVIGATION & COLLAPSIBLE PANES", rgba(1.00f32, 0.80f32, 0.28f32, 0.98f32));
+        ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "WASD/Drag",  "Pan ocean (WASD, L-Drag in Inspect, or R-Drag)");   ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "Wheel",      "Zoom smoothly (macro chase <-> full ocean)");       ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "F",          "Toggle smooth Follow-Cam on selected swimmer");     ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "Space / T",  "Pause / Resume  |  Toggle 1x <-> Turbo speed");     ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "— / Expand", "Per-pane — Minimize to corner pill & Expand view"); ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "F11 / F12",  "Native Fullscreen  |  Save clean PNG Screenshot");  ly = ly + 24.0f32;
+
+        draw_text_baseline(ctx, FONT_BOLD, 11.4f32, x0, ly, "INTERACTIVE GOD TOOLS (KEYS 1..8)", rgba(0.26f32, 0.94f32, 0.60f32, 0.98f32));
+        ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "1 Inspect", "Click swimmer/corpse to inspect & drag to pan");     ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "2 Stir",    "Stir Fluid — swirl currents, eddies & plumes");      ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "3 Algae",   "Brush Algae — paint lush phytoplankton blooms");     ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "4 Meat",    "Drop Meat — release blood & carrion plumes");        ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "5 Spawn",   "Spawn Spore — seed new swimmers into currents");     ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "6 Sculpt",  "Sculpt Land — LMB raises islands, RMB carves sea");  ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "7 Mutate",  "Mutagen Brush — induce rapid body/brain mutations"); ly = ly + 19.0f32;
+        draw_help_row(ctx, x0, ly, "8 Grab",    "Grab & Transplant — pick up and relocate swimmers"); ly = ly + 24.0f32;
+
+        draw_text_baseline(ctx, FONT_BOLD, 11.3f32, x0, ly, "16-SENSE / 9-MOTOR CTRNN (512 SYN) & DIGESTION", rgba(0.98f32, 0.56f32, 0.74f32, 0.98f32));
+        ly = ly + 17.0f32;
+        let bcol = rgba(0.78f32, 0.90f32, 0.97f32, 0.94f32);
+        draw_text_baseline(ctx, FONT_SANS, 10.1f32, x0, ly, "• 16 Senses: 8 ext (RGB, Prox, Flow, Enrg, Blood) + 8 intero/social", bcol); ly = ly + 14.5f32;
+        draw_text_baseline(ctx, FONT_SANS, 10.1f32, x0, ly, "  (Wear, Mat, Age, Sun, Phero, Gut, Chunk, Kin) -> 7 Hidden + 9 Motors.", bcol); ly = ly + 16.5f32;
+        draw_text_baseline(ctx, FONT_SANS, 10.1f32, x0, ly, "• N8 Acid & Bite-Size Digestion: Surface-area chunk digestion (Fine vs", bcol); ly = ly + 14.5f32;
+        draw_text_baseline(ctx, FONT_SANS, 10.1f32, x0, ly, "  Coarse) trades speed vs efficiency; high acid on empty gut causes ulcers.", bcol); ly = ly + 16.5f32;
+        draw_text_baseline(ctx, FONT_SANS, 10.1f32, x0, ly, "• Visual Biology & Repair: Visible wounds, cyan N5 Heal aura & embryo eggs;", bcol); ly = ly + 14.5f32;
+        draw_text_baseline(ctx, FONT_SANS, 10.1f32, x0, ly, "  Repair/Longevity gene (1.1x-4.5x) slows entropy & boosts heal yield.", bcol);
+
+        // ---- RIGHT COLUMN: OBSERVATORY 3.0 MODALS + SQLITE + EVOLVABILITY ----
+        let mut ry = y0 + 42.0f32;
+        draw_text_baseline(ctx, FONT_BOLD, 11.4f32, col2, ry, "OBSERVATORY 3.0 PANELS & MODALS", rgba(0.34f32, 0.90f32, 1.00f32, 0.98f32));
+        ry = ry + 19.0f32;
+        draw_help_row(ctx, col2, ry, "[Menu]",  "Start / Scenario Setup (LUCA, Rules, Biomes, Mega 65k)"); ry = ry + 18.0f32;
+        draw_help_row(ctx, col2, ry, "Y",       "Top-Down Tree / Bibites Muller / Spindle / Food Web");    ry = ry + 18.0f32;
+        draw_help_row(ctx, col2, ry, "Hall",    "Ocean Hall of Fame (Oldest, Apex, Fastest, Largest)");    ry = ry + 18.0f32;
+        draw_help_row(ctx, col2, ry, "B",       "7-Tissue Creature Designer & SQLite Specimen Zoo");       ry = ry + 18.0f32;
+        draw_help_row(ctx, col2, ry, "O",       "Saved Ocean Runs, Forking & Auto-Milestones");            ry = ry + 18.0f32;
+        draw_help_row(ctx, col2, ry, "L",       "Ocean Lab (6 sliders, live rule flags & events)");        ry = ry + 18.0f32;
+        draw_help_row(ctx, col2, ry, "N / G",   "Interactive Ocean Minimap  |  Evolution Charts");         ry = ry + 18.0f32;
+        draw_help_row(ctx, col2, ry, "V",       "6 Overlays: Ocean, Trophic, Flow, Algae, Biomes, Scent"); ry = ry + 18.0f32;
+        draw_help_row(ctx, col2, ry, "Brain",   "16S/9M Brain Probe — Reflexes, hover/pin synapses");      ry = ry + 18.0f32;
+        draw_help_row(ctx, col2, ry, "Tab / P", "Pure Aquarium Mode (hide UI)  |  Hebbian Plasticity");    ry = ry + 23.0f32;
+
+        draw_text_baseline(ctx, FONT_BOLD, 11.4f32, col2, ry, "SQLITE PERSISTENCE & TIME-TRAVEL (pelagic.db)", rgba(0.78f32, 0.48f32, 1.00f32, 0.98f32));
+        ry = ry + 18.0f32;
+        let sqcol = rgba(0.70f32, 0.84f32, 0.94f32, 0.90f32);
+        draw_text_baseline(ctx, FONT_SANS, 10.4f32, col2, ry, "Persists runs, clades, rule flags, terrain & charts (--new resets)", sqcol); ry = ry + 15.0f32;
+        draw_text_baseline(ctx, FONT_SANS, 10.4f32, col2, ry, "Auto-saves zstd snapshots + logs evolutionary milestone events", sqcol); ry = ry + 20.0f32;
+        draw_help_row(ctx, col2, ry, "F5",       "Bookmark snapshot now (never auto-pruned)");         ry = ry + 18.5f32;
+        draw_help_row(ctx, col2, ry, "F9 / F10", "Rewind / Step forward through saved history");       ry = ry + 18.5f32;
+        draw_help_row(ctx, col2, ry, "R",        "Start a New Ocean with selected Lab scenario");      ry = ry + 18.5f32;
+        draw_help_row(ctx, col2, ry, "PNG",      "Export 2x high-res Tree / Muller / Spindle / Web");  ry = ry + 24.0f32;
+
+        draw_text_baseline(ctx, FONT_BOLD, 11.3f32, col2, ry, "EVOLVABLE LIFE-HISTORY & MODULAR MUTABILITY", rgba(0.34f32, 0.96f32, 0.74f32, 0.98f32));
+        ry = ry + 17.0f32;
+        draw_text_baseline(ctx, FONT_SANS, 10.1f32, col2, ry, "• Puberty & Growth: Genetic puberty gate (repro_mat_min) gates N4 Repro;", bcol); ry = ry + 14.5f32;
+        draw_text_baseline(ctx, FONT_SANS, 10.1f32, col2, ry, "  energy-conserving N6 Grow builds maturity; Brood scales egg incubation.", bcol); ry = ry + 16.5f32;
+        draw_text_baseline(ctx, FONT_SANS, 10.1f32, col2, ry, "• 5 Modular Mutability Genes: Global, Brain W, Brain Conn, Body Geom,", bcol); ry = ry + 14.5f32;
+        draw_text_baseline(ctx, FONT_SANS, 10.1f32, col2, ry, "  & Body Struct let lineages evolve their own evolvability tempo.", bcol);
+
+        // Ecology & Mating note above 7-tissue legend bar
+        let eco_y = l.help_card.y + l.help_card.height - 95.0f32;
+        draw_text_baseline(
+            ctx, FONT_BOLD, 10.2f32, x0, eco_y,
+            "• Ecology & Mating: Corpse/Vent Nutrient Upwelling  ·  Mutual N4 Gamete-Share Mating  ·  Day/Night Caustics & Bioluminescence",
+            rgba(0.46f32, 0.96f32, 0.62f32, 0.96f32)
+        );
+
+        // ---- BOTTOM 7-TISSUE FUNCTIONAL LEGEND BAR ----
+        let bar_w = l.help_card.width - 52.0f32;
+        let by = l.help_card.y + l.help_card.height - 54.0f32;
+        let leg_r = Rect::new(x0, by - 16.0f32, bar_w, 32.0f32);
+        fill_rrect(ctx, leg_r, 8.0f32, rgba(0.02f32, 0.05f32, 0.09f32, 0.70f32));
+        stroke_rrect(ctx, leg_r, 8.0f32, 0.9f32, rgba(0.34f32, 0.84f32, 1.00f32, 0.22f32));
+
+        let ltxt: [&'static str; 7] = [
+            "Muscle Fin", "Digest/Jaw", "Armor Plate", "Sensor Eye",
+            "Storage Sac", "Venom Gland", "Brood/Egg"
+        ];
+        let step_x = (bar_w - 20.0f32) / (TREE_TISSUE_COUNT as f32);
+        for(0usize..TREE_TISSUE_COUNT) {
+            i =>
+                let lx = x0 + 13.0f32 + (i as f32) * step_x;
+                let (tr, tg, tb) = tis_rgb(i);
+                circle(ctx, lx, by, 4.4f32, rgba(tr, tg, tb, 0.96f32));
+                draw_text_baseline(ctx, FONT_BOLD, 10.2f32, lx + 8.0f32, by + 3.6f32, ltxt[i], rgba(0.88f32, 0.95f32, 1.00f32, 0.94f32));
+        };
+
+        draw_text_centered(
+            ctx, FONT_BOLD, 11.6f32,
+            l.help_card.x + l.help_card.width * 0.5f32,
+            l.help_card.y + l.help_card.height - 17.0f32,
+            "Press [H], [Esc], or click outside to return to the Ocean",
+            rgba(1.00f32, 0.82f32, 0.32f32, 0.95f32)
+        );
+    }
+}
+
+// =========================================================================
+// 7. UNIFIED MODAL & LAB DRAWER MOUSE HANDLER (`handle_modals_mouse`)
+// =========================================================================
+
+fn scroll_step_from_wheel(scroll_y: f32) -> i32 {
+    if(scroll_y > 0.01f32) { -1i32 }
+    else if(scroll_y < -0.01f32) { 1i32 }
+    else { 0i32 }
+}
+
+fn handle_start_menu_click(st: &mut UiState, pdb: &PelagicDb, mx: f32, my: f32) -> i32 {
+    let l = st.layout;
+    if(not(pt_in(l.start_card, mx, my)) or { pt_in(l.btn_start_close, mx, my) }) {
+        UI_ACT_TOGGLE_START
+    } else {
+        let rcnt = db_run_count(pdb);
+        if(rcnt > 0i32) {
+            if(st.start_sel_run_idx < 0i32) { st.start_sel_run_idx = 0i32; };
+            if(st.start_sel_run_idx >= rcnt) { st.start_sel_run_idx = rcnt - 1i32; };
+        } else {
+            st.start_sel_run_idx = 0i32;
+        };
+
+        let mut act = UI_ACT_NONE;
+
+        // Left Column: Saved Worlds list & scroll controls
+        if(pt_in(l.start_runs_rect, mx, my) and { rcnt > 0i32 }) {
+            let (vis_r, r_top_y, r_pitch) = start_runs_metrics(l.start_runs_rect);
+            st.start_runs_scroll = clamp_scroll(st.start_runs_scroll, rcnt, vis_r);
+
+            if(rcnt > vis_r) {
+                let (r_up, r_dn) = list_scroll_btns(l.start_runs_rect);
+                if(pt_in(r_up, mx, my)) {
+                    st.start_runs_scroll = clamp_scroll(st.start_runs_scroll - 1i32, rcnt, vis_r);
+                    act = UI_ACT_CONSUMED;
+                } else if(pt_in(r_dn, mx, my)) {
+                    st.start_runs_scroll = clamp_scroll(st.start_runs_scroll + 1i32, rcnt, vis_r);
+                    act = UI_ACT_CONSUMED;
+                } else { () };
+            };
+
+            if(act == UI_ACT_NONE) {
+                let has_scroll = rcnt > vis_r;
+                let mut slot = 0i32;
+                while({ slot < vis_r and { st.start_runs_scroll + slot < rcnt } and { act == UI_ACT_NONE } }) {
+                    let row = list_row_rect(l.start_runs_rect, r_top_y, r_pitch, slot, has_scroll);
+                    if(pt_in(row, mx, my)) {
+                        st.start_sel_run_idx = st.start_runs_scroll + slot;
+                        act = UI_ACT_CONSUMED;
+                    };
+                    slot = slot + 1i32
+                };
+            };
+        };
+
+        if(act == UI_ACT_NONE and { pt_in(l.btn_start_resume, mx, my) }) {
+            act = UI_ACT_CONSUMED;
+            if(rcnt > 0i32 and { st.start_sel_run_idx >= 0i32 } and { st.start_sel_run_idx < rcnt }) {
+                match(get_run(pdb, st.start_sel_run_idx)) {
+                    Some(r) =>
+                        st.req_run_id = r.id;
+                        act = UI_ACT_START_RESUME,
+                    None => ()
+                };
+            };
+        };
+
+        if(act == UI_ACT_NONE and { pt_in(l.btn_start_delete, mx, my) }) {
+            act = UI_ACT_CONSUMED;
+            if(rcnt > 0i32 and { st.start_sel_run_idx >= 0i32 } and { st.start_sel_run_idx < rcnt }) {
+                match(get_run(pdb, st.start_sel_run_idx)) {
+                    Some(r) =>
+                        st.req_run_id = r.id;
+                        act = UI_ACT_START_DELETE,
+                    None => ()
+                };
+            };
+        };
+
+        // Right Column: World Size (4) -> returns {35, 36, 37, 82}
+        if(act == UI_ACT_NONE) {
+            let mut i = 0usize;
+            while({ i < 4usize and { act == UI_ACT_NONE } }) {
+                if(pt_in(l.btn_start_wsize[i], mx, my)) {
+                    st.next_world_size = i as i32;
+                    st.start_pop = clamp_start_pop(if(st.start_pop > 0i32) { st.start_pop } else { 128i32 }, i as i32);
+                    act = wsize_action(i);
+                };
+                i = i + 1usize
+            };
+        };
+
+        // Topology (3) -> returns {38, 39, 40}, Genesis (3)
+        if(act == UI_ACT_NONE) {
+            let mut i = 0usize;
+            while({ i < 3usize and { act == UI_ACT_NONE } }) {
+                if(pt_in(l.btn_start_wstyle[i], mx, my)) {
+                    st.next_world_style = i as i32;
+                    act = UI_ACT_SET_WSTYLE_0 + (i as i32);
+                } else if(pt_in(l.btn_start_genesis[i], mx, my)) {
+                    let gi = i as i32;
+                    st.start_genesis = gi;
+                    if(gi == GENESIS_LUCA) {
+                        st.start_pop = clamp_start_pop(128i32, st.next_world_size);
+                    } else if(gi == GENESIS_RANDOM_SOUP) {
+                        st.start_pop = clamp_start_pop(4096i32, st.next_world_size);
+                    } else {
+                        st.start_pop = clamp_start_pop(if(st.start_pop > 0i32) { st.start_pop } else { 128i32 }, st.next_world_size);
+                    };
+                    act = UI_ACT_CONSUMED;
+                } else { () };
+                i = i + 1usize
+            };
+        };
+
+        // Starter Population slider
+        if(act == UI_ACT_NONE and { pt_in(l.start_pop_slider, mx, my) }) {
+            st.dragging_id = 21i32;
+            let t = slider_t_from_x(l.start_pop_slider, mx);
+            st.start_pop = start_pop_from_slider(t, st.next_world_size);
+            act = UI_ACT_CONSUMED;
+        };
+
+        // 9 Optional Environment & Evolution Rules
+        if(act == UI_ACT_NONE) {
+            let mut i = 0usize;
+            while({ i < 9usize and { act == UI_ACT_NONE } }) {
+                if(pt_in(l.btn_start_flag[i], mx, my)) {
+                    st.start_sim_flags = st.start_sim_flags ^ flag_bit(i);
+                    act = UI_ACT_CONSUMED;
+                } else { () };
+                i = i + 1usize
+            };
+        };
+
+        // Launch New Ocean CTA
+        if(act == UI_ACT_NONE and { pt_in(l.btn_start_launch, mx, my) }) {
+            st.start_pop = clamp_start_pop(if(st.start_pop > 0i32) { st.start_pop } else { 128i32 }, st.next_world_size);
+            act = UI_ACT_START_NEW;
+        };
+
+        if(act == UI_ACT_NONE) { UI_ACT_CONSUMED } else { act }
+    }
+}
+
+fn handle_designer_click(st: &mut UiState, pdb: &PelagicDb, mx: f32, my: f32) -> i32 {
+    let l = st.layout;
+    if(not(pt_in(l.design_card, mx, my)) or { pt_in(l.btn_design_close, mx, my) }) {
+        UI_ACT_TOGGLE_DESIGNER
+    } else if(pt_in(l.btn_design_reset, mx, my)) {
+        init_designer_defaults(st);
+        UI_ACT_CONSUMED
+    } else if(pt_in(l.btn_design_spawn, mx, my)) {
+        UI_ACT_DESIGNER_SPAWN
+    } else {
+        let mut act = UI_ACT_NONE;
+
+        let mut k = 0usize;
+        while({ k < 8usize and { act == UI_ACT_NONE } }) {
+            if(pt_in(l.btn_design_node[k], mx, my)) {
+                st.design_sel_node = k as i32;
+                act = UI_ACT_CONSUMED;
+            };
+            k = k + 1usize
+        };
+
+        let mut t = 0usize;
+        while({ t < TREE_TISSUE_COUNT and { act == UI_ACT_NONE } }) {
+            if(pt_in(l.btn_design_tis[t], mx, my)) {
+                designer_set_tissue(st, t as u32);
+                act = UI_ACT_CONSUMED;
+            };
+            t = t + 1usize
+        };
+
+        if(act == UI_ACT_NONE) {
+            if(pt_in(l.btn_design_par_prev, mx, my)) {
+                designer_cycle_parent(st, -1i32);
+                act = UI_ACT_CONSUMED;
+            } else if(pt_in(l.btn_design_par_next, mx, my)) {
+                designer_cycle_parent(st, 1i32);
+                act = UI_ACT_CONSUMED;
+            } else if(pt_in(l.btn_design_sym, mx, my)) {
+                designer_toggle_sym(st);
+                act = UI_ACT_CONSUMED;
+            } else if(pt_in(l.btn_design_add, mx, my)) {
+                designer_add_node(st);
+                act = UI_ACT_CONSUMED;
+            } else if(pt_in(l.btn_design_del, mx, my)) {
+                designer_prune_node(st);
+                act = UI_ACT_CONSUMED;
+            } else { () };
+        };
+
+        let mut si = 0usize;
+        while({ si < 7usize and { act == UI_ACT_NONE } }) {
+            if(pt_in(l.design_slider[si], mx, my)) {
+                st.dragging_id = 10i32 + (si as i32);
+                let sv = slider_t_from_x(l.design_slider[si], mx);
+                apply_designer_slider(st, si, sv);
+                act = UI_ACT_CONSUMED;
+            };
+            si = si + 1usize
+        };
+
+        let scnt = db_specimen_count(pdb);
+        if(act == UI_ACT_NONE and { pt_in(l.zoo_list_rect, mx, my) } and { scnt > 0i32 }) {
+            let (vis_z, z_top_y, z_pitch) = zoo_list_metrics(l.zoo_list_rect, scnt);
+            st.zoo_scroll = clamp_scroll(st.zoo_scroll, scnt, vis_z);
+
+            if(scnt > vis_z) {
+                let (r_up, r_dn) = list_scroll_btns(l.zoo_list_rect);
+                if(pt_in(r_up, mx, my)) {
+                    st.zoo_scroll = clamp_scroll(st.zoo_scroll - 1i32, scnt, vis_z);
+                    act = UI_ACT_CONSUMED;
+                } else if(pt_in(r_dn, mx, my)) {
+                    st.zoo_scroll = clamp_scroll(st.zoo_scroll + 1i32, scnt, vis_z);
+                    act = UI_ACT_CONSUMED;
+                } else { () };
+            };
+
+            if(act == UI_ACT_NONE) {
+                let has_scroll = scnt > vis_z;
+                let mut slot = 0i32;
+                while({ slot < vis_z and { st.zoo_scroll + slot < scnt } and { act == UI_ACT_NONE } }) {
+                    let card = zoo_card_rect(l.zoo_list_rect, z_top_y, z_pitch, slot, has_scroll);
+                    if(pt_in(card, mx, my)) {
+                        let idx = st.zoo_scroll + slot;
+                        st.zoo_sel_idx = idx;
+                        match(get_specimen(pdb, idx)) {
+                            Some(sp) =>
+                                let n = if(Vec::len(&sp.body) < 8usize) { Vec::len(&sp.body) } else { 8usize };
+                                for(0usize..n) {
+                                    bi => *Vec::index_mut(&mut st.design_body, bi) = *Vec::index(&sp.body, bi);
+                                };
+                                st.design_diet = sp.diet;
+                                st.design_rgb = [sp.r, sp.g, sp.b];
+                                load_designer_life_from_genes(st, sp.life_state, sp.evo_gene);
+                                st.design_sel_node = 0i32,
+                            None => ()
+                        };
+                        act = UI_ACT_CONSUMED;
+                    };
+                    slot = slot + 1i32
+                };
+            };
+        };
+
+        if(act == UI_ACT_NONE and { pt_in(l.btn_zoo_spawn, mx, my) }) {
+            act = if(scnt > 0i32 and { st.zoo_sel_idx >= 0i32 } and { st.zoo_sel_idx < scnt }) {
+                UI_ACT_ZOO_SPAWN
+            } else {
+                UI_ACT_CONSUMED
+            };
+        };
+
+        if(act == UI_ACT_NONE and { pt_in(l.btn_zoo_del, mx, my) }) {
+            act = if(scnt > 0i32 and { st.zoo_sel_idx >= 0i32 } and { st.zoo_sel_idx < scnt }) {
+                UI_ACT_ZOO_DELETE
+            } else {
+                UI_ACT_CONSUMED
+            };
+        };
+
+        if(act == UI_ACT_NONE) { UI_ACT_CONSUMED } else { act }
+    }
+}
+
+fn handle_runs_click(st: &mut UiState, pdb: &PelagicDb, mx: f32, my: f32) -> i32 {
+    let l = st.layout;
+    if(not(pt_in(l.runs_card, mx, my)) or { pt_in(l.btn_runs_close, mx, my) }) {
+        UI_ACT_TOGGLE_RUNS
+    } else if(pt_in(l.btn_runs_fork, mx, my)) {
+        UI_ACT_RUN_FORK
+    } else if(pt_in(l.btn_runs_csv, mx, my)) {
+        UI_ACT_RUN_EXPORT_CSV
+    } else {
+        let mut act = UI_ACT_NONE;
+
+        // Left list: Saved Ocean Runs
+        let rcnt = db_run_count(pdb);
+        if(pt_in(l.runs_list_rect, mx, my) and { rcnt > 0i32 }) {
+            let (vis_r, r_top_y, r_pitch) = runs_list_metrics(l.runs_list_rect);
+            st.runs_scroll = clamp_scroll(st.runs_scroll, rcnt, vis_r);
+
+            if(rcnt > vis_r) {
+                let (r_up, r_dn) = list_scroll_btns(l.runs_list_rect);
+                if(pt_in(r_up, mx, my)) {
+                    st.runs_scroll = clamp_scroll(st.runs_scroll - 1i32, rcnt, vis_r);
+                    act = UI_ACT_CONSUMED;
+                } else if(pt_in(r_dn, mx, my)) {
+                    st.runs_scroll = clamp_scroll(st.runs_scroll + 1i32, rcnt, vis_r);
+                    act = UI_ACT_CONSUMED;
+                } else { () };
+            };
+
+            if(act == UI_ACT_NONE) {
+                let has_scroll = rcnt > vis_r;
+                let mut slot = 0i32;
+                while({ slot < vis_r and { st.runs_scroll + slot < rcnt } and { act == UI_ACT_NONE } }) {
+                    let row = list_row_rect(l.runs_list_rect, r_top_y, r_pitch, slot, has_scroll);
+                    if(pt_in(row, mx, my)) {
+                        let idx = st.runs_scroll + slot;
+                        match(get_run(pdb, idx)) {
+                            Some(r) =>
+                                st.runs_sel_idx = idx;
+                                st.req_run_id = r.id;
+                                act = UI_ACT_RUN_LOAD,
+                            None => act = UI_ACT_CONSUMED
+                        };
+                    };
+                    slot = slot + 1i32
+                };
+            };
+        };
+
+        // Right list: Auto-Milestone Event Log
+        let ecnt = db_event_count(pdb);
+        if(act == UI_ACT_NONE and { pt_in(l.events_list_rect, mx, my) } and { ecnt > 0i32 }) {
+            let (vis_e, e_top_y, e_pitch) = events_list_metrics(l.events_list_rect);
+            st.events_scroll = clamp_scroll(st.events_scroll, ecnt, vis_e);
+
+            if(ecnt > vis_e) {
+                let (r_up, r_dn) = list_scroll_btns(l.events_list_rect);
+                if(pt_in(r_up, mx, my)) {
+                    st.events_scroll = clamp_scroll(st.events_scroll - 1i32, ecnt, vis_e);
+                    act = UI_ACT_CONSUMED;
+                } else if(pt_in(r_dn, mx, my)) {
+                    st.events_scroll = clamp_scroll(st.events_scroll + 1i32, ecnt, vis_e);
+                    act = UI_ACT_CONSUMED;
+                } else { () };
+            };
+
+            if(act == UI_ACT_NONE) {
+                let has_scroll = ecnt > vis_e;
+                let mut slot = 0i32;
+                while({ slot < vis_e and { st.events_scroll + slot < ecnt } and { act == UI_ACT_NONE } }) {
+                    let row = list_row_rect(l.events_list_rect, e_top_y, e_pitch, slot, has_scroll);
+                    if(pt_in(row, mx, my)) {
+                        let idx = st.events_scroll + slot;
+                        st.events_sel_idx = idx;
+                        match(get_event(pdb, idx)) {
+                            Some(ev) =>
+                                if(ev.snap_id > 0i64) {
+                                    st.req_event_snap_id = ev.snap_id;
+                                    act = UI_ACT_EVENT_JUMP;
+                                } else {
+                                    act = UI_ACT_CONSUMED;
+                                },
+                            None => act = UI_ACT_CONSUMED
+                        };
+                    };
+                    slot = slot + 1i32
+                };
+            };
+        };
+
+        if(act == UI_ACT_NONE) { UI_ACT_CONSUMED } else { act }
+    }
+}
+
+fn handle_lab_click(st: &mut UiState, mx: f32, my: f32) -> i32 {
+    let l = st.layout;
+    if(l.btn_lab_min.width > 1.0f32 and { pt_in(l.btn_lab_min, mx, my) }) {
+        st.min_lab = 1i32;
+        UI_ACT_CONSUMED
+    } else {
+        let mut act = UI_ACT_NONE;
+
+        let mut i = 0usize;
+        while({ i < 6usize and { act == UI_ACT_NONE } }) {
+            if(pt_in(l.lab_slider[i], mx, my)) {
+                st.dragging_id = 1i32 + (i as i32);
+                let t = slider_t_from_x(l.lab_slider[i], mx);
+                st.lab_val[i] = LAB_MIN[i] + t * (LAB_MAX[i] - LAB_MIN[i]);
+                act = UI_ACT_LAB_SLIDER;
+            };
+            i = i + 1usize
+        };
+
+        let mut fi = 0usize;
+        while({ fi < 9usize and { act == UI_ACT_NONE } }) {
+            if(l.btn_lab_flag[fi].width > 1.0f32 and { pt_in(l.btn_lab_flag[fi], mx, my) }) {
+                let bit = flag_bit(fi);
+                st.sim_flags = st.sim_flags ^ bit;
+                if(bit == SIM_FLAG_PLASTICITY) {
+                    st.plasticity = if((st.sim_flags & SIM_FLAG_PLASTICITY) != 0u32) { 1i32 } else { 0i32 };
+                } else if(bit == SIM_FLAG_ABIOGENESIS) {
+                    st.abiogenesis = if((st.sim_flags & SIM_FLAG_ABIOGENESIS) != 0u32) { 1i32 } else { 0i32 };
+                } else { () };
+                act = UI_ACT_SIM_FLAG_CHANGED;
+            };
+            fi = fi + 1usize
+        };
+
+        if(act == UI_ACT_NONE) {
+            if(pt_in(l.btn_vsync, mx, my)) { act = UI_ACT_CYCLE_VSYNC; }
+            else if(pt_in(l.btn_caust, mx, my)) { act = UI_ACT_TOGGLE_CAUSTICS; }
+            else if(l.btn_abio.width > 1.0f32 and { pt_in(l.btn_abio, mx, my) }) { act = UI_ACT_TOGGLE_ABIO; }
+            else if(pt_in(l.btn_ev_bloom, mx, my)) { act = UI_ACT_EVENT_BLOOM; }
+            else if(pt_in(l.btn_ev_cull, mx, my)) { act = UI_ACT_EVENT_CULL; }
+            else if(pt_in(l.btn_ev_preds, mx, my)) { act = UI_ACT_EVENT_PREDS; }
+            else if(pt_in(l.btn_ev_herbs, mx, my)) { act = UI_ACT_EVENT_HERBS; }
+            else if(pt_in(l.btn_lab_reset, mx, my)) { act = UI_ACT_RESET_LAB; }
+            else if(pt_in(l.btn_new_ocean, mx, my)) { act = UI_ACT_NEW_OCEAN; }
+            else { () };
+        };
+
+        let mut wi = 0usize;
+        while({ wi < 4usize and { act == UI_ACT_NONE } }) {
+            if(pt_in(l.btn_wsize[wi], mx, my)) { act = wsize_action(wi); };
+            wi = wi + 1usize
+        };
+
+        let mut si = 0usize;
+        while({ si < 3usize and { act == UI_ACT_NONE } }) {
+            if(pt_in(l.btn_wstyle[si], mx, my)) { act = UI_ACT_SET_WSTYLE_0 + (si as i32); };
+            si = si + 1usize
+        };
+
+        if(act == UI_ACT_NONE) { UI_ACT_CONSUMED } else { act }
+    }
+}
+
+pub fn handle_modals_mouse(
+    st: &mut UiState,
+    pdb: &PelagicDb,
+    mx: f32,
+    my: f32,
+    left_click: Bool,
+    right_click: Bool,
+    left_down: Bool,
+    scroll_y: f32
+) -> i32 {
+    let _ = right_click;
+    let l = st.layout;
+
+    // Active Lab slider drag (dragging_id 1..6)
+    if(st.dragging_id >= 1i32 and { st.dragging_id <= 6i32 }) {
+        if(not(left_down)) {
+            st.dragging_id = -1i32;
+            UI_ACT_CONSUMED
+        } else {
+            let si = (st.dragging_id - 1i32) as usize;
+            let t = slider_t_from_x(l.lab_slider[si], mx);
+            st.lab_val[si] = LAB_MIN[si] + t * (LAB_MAX[si] - LAB_MIN[si]);
+            UI_ACT_LAB_SLIDER
+        }
+    } else if(st.dragging_id >= 10i32 and { st.dragging_id <= 16i32 }) {
+        // Active Creature Designer slider drag (dragging_id 10..16)
+        if(st.show_designer == 0i32 or { not(left_down) }) {
+            st.dragging_id = -1i32;
+            UI_ACT_CONSUMED
+        } else {
+            let si = (st.dragging_id - 10i32) as usize;
+            let t = slider_t_from_x(l.design_slider[si], mx);
+            apply_designer_slider(st, si, t);
+            UI_ACT_CONSUMED
+        }
+    } else if(st.dragging_id == 21i32) {
+        // Active Start Menu Starter Population slider drag (dragging_id 21)
+        if(st.show_start_menu == 0i32 or { not(left_down) }) {
+            st.dragging_id = -1i32;
+            UI_ACT_CONSUMED
+        } else {
+            let t = slider_t_from_x(l.start_pop_slider, mx);
+            st.start_pop = start_pop_from_slider(t, st.next_world_size);
+            UI_ACT_CONSUMED
+        }
+    } else if(st.show_help != 0i32) {
+        // 1. Help Modal (highest priority)
+        if(left_click and { not(pt_in(l.help_card, mx, my)) }) {
+            UI_ACT_TOGGLE_HELP
+        } else {
+            UI_ACT_CONSUMED
+        }
+    } else if(st.show_start_menu != 0i32) {
+        // 2. Start / Scenario Setup Menu Modal
+        let step = scroll_step_from_wheel(scroll_y);
+        if(step != 0i32 and { pt_in(l.start_runs_rect, mx, my) }) {
+            let rcnt = db_run_count(pdb);
+            let (vis_r, _, _) = start_runs_metrics(l.start_runs_rect);
+            st.start_runs_scroll = clamp_scroll(st.start_runs_scroll + step, rcnt, vis_r);
+        };
+        if(left_click) {
+            handle_start_menu_click(st, pdb, mx, my)
+        } else {
+            UI_ACT_CONSUMED
+        }
+    } else if(st.show_designer != 0i32) {
+        // 3. Modular Creature Designer & Specimen Zoo Modal
+        let step = scroll_step_from_wheel(scroll_y);
+        if(step != 0i32 and { pt_in(l.zoo_list_rect, mx, my) }) {
+            let scnt = db_specimen_count(pdb);
+            let (vis_z, _, _) = zoo_list_metrics(l.zoo_list_rect, scnt);
+            st.zoo_scroll = clamp_scroll(st.zoo_scroll + step, scnt, vis_z);
+        };
+        if(left_click) {
+            handle_designer_click(st, pdb, mx, my)
+        } else {
+            UI_ACT_CONSUMED
+        }
+    } else if(st.show_runs != 0i32) {
+        // 4. Runs, Forking & Auto-Milestones Modal
+        let step = scroll_step_from_wheel(scroll_y);
+        if(step != 0i32) {
+            if(pt_in(l.runs_list_rect, mx, my)) {
+                let rcnt = db_run_count(pdb);
+                let (vis_r, _, _) = runs_list_metrics(l.runs_list_rect);
+                st.runs_scroll = clamp_scroll(st.runs_scroll + step, rcnt, vis_r);
+            } else if(pt_in(l.events_list_rect, mx, my)) {
+                let ecnt = db_event_count(pdb);
+                let (vis_e, _, _) = events_list_metrics(l.events_list_rect);
+                st.events_scroll = clamp_scroll(st.events_scroll + step, ecnt, vis_e);
+            } else { () };
+        };
+        if(left_click) {
+            handle_runs_click(st, pdb, mx, my)
+        } else {
+            UI_ACT_CONSUMED
+        }
+    } else if(st.show_lab != 0i32 and { st.show_tree == 0i32 } and { pt_in(l.lab_card, mx, my) }) {
+        // 5. Lab Settings Drawer (floating non-modal panel; ignored if Tree modal is open)
+        if(st.min_lab == 1i32) {
+            if(left_click) { st.min_lab = 0i32; };
+            UI_ACT_CONSUMED
+        } else if(left_click) {
+            handle_lab_click(st, mx, my)
+        } else {
+            UI_ACT_CONSUMED
+        }
+    } else {
+        UI_ACT_NONE
+    }
+}

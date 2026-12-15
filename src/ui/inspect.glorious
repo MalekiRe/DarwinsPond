@@ -1,0 +1,2963 @@
+// Pelagic Observatory — Modular Creature Anatomy Blueprint, Physiology & Life-History Card,
+// and Interactive 16S · 7H · 9M INT8 CTRNN Brain Probe (Pure-Glorious `covey_ui`)
+//
+// 1:1 port of `native/pelagic_ui_inspect.c`.
+
+use std::vec::{Vec};
+use std::text::{String};
+use covey_ui::layout::{Rect, Color, Vec2};
+use super::ctx::{
+    DrawCtx,
+    FONT_SANS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_MONO_BOLD,
+    min_f32, max_f32, clamp_f32, rgba, rgb, with_alpha, pt_in,
+    fmt_u64, fmt_i32, fmt_f1, fmt_f2, fmt_pct,
+    push_clip, pop_clip,
+    fill_rrect, stroke_rrect, line, circle, ring,
+    capsule, capsule_tapered, capsule_outline_dashed,
+    bezier, poly_fill, poly_stroke,
+    measure_text, text_line_height,
+    draw_text, draw_text_baseline, draw_text_centered, draw_text_right_baseline,
+    glass_border_default, draw_glass_panel_alpha, draw_pill_btn_sized,
+    draw_labeled_meter, draw_min_pill, draw_pane_ctrl_btn
+};
+use super::state::{
+    UiState, LAB_UPKEEP, TREE_TISSUE_COUNT,
+    UI_ACT_NONE, UI_ACT_CONSUMED, UI_ACT_TOGGLE_FOLLOW, UI_ACT_CLOSE_INSPECT,
+    UI_ACT_OPEN_TREE_CLADE, UI_ACT_INSPECT_CLONE, UI_ACT_INSPECT_MUTATE,
+    UI_ACT_INSPECT_FEED, UI_ACT_INSPECT_KILL, UI_ACT_INSPECT_SAVEZOO,
+    UI_ACT_TOGGLE_AUTOCHILD,
+    set_tooltip_if_hovered
+};
+use sim_tree::{TreeWorld};
+use super::ffi_data::{analyze_body, find_clade_by_id};
+
+// =========================================================================
+// PURE-GLORIOUS MATH & STRING FORMATTING HELPERS
+// =========================================================================
+
+const PI_F32: f32 = 3.14159265f32;
+const HALF_PI_64: f64 = 1.57079632679489661923;
+
+#[inline(always)]
+fn fabs_f32(x: f32) -> f32 {
+    if(x < 0.0f32) { 0.0f32 - x } else { x }
+}
+
+fn sin_poly_64(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut p = 1.0 / 39916800.0;
+    p = -1.0 / 362880.0 + x2 * p;
+    p = 1.0 / 5040.0 + x2 * p;
+    p = -1.0 / 120.0 + x2 * p;
+    p = 1.0 / 6.0 + x2 * p;
+    x - x * x2 * p
+}
+
+fn cos_poly_64(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut p = -1.0 / 40320.0;
+    p = 1.0 / 720.0 + x2 * p;
+    p = -1.0 / 24.0 + x2 * p;
+    p = 0.5 + x2 * p;
+    1.0 - x2 * p
+}
+
+fn sin_cos_f32(rad: f32) -> (f32, f32) {
+    let x = rad as f64;
+    let q_f = f64::floor(x / HALF_PI_64 + 0.5);
+    let r = x - q_f * HALF_PI_64;
+    let s = sin_poly_64(r);
+    let c = cos_poly_64(r);
+    let q_mod = (q_f - 4.0 * f64::floor(q_f * 0.25)) as i64;
+    if(q_mod == 0i64) { (s as f32, c as f32) }
+    else if(q_mod == 1i64) { (c as f32, (0.0 - s) as f32) }
+    else if(q_mod == 2i64) { ((0.0 - s) as f32, (0.0 - c) as f32) }
+    else { ((0.0 - c) as f32, s as f32) }
+}
+
+#[inline(always)]
+fn sin_f32(rad: f32) -> f32 {
+    let (s, _) = sin_cos_f32(rad);
+    s
+}
+
+#[inline(always)]
+fn unpack_i8(word: u32, byte_idx: usize) -> i32 {
+    let raw = ((word >> ((byte_idx * 8usize) as u32)) & 255u32) as i32;
+    if(raw >= 128i32) { raw - 256i32 } else { raw }
+}
+
+#[inline(always)]
+fn unpack_i8_w(word: u32, byte_idx: usize) -> f32 {
+    (unpack_i8(word, byte_idx) as f32) * (1.0f32 / 64.0f32)
+}
+
+fn push_i32(out: &mut String, v: i32) {
+    let tmp = fmt_i32(v);
+    String::push_str(out, String::as_str(&tmp));
+}
+
+fn push_u32(out: &mut String, v: u32) {
+    let tmp = fmt_u64(v as u64);
+    String::push_str(out, String::as_str(&tmp));
+}
+
+fn push_f1(out: &mut String, v: f32) {
+    let tmp = fmt_f1(v);
+    String::push_str(out, String::as_str(&tmp));
+}
+
+fn push_f2(out: &mut String, v: f32) {
+    let tmp = fmt_f2(v);
+    String::push_str(out, String::as_str(&tmp));
+}
+
+fn push_signed_f2(out: &mut String, v: f32) {
+    if(v >= 0.0f32) {
+        String::push(out, '+');
+        push_f2(out, v);
+    } else {
+        let mag = 0.0f32 - v;
+        let scaled = floor(mag * 100.0f32 + 0.5f32) as i32;
+        if(scaled == 0i32) {
+            String::push_str(out, "+0.00");
+        } else {
+            String::push(out, '-');
+            push_f2(out, mag);
+        }
+    }
+}
+
+fn push_signed_i32(out: &mut String, v: i32) {
+    if(v >= 0i32) {
+        String::push(out, '+');
+    };
+    push_i32(out, v);
+}
+
+fn push_pct_int(out: &mut String, frac: f32) {
+    let p = floor(clamp_f32(frac, 0.0f32, 1.0f32) * 100.0f32 + 0.5f32) as i32;
+    push_i32(out, p);
+    String::push(out, '%');
+}
+
+// =========================================================================
+// BRAIN PROBE PERSISTENT BUFFER (STORED SAFELY IN `st.sel_brain[16..]`)
+// =========================================================================
+//
+// `ui_set_selected` only writes indices `0..16` of `st.sel_brain` (`Vec<f32>`),
+// leaving indices `16..957` intact across frames with zero globals & zero unsafe!
+
+const PROBE_HIST_BASE: usize   = 16usize;  // 16 * 48 = 768 floats (indices 16..784)
+const PROBE_HIST_HEAD: usize   = 784usize;
+const PROBE_HIST_COUNT: usize  = 785usize;
+const PROBE_UID_LO: usize      = 786usize;
+const PROBE_UID_HI: usize      = 787usize;
+const PROBE_GID: usize         = 788usize;
+const PROBE_LAST_T: usize      = 789usize;
+const PROBE_PIN_N: usize       = 790usize;
+const PROBE_PIN_S: usize       = 791usize;
+const PROBE_VALID: usize       = 792usize;
+const PROBE_NX_BASE: usize     = 793usize; // 16 floats (793..809)
+const PROBE_NY_BASE: usize     = 809usize; // 16 floats (809..825)
+const PROBE_SX_BASE: usize     = 825usize; // 16 floats (825..841)
+const PROBE_SY_BASE: usize     = 841usize; // 16 floats (841..857)
+const PROBE_MROW_BASE: usize   = 857usize; // 9 * 4 = 36 floats (857..893)
+const PROBE_SROW_BASE: usize   = 893usize; // 16 * 4 = 64 floats (893..957)
+const PROBE_BUF_LEN: usize     = 957usize;
+
+fn ensure_probe_buf(brain: &mut Vec<f32>) {
+    let cur_len = Vec::len(brain);
+    if(cur_len < PROBE_BUF_LEN) {
+        let mut i = cur_len;
+        while({ i < PROBE_BUF_LEN }) {
+            Vec::push(brain, 0.0f32);
+            i = i + 1usize
+        };
+        *Vec::index_mut(brain, PROBE_GID)    = -1.0f32;
+        *Vec::index_mut(brain, PROBE_LAST_T) = -1.0f32;
+        *Vec::index_mut(brain, PROBE_PIN_N)  = -1.0f32;
+        *Vec::index_mut(brain, PROBE_PIN_S)  = -1.0f32;
+        *Vec::index_mut(brain, PROBE_VALID)  = 0.0f32;
+    };
+}
+
+#[inline(always)]
+fn brain_act(st: &UiState, idx: usize) -> f32 {
+    if(idx < Vec::len(&st.sel_brain)) { *Vec::index(&st.sel_brain, idx) } else { 0.0f32 }
+}
+
+fn reset_brain_probe_if_switched(st: &mut UiState) {
+    ensure_probe_buf(&mut st.sel_brain);
+    let stored_lo = (*Vec::index(&st.sel_brain, PROBE_UID_LO)) as u32;
+    let stored_hi = (*Vec::index(&st.sel_brain, PROBE_UID_HI)) as u32;
+    let stored_uid = (stored_lo & 65535u32) | ((stored_hi & 65535u32) << 16u32);
+    let stored_gid = (*Vec::index(&st.sel_brain, PROBE_GID)) as i32;
+
+    let switched = (st.sel_uid != stored_uid)
+        or { st.sel_uid == 0u32 and { st.sel_global_id != stored_gid } };
+    if(switched) {
+        for(0usize..768usize) {
+            i => *Vec::index_mut(&mut st.sel_brain, PROBE_HIST_BASE + i) = 0.0f32;
+        };
+        *Vec::index_mut(&mut st.sel_brain, PROBE_HIST_HEAD)  = 0.0f32;
+        *Vec::index_mut(&mut st.sel_brain, PROBE_HIST_COUNT) = 0.0f32;
+        *Vec::index_mut(&mut st.sel_brain, PROBE_UID_LO)     = (st.sel_uid & 65535u32) as f32;
+        *Vec::index_mut(&mut st.sel_brain, PROBE_UID_HI)     = ((st.sel_uid >> 16u32) & 65535u32) as f32;
+        *Vec::index_mut(&mut st.sel_brain, PROBE_GID)        = st.sel_global_id as f32;
+        *Vec::index_mut(&mut st.sel_brain, PROBE_LAST_T)     = -1.0f32;
+        *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_N)      = -1.0f32;
+        *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_S)      = -1.0f32;
+    };
+}
+
+fn update_brain_probe_history(st: &mut UiState) {
+    reset_brain_probe_if_switched(st);
+    let head = (*Vec::index(&st.sel_brain, PROBE_HIST_HEAD)) as usize;
+    let cnt = (*Vec::index(&st.sel_brain, PROBE_HIST_COUNT)) as usize;
+    let last_t = *Vec::index(&st.sel_brain, PROBE_LAST_T);
+    let dt = st.anim_time_s - last_t;
+    if(cnt == 0usize or { last_t < 0.0f32 } or { dt < 0.0f32 } or { dt >= 0.04f32 }) {
+        let h_slot = head % 48usize;
+        for(0usize..16usize) {
+            i =>
+                let v = clamp_f32(*Vec::index(&st.sel_brain, i), -1.0f32, 1.0f32);
+                *Vec::index_mut(&mut st.sel_brain, PROBE_HIST_BASE + i * 48usize + h_slot) = v;
+        };
+        let next_head = (h_slot + 1usize) % 48usize;
+        let next_cnt = if(cnt < 48usize) { cnt + 1usize } else { 48usize };
+        *Vec::index_mut(&mut st.sel_brain, PROBE_HIST_HEAD)  = next_head as f32;
+        *Vec::index_mut(&mut st.sel_brain, PROBE_HIST_COUNT) = next_cnt as f32;
+        *Vec::index_mut(&mut st.sel_brain, PROBE_LAST_T)     = st.anim_time_s;
+    };
+}
+
+fn store_rect_in_buf(brain: &mut Vec<f32>, base: usize, r: Rect) {
+    *Vec::index_mut(brain, base)          = r.x;
+    *Vec::index_mut(brain, base + 1usize) = r.y;
+    *Vec::index_mut(brain, base + 2usize) = r.width;
+    *Vec::index_mut(brain, base + 3usize) = r.height;
+}
+
+fn load_rect_from_buf(brain: &Vec<f32>, base: usize) -> Rect {
+    Rect::new(
+        *Vec::index(brain, base),
+        *Vec::index(brain, base + 1usize),
+        *Vec::index(brain, base + 2usize),
+        *Vec::index(brain, base + 3usize)
+    )
+}
+
+fn find_hit_node_buf(brain: &Vec<f32>, x_base: usize, y_base: usize, count: usize, mx: f32, my: f32, hit_r: f32) -> i32 {
+    let mut best = -1i32;
+    let mut best_d2 = hit_r * hit_r;
+    for(0usize..count) {
+        i =>
+            let dx = mx - *Vec::index(brain, x_base + i);
+            let dy = my - *Vec::index(brain, y_base + i);
+            let d2 = dx * dx + dy * dy;
+            if(d2 <= best_d2) {
+                best_d2 = d2;
+                best = i as i32;
+            };
+    };
+    best
+}
+
+// =========================================================================
+// MODULAR 8-NODE BILATERAL TISSUE ANATOMY RENDERER (Matches GPU SDF!)
+// =========================================================================
+
+fn tissue_color_rgb(tis: u32, diet: f32, base_col: Color) -> (f32, f32, f32) {
+    let cr = (base_col.r as f32) / 255.0f32;
+    let cg = (base_col.g as f32) / 255.0f32;
+    let cb = (base_col.b as f32) / 255.0f32;
+    if(tis == 0u32) {
+        // Muscle: aqua-cyan propulsion fin/tail
+        (cr * 0.55f32 + 0.12f32, cg * 0.55f32 + 0.38f32, cb * 0.55f32 + 0.45f32)
+    } else if(tis == 1u32) {
+        // Digestive / Mouth: emerald plant-feeder -> coral carnivore
+        let d = clamp_f32(diet, 0.0f32, 1.0f32);
+        let mr = 0.24f32 + d * 0.72f32;
+        let mg = 0.88f32 - d * 0.46f32;
+        let mb = 0.46f32 - d * 0.24f32;
+        (cr * 0.22f32 + mr * 0.78f32, cg * 0.22f32 + mg * 0.78f32, cb * 0.22f32 + mb * 0.78f32)
+    } else if(tis == 2u32) {
+        // Armor: metallic silver-pearl carapace
+        (0.74f32, 0.82f32, 0.92f32)
+    } else if(tis == 3u32) {
+        // Sensor: luminous cyan eye stalk
+        (0.42f32, 0.90f32, 1.00f32)
+    } else if(tis == 4u32) {
+        // Storage: warm golden-amber energy sac
+        (0.96f32, 0.76f32, 0.26f32)
+    } else if(tis == 6u32) {
+        // Brood / Egg Sac: warm pearlescent coral-pink
+        (0.98f32, 0.56f32, 0.74f32)
+    } else {
+        // Venom: glowing electric violet stinger
+        (0.82f32, 0.34f32, 1.00f32)
+    }
+}
+
+fn tissue_taper_radii(k: usize, tis: u32, rad_px: f32) -> (f32, f32) {
+    let r = max_f32(0.75f32, rad_px);
+    if(k == 0usize) {
+        (r * 0.95f32, r * 1.04f32)
+    } else if(tis == 0u32) {
+        (r * 1.04f32, r * 0.72f32)
+    } else if(tis == 1u32) {
+        (r * 1.02f32, r * 0.84f32)
+    } else if(tis == 2u32) {
+        (r * 1.06f32, r * 0.92f32)
+    } else if(tis == 3u32) {
+        (r * 0.80f32, r * 0.98f32)
+    } else if(tis == 4u32) {
+        (r * 0.94f32, r * 1.08f32)
+    } else if(tis == 5u32) {
+        (r * 1.00f32, r * 0.56f32)
+    } else {
+        (r * 0.94f32, r * 1.10f32)
+    }
+}
+
+fn draw_organ_capsule(
+    ctx: &mut DrawCtx,
+    x0: f32, y0: f32, x1: f32, y1: f32,
+    r0: f32, r1: f32,
+    r: f32, g: f32, b: f32, alpha: f32,
+    outline: Bool
+) {
+    if(outline) {
+        capsule_tapered(
+            ctx, x0, y0, r0 + 1.1f32, x1, y1, r1 + 1.1f32,
+            rgba(0.02f32, 0.06f32, 0.11f32, alpha * 0.75f32)
+        );
+    };
+    capsule_tapered(
+        ctx, x0, y0, max_f32(0.6f32, r0), x1, y1, max_f32(0.6f32, r1),
+        rgba(r, g, b, alpha)
+    );
+}
+
+fn draw_sensor_eye(
+    ctx: &mut DrawCtx,
+    ex: f32, ey: f32, dir_ang: f32, rad_px: f32, alpha: f32
+) {
+    let er = max_f32(2.0f32, rad_px * 0.88f32);
+    circle(ctx, ex, ey, er, rgba(0.98f32, 0.98f32, 0.93f32, alpha));
+
+    let (sa, ca) = sin_cos_f32(dir_ang);
+    let px = ex + ca * er * 0.26f32;
+    let py = ey + sa * er * 0.26f32;
+    circle(ctx, px, py, er * 0.46f32, rgba(0.04f32, 0.06f32, 0.11f32, alpha));
+
+    if(er >= 3.0f32) {
+        circle(
+            ctx, px - er * 0.16f32, py - er * 0.16f32, er * 0.17f32,
+            rgba(1.0f32, 1.0f32, 1.0f32, alpha * 0.88f32)
+        );
+    };
+}
+
+struct BodyFkPose {
+    rest_x: [f32; 8],
+    rest_y: [f32; 8],
+    rest_a: [f32; 8],
+    nx: [f32; 8],
+    ny: [f32; 8],
+    na: [f32; 8],
+    sx0: [f32; 8],
+    sy0: [f32; 8],
+    sx1: [f32; 8],
+    sy1: [f32; 8],
+    sa: [f32; 8],
+    active: [i32; 8],
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32
+}
+
+fn body_word(body8: &Vec<u32>, k: usize) -> u32 {
+    if(k < Vec::len(body8)) { *Vec::index(body8, k) } else { 0u32 }
+}
+
+fn compute_body_fk_pose(body8: &Vec<u32>, phase: f32) -> BodyFkPose {
+    let mut out = BodyFkPose {
+        rest_x: [0.0f32; 8],
+        rest_y: [0.0f32; 8],
+        rest_a: [0.0f32; 8],
+        nx: [0.0f32; 8],
+        ny: [0.0f32; 8],
+        na: [0.0f32; 8],
+        sx0: [0.0f32; 8],
+        sy0: [0.0f32; 8],
+        sx1: [0.0f32; 8],
+        sy1: [0.0f32; 8],
+        sa: [0.0f32; 8],
+        active: [0i32; 8],
+        min_x: 0.0f32,
+        max_x: 0.0f32,
+        min_y: 0.0f32,
+        max_y: 0.0f32
+    };
+
+    let j0 = if(phase != 0.0f32) { 0.34f32 * sin_f32(phase) } else { 0.0f32 };
+    let j1 = if(phase != 0.0f32) { 0.34f32 * sin_f32(phase - 1.1f32) } else { 0.0f32 };
+
+    for(0usize..8usize) {
+        k =>
+            let nd = body_word(body8, k);
+            let par = (nd & 7u32) as usize;
+            let is_act = if(k == 0usize) {
+                1i32
+            } else if(par < k and { out.active[par] != 0i32 }) {
+                1i32
+            } else {
+                0i32
+            };
+            out.active[k] = is_act;
+            if(is_act != 0i32) {
+                let tis = (nd >> 3u32) & 7u32;
+                let ang = ((((nd >> 6u32) & 63u32) as f32) - 32.0f32) * 0.098175f32;
+                let len = 0.18f32 + (((nd >> 12u32) & 31u32) as f32) * 0.024f32;
+                let rad = 0.09f32 + (((nd >> 17u32) & 31u32) as f32) * 0.011f32;
+                let sym = if(k > 0usize) { ((nd >> 22u32) & 1u32) != 0u32 } else { false };
+                let jch = (nd >> 23u32) & 1u32;
+
+                let raw_j = if(jch == 0u32) { j0 } else { j1 };
+                let flex = if(tis == 0u32) { 0.82f32 } else if(tis == 2u32) { 0.14f32 } else { 0.32f32 };
+                let bend = raw_j * flex;
+
+                if(k == 0usize) {
+                    out.rest_x[0] = 0.0f32;
+                    out.rest_y[0] = 0.0f32;
+                    out.rest_a[0] = 0.0f32;
+                    out.nx[0] = 0.0f32;
+                    out.ny[0] = 0.0f32;
+                    out.na[0] = if(phase != 0.0f32) { j0 * 0.08f32 } else { 0.0f32 };
+                    if(0.0f32 - len * 0.5f32 - rad < out.min_x) { out.min_x = 0.0f32 - len * 0.5f32 - rad; };
+                    if(len * 0.5f32 + rad > out.max_x) { out.max_x = len * 0.5f32 + rad; };
+                    if(0.0f32 - rad < out.min_y) { out.min_y = 0.0f32 - rad; };
+                    if(rad > out.max_y) { out.max_y = rad; };
+                } else {
+                    // Rest-pose forward kinematics for stable bounding box (zero jitter while swimming)
+                    let ra = out.rest_a[par] + ang;
+                    let (s_ra, c_ra) = sin_cos_f32(ra);
+                    let rx = out.rest_x[par] + c_ra * len;
+                    let ry = out.rest_y[par] + s_ra * len;
+                    out.rest_a[k] = ra;
+                    out.rest_x[k] = rx;
+                    out.rest_y[k] = ry;
+                    if(rx - rad < out.min_x) { out.min_x = rx - rad; };
+                    if(rx + rad > out.max_x) { out.max_x = rx + rad; };
+                    if(ry - rad < out.min_y) { out.min_y = ry - rad; };
+                    if(ry + rad > out.max_y) { out.max_y = ry + rad; };
+
+                    // Live animated forward kinematics
+                    let a_k = out.na[par] + ang + bend;
+                    let (s_ak, c_ak) = sin_cos_f32(a_k);
+                    out.na[k] = a_k;
+                    out.nx[k] = out.nx[par] + c_ak * len;
+                    out.ny[k] = out.ny[par] + s_ak * len;
+
+                    if(sym) {
+                        let r_ar = 0.0f32 - (out.rest_a[par] + ang);
+                        let (s_rar, c_rar) = sin_cos_f32(r_ar);
+                        let r_txr = out.rest_x[par] + c_rar * len;
+                        let r_tyr = (0.0f32 - out.rest_y[par]) + s_rar * len;
+                        if(r_txr - rad < out.min_x) { out.min_x = r_txr - rad; };
+                        if(r_txr + rad > out.max_x) { out.max_x = r_txr + rad; };
+                        if(r_tyr - rad < out.min_y) { out.min_y = r_tyr - rad; };
+                        if(r_tyr + rad > out.max_y) { out.max_y = r_tyr + rad; };
+
+                        let n_ar = (0.0f32 - (out.na[par] + ang)) + bend * 0.65f32;
+                        let (s_nar, c_nar) = sin_cos_f32(n_ar);
+                        out.sa[k]  = n_ar;
+                        out.sx0[k] = out.nx[par];
+                        out.sy0[k] = 0.0f32 - out.ny[par];
+                        out.sx1[k] = out.nx[par] + c_nar * len;
+                        out.sy1[k] = (0.0f32 - out.ny[par]) + s_nar * len;
+                    };
+                };
+            };
+    };
+    out
+}
+
+fn draw_body_solid_passes(
+    ctx: &mut DrawCtx,
+    body8: &Vec<u32>,
+    pose: &BodyFkPose,
+    ox: f32, oy: f32, sc: f32, scale_px: f32,
+    base_col: Color, diet: f32, alpha: f32
+) {
+    // Pass 2: Translucent webbed muscle fin membranes underneath
+    for(1usize..8usize) {
+        k =>
+            if(pose.active[k] != 0i32) {
+                let nd = body_word(body8, k);
+                let tis = (nd >> 3u32) & 7u32;
+                if(tis == 0u32) {
+                    let par = (nd & 7u32) as usize;
+                    let rad = (0.09f32 + (((nd >> 17u32) & 31u32) as f32) * 0.011f32) * 1.48f32;
+                    let sym = ((nd >> 22u32) & 1u32) != 0u32;
+                    let (tr, tg, tb) = tissue_color_rgb(0u32, diet, base_col);
+                    let r_px = rad * sc;
+                    draw_organ_capsule(
+                        ctx,
+                        ox + pose.nx[par] * sc, oy + pose.ny[par] * sc,
+                        ox + pose.nx[k] * sc, oy + pose.ny[k] * sc,
+                        r_px * 1.02f32, r_px * 0.72f32,
+                        tr, tg, tb, alpha * 0.34f32, false
+                    );
+                    if(sym) {
+                        draw_organ_capsule(
+                            ctx,
+                            ox + pose.sx0[k] * sc, oy + pose.sy0[k] * sc,
+                            ox + pose.sx1[k] * sc, oy + pose.sy1[k] * sc,
+                            r_px * 1.02f32, r_px * 0.72f32,
+                            tr, tg, tb, alpha * 0.34f32, false
+                        );
+                    };
+                };
+            };
+    };
+
+    // Pass 3: Solid tapered tissue capsules + venom aura + armor ridge + storage/brood core + sensor eyes
+    let do_outline = scale_px > 26.0f32;
+    let do_detail = scale_px > 24.0f32;
+    for(0usize..8usize) {
+        k =>
+            if(pose.active[k] != 0i32) {
+                let nd = body_word(body8, k);
+                let par = (nd & 7u32) as usize;
+                let tis = (nd >> 3u32) & 7u32;
+                let len = 0.18f32 + (((nd >> 12u32) & 31u32) as f32) * 0.024f32;
+                let rad = 0.09f32 + (((nd >> 17u32) & 31u32) as f32) * 0.011f32;
+                let sym = if(k > 0usize) { ((nd >> 22u32) & 1u32) != 0u32 } else { false };
+                let (tr, tg, tb) = tissue_color_rgb(tis, diet, base_col);
+                let rad_px = rad * sc;
+                let (r0, r1) = tissue_taper_radii(k, tis, rad_px);
+
+                let (x0, y0, x1, y1) = if(k == 0usize) {
+                    let (s0, c0) = sin_cos_f32(pose.na[0]);
+                    let hl = len * 0.45f32 * sc;
+                    (ox - c0 * hl, oy - s0 * hl, ox + c0 * hl, oy + s0 * hl)
+                } else {
+                    (ox + pose.nx[par] * sc, oy + pose.ny[par] * sc, ox + pose.nx[k] * sc, oy + pose.ny[k] * sc)
+                };
+
+                if(tis == 5u32) {
+                    draw_organ_capsule(
+                        ctx, x0, y0, x1, y1, r0 * 1.58f32, r1 * 1.58f32,
+                        0.78f32, 0.24f32, 1.00f32, alpha * 0.30f32, false
+                    );
+                };
+                draw_organ_capsule(ctx, x0, y0, x1, y1, r0, r1, tr, tg, tb, alpha * 0.96f32, do_outline);
+                if(tis == 2u32 and { do_detail }) {
+                    draw_organ_capsule(
+                        ctx, x0, y0, x1, y1, r0 * 0.45f32, r1 * 0.45f32,
+                        0.96f32, 0.98f32, 1.00f32, alpha * 0.56f32, false
+                    );
+                } else if(tis == 4u32 and { do_detail }) {
+                    draw_organ_capsule(
+                        ctx, x0, y0, x1, y1, r0 * 0.46f32, r1 * 0.46f32,
+                        1.00f32, 0.92f32, 0.56f32, alpha * 0.48f32, false
+                    );
+                } else if(tis == 6u32 and { do_detail }) {
+                    draw_organ_capsule(
+                        ctx, x0, y0, x1, y1, r0 * 0.48f32, r1 * 0.48f32,
+                        1.00f32, 0.86f32, 0.92f32, alpha * 0.58f32, false
+                    );
+                } else {
+                    ()
+                };
+                if(tis == 3u32) {
+                    draw_sensor_eye(ctx, x1, y1, pose.na[k], rad_px, alpha);
+                };
+
+                if(sym) {
+                    let rx0 = ox + pose.sx0[k] * sc;
+                    let ry0 = oy + pose.sy0[k] * sc;
+                    let rx1 = ox + pose.sx1[k] * sc;
+                    let ry1 = oy + pose.sy1[k] * sc;
+                    if(tis == 5u32) {
+                        draw_organ_capsule(
+                            ctx, rx0, ry0, rx1, ry1, r0 * 1.58f32, r1 * 1.58f32,
+                            0.78f32, 0.24f32, 1.00f32, alpha * 0.30f32, false
+                        );
+                    };
+                    draw_organ_capsule(ctx, rx0, ry0, rx1, ry1, r0, r1, tr, tg, tb, alpha * 0.96f32, do_outline);
+                    if(tis == 2u32 and { do_detail }) {
+                        draw_organ_capsule(
+                            ctx, rx0, ry0, rx1, ry1, r0 * 0.45f32, r1 * 0.45f32,
+                            0.96f32, 0.98f32, 1.00f32, alpha * 0.56f32, false
+                        );
+                    } else if(tis == 4u32 and { do_detail }) {
+                        draw_organ_capsule(
+                            ctx, rx0, ry0, rx1, ry1, r0 * 0.46f32, r1 * 0.46f32,
+                            1.00f32, 0.92f32, 0.56f32, alpha * 0.48f32, false
+                        );
+                    } else if(tis == 6u32 and { do_detail }) {
+                        draw_organ_capsule(
+                            ctx, rx0, ry0, rx1, ry1, r0 * 0.48f32, r1 * 0.48f32,
+                            1.00f32, 0.86f32, 0.92f32, alpha * 0.58f32, false
+                        );
+                    } else {
+                        ()
+                    };
+                    if(tis == 3u32) {
+                        draw_sensor_eye(ctx, rx1, ry1, pose.sa[k], rad_px, alpha);
+                    };
+                };
+            };
+    };
+}
+
+fn draw_diff_ghost_capsule(
+    ctx: &mut DrawCtx, x0: f32, y0: f32, x1: f32, y1: f32, rad: f32, alpha: f32
+) {
+    let r = max_f32(1.0f32, rad);
+    capsule(ctx, x0, y0, x1, y1, r, rgba(1.00f32, 0.36f32, 0.44f32, 0.14f32 * alpha));
+    capsule_outline_dashed(
+        ctx, x0, y0, x1, y1, r,
+        1.35f32, 3.5f32, 2.5f32, 0.0f32,
+        rgba(1.00f32, 0.36f32, 0.44f32, 0.50f32 * alpha)
+    );
+}
+
+fn draw_diff_halo_capsule(
+    ctx: &mut DrawCtx, x0: f32, y0: f32, x1: f32, y1: f32, rad: f32,
+    r: f32, g: f32, b: f32, alpha: f32
+) {
+    let hr = max_f32(1.0f32, rad) + 1.4f32;
+    capsule_outline_dashed(
+        ctx, x0, y0, x1, y1, hr,
+        3.6f32, 10.0f32, 0.0f32, 0.0f32,
+        rgba(r, g, b, 0.24f32 * alpha)
+    );
+    capsule_outline_dashed(
+        ctx, x0, y0, x1, y1, hr,
+        1.55f32, 10.0f32, 0.0f32, 0.0f32,
+        rgba(r, g, b, alpha)
+    );
+}
+
+pub fn draw_modular_body_animated(
+    ctx: &mut DrawCtx,
+    body8: &Vec<u32>,
+    cx: f32,
+    cy: f32,
+    box_r: f32,
+    base_col: Color,
+    diet: f32,
+    time_s: f32
+) {
+    let alpha = (base_col.a as f32) / 255.0f32;
+    let scale_px = box_r * 2.0f32;
+    if(Vec::len(body8) < 1usize or { scale_px <= 0.5f32 } or { alpha <= 0.001f32 }) {
+        ()
+    } else {
+        let phase = time_s * 4.5f32;
+        let pose = compute_body_fk_pose(body8, phase);
+        let pad_mult = if(phase != 0.0f32) { 1.08f32 } else { 1.00f32 };
+        let span = max_f32(0.85f32, max_f32(pose.max_x - pose.min_x, pose.max_y - pose.min_y) * pad_mult);
+        let sc = scale_px / span;
+        let ox = cx - (pose.min_x + pose.max_x) * 0.5f32 * sc;
+        let oy = cy - (pose.min_y + pose.max_y) * 0.5f32 * sc;
+        draw_body_solid_passes(ctx, body8, &pose, ox, oy, sc, scale_px, base_col, diet, alpha);
+    }
+}
+
+pub fn draw_modular_body_diff(
+    ctx: &mut DrawCtx,
+    anc8: &Vec<u32>,
+    cur8: &Vec<u32>,
+    cx: f32,
+    cy: f32,
+    box_r: f32,
+    cur_col: Color,
+    diet: f32,
+    time_s: f32
+) {
+    let alpha = (cur_col.a as f32) / 255.0f32;
+    let scale_px = box_r * 2.0f32;
+    if(Vec::len(cur8) < 1usize or { scale_px <= 0.5f32 } or { alpha <= 0.001f32 }) {
+        ()
+    } else if(Vec::len(anc8) < 1usize) {
+        draw_modular_body_animated(ctx, cur8, cx, cy, box_r, cur_col, diet, time_s);
+    } else {
+        let phase = time_s * 4.5f32;
+        let ref_p = compute_body_fk_pose(anc8, phase);
+        let cur_p = compute_body_fk_pose(cur8, phase);
+
+        // Union bounding box so ghost lost limbs and evolved limbs share an exact frame
+        let min_x = min_f32(ref_p.min_x, cur_p.min_x);
+        let max_x = max_f32(ref_p.max_x, cur_p.max_x);
+        let min_y = min_f32(ref_p.min_y, cur_p.min_y);
+        let max_y = max_f32(ref_p.max_y, cur_p.max_y);
+
+        let pad_mult = if(phase != 0.0f32) { 1.08f32 } else { 1.00f32 };
+        let span = max_f32(0.85f32, max_f32(max_x - min_x, max_y - min_y) * pad_mult);
+        let sc = scale_px / span;
+        let ox = cx - (min_x + max_x) * 0.5f32 * sc;
+        let oy = cy - (min_y + max_y) * 0.5f32 * sc;
+
+        // Pass 1: Lost ancestral segments / lost mirror branches as dashed crimson-rose ghosts
+        for(0usize..8usize) {
+            k =>
+                if(ref_p.active[k] != 0i32) {
+                    let nd = body_word(anc8, k);
+                    let par = (nd & 7u32) as usize;
+                    let len = 0.18f32 + (((nd >> 12u32) & 31u32) as f32) * 0.024f32;
+                    let rad = 0.09f32 + (((nd >> 17u32) & 31u32) as f32) * 0.011f32;
+                    let ref_sym = if(k > 0usize) { ((nd >> 22u32) & 1u32) != 0u32 } else { false };
+                    let cur_sym = if(k > 0usize and { cur_p.active[k] != 0i32 }) {
+                        ((body_word(cur8, k) >> 22u32) & 1u32) != 0u32
+                    } else {
+                        false
+                    };
+
+                    if(cur_p.active[k] == 0i32) {
+                        let (x0, y0, x1, y1) = if(k == 0usize) {
+                            let (s0, c0) = sin_cos_f32(ref_p.na[0]);
+                            let hl = len * 0.45f32 * sc;
+                            (ox - c0 * hl, oy - s0 * hl, ox + c0 * hl, oy + s0 * hl)
+                        } else {
+                            (
+                                ox + ref_p.nx[par] * sc, oy + ref_p.ny[par] * sc,
+                                ox + ref_p.nx[k] * sc, oy + ref_p.ny[k] * sc
+                            )
+                        };
+                        draw_diff_ghost_capsule(ctx, x0, y0, x1, y1, rad * sc, alpha);
+                        if(ref_sym) {
+                            draw_diff_ghost_capsule(
+                                ctx,
+                                ox + ref_p.sx0[k] * sc, oy + ref_p.sy0[k] * sc,
+                                ox + ref_p.sx1[k] * sc, oy + ref_p.sy1[k] * sc,
+                                rad * sc, alpha
+                            );
+                        };
+                    } else if(ref_sym and { not(cur_sym) }) {
+                        draw_diff_ghost_capsule(
+                            ctx,
+                            ox + ref_p.sx0[k] * sc, oy + ref_p.sy0[k] * sc,
+                            ox + ref_p.sx1[k] * sc, oy + ref_p.sy1[k] * sc,
+                            rad * sc, alpha
+                        );
+                    } else {
+                        ()
+                    };
+                };
+        };
+
+        // Pass 2 & 3: Evolved descendant solid body
+        draw_body_solid_passes(ctx, cur8, &cur_p, ox, oy, sc, scale_px, cur_col, diet, alpha);
+
+        // Pass 4: Diff glow halos on newly evolved (emerald-cyan) and tissue/symmetry swapped (amber-gold) nodes
+        for(0usize..8usize) {
+            k =>
+                if(cur_p.active[k] != 0i32) {
+                    let nd = body_word(cur8, k);
+                    let par = (nd & 7u32) as usize;
+                    let cur_tis = (nd >> 3u32) & 7u32;
+                    let ref_tis = (body_word(anc8, k) >> 3u32) & 7u32;
+                    let cur_sym = if(k > 0usize) { ((nd >> 22u32) & 1u32) != 0u32 } else { false };
+                    let ref_sym = if(k > 0usize and { ref_p.active[k] != 0i32 }) {
+                        ((body_word(anc8, k) >> 22u32) & 1u32) != 0u32
+                    } else {
+                        false
+                    };
+
+                    let is_new = ref_p.active[k] == 0i32;
+                    let is_swap = not(is_new) and { cur_tis != ref_tis or { cur_sym != ref_sym } };
+                    if(is_new or { is_swap }) {
+                        let hr = if(is_new) { 0.24f32 } else { 1.00f32 };
+                        let hg = if(is_new) { 1.00f32 } else { 0.84f32 };
+                        let hb = if(is_new) { 0.64f32 } else { 0.28f32 };
+                        let ha = (if(is_new) { 0.92f32 } else { 0.90f32 }) * alpha;
+
+                        let len = 0.18f32 + (((nd >> 12u32) & 31u32) as f32) * 0.024f32;
+                        let rad = 0.09f32 + (((nd >> 17u32) & 31u32) as f32) * 0.011f32;
+                        let (x0, y0, x1, y1) = if(k == 0usize) {
+                            let (s0, c0) = sin_cos_f32(cur_p.na[0]);
+                            let hl = len * 0.45f32 * sc;
+                            (ox - c0 * hl, oy - s0 * hl, ox + c0 * hl, oy + s0 * hl)
+                        } else {
+                            (
+                                ox + cur_p.nx[par] * sc, oy + cur_p.ny[par] * sc,
+                                ox + cur_p.nx[k] * sc, oy + cur_p.ny[k] * sc
+                            )
+                        };
+                        draw_diff_halo_capsule(ctx, x0, y0, x1, y1, rad * sc, hr, hg, hb, ha);
+                        if(cur_sym) {
+                            let m_new = is_new or { not(ref_sym) and { cur_sym } };
+                            let mhr = if(m_new) { 0.24f32 } else { 1.00f32 };
+                            let mhg = if(m_new) { 1.00f32 } else { 0.84f32 };
+                            let mhb = if(m_new) { 0.64f32 } else { 0.28f32 };
+                            let mha = (if(m_new) { 0.92f32 } else { 0.90f32 }) * alpha;
+                            draw_diff_halo_capsule(
+                                ctx,
+                                ox + cur_p.sx0[k] * sc, oy + cur_p.sy0[k] * sc,
+                                ox + cur_p.sx1[k] * sc, oy + cur_p.sy1[k] * sc,
+                                rad * sc, mhr, mhg, mhb, mha
+                            );
+                        };
+                    };
+                };
+        };
+    }
+}
+
+// =========================================================================
+// PHYSIOLOGICAL ENERGY LEDGER ESTIMATOR (Exact Match to GPU Physics!)
+// =========================================================================
+
+struct EnergyLedger {
+    max_e: f32,
+    cur_e: f32,
+    stor_cap: f32,
+    sens_gain: f32,
+    vis_mult: f32,
+    fin_size: f32,
+    upkeep_mult: f32
+}
+
+fn compute_energy_ledger(st: &UiState) -> EnergyLedger {
+    let mut v_sens = 0.0f32;
+    let mut v_stor = 0.0f32;
+    let mut v_mus = 0.0f32;
+    let mut act_mask = 1u32;
+
+    for(0usize..8usize) {
+        k =>
+            let nd = body_word(&st.sel_body, k);
+            let par = (nd & 7u32) as usize;
+            let is_act = if(k == 0usize) {
+                true
+            } else {
+                par < k and { ((act_mask >> (par as u32)) & 1u32) != 0u32 }
+            };
+            if(is_act) {
+                act_mask = act_mask | (1u32 << (k as u32));
+                let tis = (nd >> 3u32) & 7u32;
+                let len = 0.18f32 + (((nd >> 12u32) & 31u32) as f32) * 0.024f32;
+                let rad = 0.09f32 + (((nd >> 17u32) & 31u32) as f32) * 0.011f32;
+                let sym = if(k > 0usize and { ((nd >> 22u32) & 1u32) != 0u32 }) { 2.0f32 } else { 1.0f32 };
+                let vol = len * rad * (rad + 0.12f32) * sym;
+                let ang_rel = ((((nd >> 6u32) & 63u32) as f32) - 32.0f32) * 0.098175f32;
+                let (sa_raw, ca) = sin_cos_f32(ang_rel);
+                let sa = fabs_f32(sa_raw);
+
+                if(tis == 0u32) {
+                    let rear_w = max_f32(0.0f32, 0.0f32 - ca) * 0.65f32 + 0.70f32;
+                    let lat_w = sa * 0.35f32;
+                    v_mus = v_mus + vol * (rear_w + lat_w);
+                } else if(tis == 3u32) {
+                    let eye_w = max_f32(0.0f32, ca) * 0.45f32 + 0.75f32;
+                    v_sens = v_sens + vol * eye_w;
+                } else if(tis == 4u32) {
+                    v_stor = v_stor + vol;
+                } else {
+                    ()
+                };
+            };
+    };
+
+    let sens_gain = clamp_f32(v_sens * 9.50f32, 0.0f32, 1.0f32);
+    let stor_cap  = clamp_f32(v_stor * 7.50f32, 0.0f32, 1.0f32);
+    let fin_size  = clamp_f32(v_mus * 3.45f32 + 0.18f32, 0.18f32, 1.55f32);
+
+    let body_scale = if(st.sel_size > 0.05f32) { st.sel_size } else { 0.80f32 };
+    let max_e = body_scale * (1.75f32 + stor_cap * 1.85f32);
+    let cur_e = max_e * clamp_f32(st.sel_energy_frac, 0.0f32, 1.0f32);
+    let vis_mult = 1.0f32 + sens_gain * 0.85f32;
+
+    let trait_cost = 1.0f32
+        + st.sel_arm * 0.48f32
+        + st.sel_jaw * 0.18f32
+        + st.sel_tox * 0.42f32
+        + fin_size * 0.14f32;
+    let upk_scale = if(st.lab_val[LAB_UPKEEP] > 0.01f32) { st.lab_val[LAB_UPKEEP] } else { 1.0f32 };
+    let upkeep_mult = body_scale * sqrt(body_scale) * trait_cost * upk_scale;
+
+    EnergyLedger {
+        max_e: max_e,
+        cur_e: cur_e,
+        stor_cap: stor_cap,
+        sens_gain: sens_gain,
+        vis_mult: vis_mult,
+        fin_size: fin_size,
+        upkeep_mult: upkeep_mult
+    }
+}
+
+// =========================================================================
+// REAL 16-NEURON INT8 CTRNN INTERACTIVE BRAIN PROBE & CONNECTOME
+// =========================================================================
+
+fn sens_short_name(s: usize) -> &'static str {
+    if(s == 0usize) { "VisR" }
+    else if(s == 1usize) { "VisG" }
+    else if(s == 2usize) { "VisB" }
+    else if(s == 3usize) { "Prox" }
+    else if(s == 4usize) { "FlwF" }
+    else if(s == 5usize) { "FlwL" }
+    else if(s == 6usize) { "Enrg" }
+    else if(s == 7usize) { "Bld" }
+    else if(s == 8usize) { "Wear" }
+    else if(s == 9usize) { "Mat" }
+    else if(s == 10usize) { "Age" }
+    else if(s == 11usize) { "Sun" }
+    else if(s == 12usize) { "Phr" }
+    else if(s == 13usize) { "Gut" }
+    else if(s == 14usize) { "Chk" }
+    else { "Kin" }
+}
+
+fn sens_desc_text(s: usize) -> &'static str {
+    if(s == 0usize) { "Red Vision / Predators / Blood" }
+    else if(s == 1usize) { "Green Vision / Algae" }
+    else if(s == 2usize) { "Blue Vision / Kin / Prey" }
+    else if(s == 3usize) { "Visual Size / Proximity" }
+    else if(s == 4usize) { "Forward Fluid Current" }
+    else if(s == 5usize) { "Lateral Fluid Current" }
+    else if(s == 6usize) { "Size-Normalized Energy Reserve" }
+    else if(s == 7usize) { "Blood & Carrion Scent (decoupled from Pheromone)" }
+    else if(s == 8usize) { "Somatic Wear / Pain" }
+    else if(s == 9usize) { "Body Growth Maturity" }
+    else if(s == 10usize) { "Asymptotic Absolute Age" }
+    else if(s == 11usize) { "Ambient Sunlight / Circadian Phase" }
+    else if(s == 12usize) { "Pheromone / Social Signal (decoupled from Blood)" }
+    else if(s == 13usize) { "Stomach Fullness (0..100%)" }
+    else if(s == 14usize) { "Stomach Bite Chunk Coarseness (0=Fine..1=Giant Gulp)" }
+    else { "Visual Kin / Species Color Match" }
+}
+
+fn sens_rgb(s: usize) -> (f32, f32, f32) {
+    if(s == 0usize) { (1.00f32, 0.38f32, 0.42f32) }
+    else if(s == 1usize) { (0.26f32, 0.94f32, 0.56f32) }
+    else if(s == 2usize) { (0.34f32, 0.78f32, 1.00f32) }
+    else if(s == 3usize) { (0.76f32, 0.86f32, 0.96f32) }
+    else if(s == 4usize) { (0.24f32, 0.92f32, 0.98f32) }
+    else if(s == 5usize) { (0.26f32, 0.80f32, 0.88f32) }
+    else if(s == 6usize) { (0.98f32, 0.80f32, 0.28f32) }
+    else if(s == 7usize) { (1.00f32, 0.32f32, 0.44f32) }
+    else if(s == 8usize) { (1.00f32, 0.46f32, 0.32f32) }
+    else if(s == 9usize) { (0.58f32, 0.96f32, 0.42f32) }
+    else if(s == 10usize) { (0.96f32, 0.68f32, 0.34f32) }
+    else if(s == 11usize) { (1.00f32, 0.92f32, 0.42f32) }
+    else if(s == 12usize) { (0.84f32, 0.44f32, 1.00f32) }
+    else if(s == 13usize) { (0.34f32, 0.94f32, 0.60f32) }
+    else if(s == 14usize) { (0.98f32, 0.72f32, 0.28f32) }
+    else { (0.46f32, 0.94f32, 1.00f32) }
+}
+
+fn motor_short_name(m: usize) -> &'static str {
+    if(m == 0usize) { "Swim" }
+    else if(m == 1usize) { "Turn" }
+    else if(m == 2usize) { "Fin" }
+    else if(m == 3usize) { "Jaw" }
+    else if(m == 4usize) { "Repro" }
+    else if(m == 5usize) { "Heal" }
+    else if(m == 6usize) { "Grow" }
+    else if(m == 7usize) { "Sig" }
+    else { "Acid" }
+}
+
+fn motor_role_text(m: usize) -> &'static str {
+    if(m == 0usize) { "N0: Swim (Tail Propulsion)" }
+    else if(m == 1usize) { "N1: Turn (Steering Torque)" }
+    else if(m == 2usize) { "N2: Fin (Burst Sprint / Brake)" }
+    else if(m == 3usize) { "N3: Jaw (Bite / Continuous Graze)" }
+    else if(m == 4usize) { "N4: Repro (Egg-Laying Drive)" }
+    else if(m == 5usize) { "N5: Heal (Active Cellular Repair)" }
+    else if(m == 6usize) { "N6: Grow (Juvenile Growth Drive)" }
+    else if(m == 7usize) { "N7: Sig (Pheromone / Biolum Signal)" }
+    else { "N8: Acid (Stomach Acid Throttle)" }
+}
+
+fn motor_tip_text(m: usize) -> &'static str {
+    if(m == 0usize) { "N0 Swim: Tail propulsion thrust along body axis" }
+    else if(m == 1usize) { "N1 Turn: Lateral steering torque" }
+    else if(m == 2usize) { "N2 Fin: Burst sprint acceleration or hydrodynamic braking" }
+    else if(m == 3usize) { "N3 Jaw: Bite actuation & continuous algae grazing" }
+    else if(m == 4usize) { "N4 Repro: Egg-laying / reproduction drive (gated by Maturity >= Puberty)" }
+    else if(m == 5usize) { "N5 Heal: Active cellular repair — pays flat activation tax + energy to reduce somatic wear" }
+    else if(m == 6usize) { "N6 Grow: Juvenile growth drive — burns energy into body maturity (25% -> 100%)" }
+    else if(m == 7usize) { "N7 Sig: Pheromone & bioluminescent signal emission (decoupled from jaw)" }
+    else { "N8 Acid: Stomach acid throttle — speeds digestion at lower nutrient efficiency; high acid on empty gut risks ulcer wear" }
+}
+
+fn motor_rgb(m: usize) -> (f32, f32, f32) {
+    if(m == 0usize) { (0.24f32, 0.92f32, 1.00f32) }
+    else if(m == 1usize) { (0.42f32, 0.74f32, 1.00f32) }
+    else if(m == 2usize) { (0.26f32, 0.96f32, 0.78f32) }
+    else if(m == 3usize) { (1.00f32, 0.38f32, 0.40f32) }
+    else if(m == 4usize) { (0.98f32, 0.56f32, 0.76f32) }
+    else if(m == 5usize) { (0.28f32, 0.96f32, 0.54f32) }
+    else if(m == 6usize) { (1.00f32, 0.80f32, 0.28f32) }
+    else if(m == 7usize) { (0.82f32, 0.46f32, 1.00f32) }
+    else { (0.82f32, 0.96f32, 0.24f32) }
+}
+
+fn draw_synapse_bezier(
+    ctx: &mut DrawCtx,
+    x0: f32, y0: f32, cp1x: f32, cp1y: f32,
+    cp2x: f32, cp2y: f32, x1: f32, y1: f32,
+    lw: f32, r: f32, g: f32, b: f32, alpha: f32,
+    glow: Bool, with_arrow: Bool, dst_rad: f32
+) {
+    let p0 = Vec2::new(x0, y0);
+    let p1 = Vec2::new(cp1x, cp1y);
+    let p2 = Vec2::new(cp2x, cp2y);
+    let p3 = Vec2::new(x1, y1);
+    if(glow) {
+        bezier(ctx, p0, p1, p2, p3, lw + 2.2f32, rgba(r, g, b, alpha * 0.22f32));
+    };
+    bezier(ctx, p0, p1, p2, p3, lw, rgba(r, g, b, alpha));
+
+    if(with_arrow) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let chord = sqrt(dx * dx + dy * dy);
+        let back = dst_rad + 4.2f32;
+        let raw_t = if(chord > 1.0f32) { 1.0f32 - back / chord } else { 0.74f32 };
+        let t = clamp_f32(raw_t, 0.56f32, 0.88f32);
+        let u = 1.0f32 - t;
+        let ax = u * u * u * x0 + 3.0f32 * u * u * t * cp1x + 3.0f32 * u * t * t * cp2x + t * t * t * x1;
+        let ay = u * u * u * y0 + 3.0f32 * u * u * t * cp1y + 3.0f32 * u * t * t * cp2y + t * t * t * y1;
+        let tx = 3.0f32 * u * u * (cp1x - x0) + 6.0f32 * u * t * (cp2x - cp1x) + 3.0f32 * t * t * (x1 - cp2x);
+        let ty = 3.0f32 * u * u * (cp1y - y0) + 6.0f32 * u * t * (cp2y - cp1y) + 3.0f32 * t * t * (y1 - cp2y);
+        let tlen = sqrt(tx * tx + ty * ty);
+        if(tlen > 0.0001f32) {
+            let ux = tx / tlen;
+            let uy = ty / tlen;
+            // Rotate unit tangent by +/- 0.48 rad (cos=0.886995, sin=0.461779) without atan2!
+            let cs = 0.886995f32;
+            let sn = 0.461779f32;
+            let ah = 5.0f32;
+            let lx = ax - (ux * cs + uy * sn) * ah;
+            let ly = ay - (uy * cs - ux * sn) * ah;
+            let rx = ax - (ux * cs - uy * sn) * ah;
+            let ry = ay - (uy * cs + ux * sn) * ah;
+            let mut tri: Vec<Vec2> = Vec::with_capacity(3usize);
+            Vec::push(&mut tri, Vec2::new(ax, ay));
+            Vec::push(&mut tri, Vec2::new(lx, ly));
+            Vec::push(&mut tri, Vec2::new(rx, ry));
+            poly_fill(ctx, &tri, rgba(r, g, b, min_f32(1.0f32, alpha + 0.14f32)));
+        };
+    };
+}
+
+fn draw_directed_synapse(
+    ctx: &mut DrawCtx,
+    x0: f32, y0: f32, x1: f32, y1: f32,
+    same_col: Bool, col_bow_dir: f32,
+    lw: f32, r: f32, g: f32, b: f32, alpha: f32,
+    glow: Bool, with_arrow: Bool, dst_rad: f32
+) {
+    let (cp1x, cp1y, cp2x, cp2y) = if(same_col) {
+        let span = fabs_f32(y1 - y0);
+        let bow = (18.0f32 + span * 0.24f32) * col_bow_dir;
+        (
+            x0 + bow, y0 + (y1 - y0) * 0.26f32,
+            x1 + bow, y0 + (y1 - y0) * 0.74f32
+        )
+    } else {
+        let dx = x1 - x0;
+        (
+            x0 + dx * 0.46f32, y0,
+            x1 - dx * 0.46f32, y1
+        )
+    };
+    draw_synapse_bezier(
+        ctx, x0, y0, cp1x, cp1y, cp2x, cp2y, x1, y1,
+        lw, r, g, b, alpha, glow, with_arrow, dst_rad
+    );
+}
+
+fn draw_probe_sparkline(ctx: &mut DrawCtx, st: &UiState, sp_x: f32, sp_y: f32, sp_w: f32, sp_h: f32, p: usize) {
+    let sp_r = Rect::new(sp_x, sp_y, sp_w, sp_h);
+    fill_rrect(ctx, sp_r, 3.5f32, rgba(0.008f32, 0.025f32, 0.055f32, 0.88f32));
+    stroke_rrect(ctx, sp_r, 3.5f32, 0.75f32, rgba(0.34f32, 0.84f32, 1.00f32, 0.28f32));
+
+    let mid_y = sp_y + sp_h * 0.5f32;
+    line(ctx, sp_x + 2.0f32, mid_y, sp_x + sp_w - 2.0f32, mid_y, 0.7f32, rgba(0.68f32, 0.86f32, 0.98f32, 0.24f32));
+
+    let cnt = (*Vec::index(&st.sel_brain, PROBE_HIST_COUNT)) as usize;
+    if(cnt == 0usize) { () } else {
+        let head = (*Vec::index(&st.sel_brain, PROBE_HIST_HEAD)) as usize;
+        let start = if(cnt < 48usize) { 0usize } else { head % 48usize };
+        let x_pad = 2.0f32;
+        let usable_w = sp_w - x_pad * 2.0f32;
+        let amp_y = sp_h * 0.5f32 - 2.0f32;
+
+        let mut prev_x = 0.0f32;
+        let mut prev_y = 0.0f32;
+        let mut prev_v = 0.0f32;
+        for(0usize..cnt) {
+            k =>
+                let idx = (start + k) % 48usize;
+                let slot = (48usize - cnt) + k;
+                let v = clamp_f32(*Vec::index(&st.sel_brain, PROBE_HIST_BASE + p * 48usize + idx), -1.0f32, 1.0f32);
+                let px = sp_x + x_pad + ((slot as f32) / 47.0f32) * usable_w;
+                let py = mid_y - v * amp_y;
+                if(k > 0usize) {
+                    let mv = 0.5f32 * (prev_v + v);
+                    let scol = if(mv >= 0.0f32) {
+                        rgba(0.24f32, 0.94f32, 1.00f32, 0.94f32)
+                    } else {
+                        rgba(1.00f32, 0.36f32, 0.44f32, 0.94f32)
+                    };
+                    line(ctx, prev_x, prev_y, px, py, 1.35f32, scol);
+                };
+                prev_x = px;
+                prev_y = py;
+                prev_v = v;
+        };
+
+        let dcol = if(prev_v >= 0.0f32) {
+            rgba(0.62f32, 0.98f32, 1.00f32, 1.00f32)
+        } else {
+            rgba(1.00f32, 0.58f32, 0.62f32, 1.00f32)
+        };
+        circle(ctx, prev_x, prev_y, 2.0f32, dcol);
+    }
+}
+
+fn draw_ctrnn_connectome(ctx: &mut DrawCtx, st: &mut UiState, x: f32, y: f32, w: f32, h: f32) {
+    if(h < 84.0f32) { () } else {
+        update_brain_probe_history(st);
+
+        let is_wide = w >= 400.0f32;
+        let has_w = st.sel_has_weights != 0i32 and { Vec::len(&st.sel_weights) >= 128usize };
+
+        // Header row
+        draw_text_baseline(
+            ctx, FONT_BOLD, 10.0f32, x, y + 10.0f32,
+            if(is_wide) { "16-SENSE / 9-MOTOR CTRNN BRAIN PROBE" } else { "CTRNN BRAIN PROBE" },
+            rgba(0.68f32, 0.88f32, 0.98f32, 0.95f32)
+        );
+        let badge = if(has_w) { "16S · 7H · 9M · INT8" } else { "16S · 7H · 9M · LIVE" };
+        let bcol = if(has_w) {
+            rgba(0.30f32, 0.94f32, 0.98f32, 0.90f32)
+        } else {
+            rgba(0.64f32, 0.78f32, 0.88f32, 0.90f32)
+        };
+        draw_text_right_baseline(ctx, FONT_MONO_BOLD, 8.4f32, x + w, y + 10.0f32, badge, bcol);
+
+        let bottom_h = if(h >= 122.0f32) { 34.0f32 } else { 0.0f32 };
+        let graph_top = y + 14.0f32;
+        let graph_h = h - 14.0f32 - bottom_h - (if(bottom_h > 0.0f32) { 4.0f32 } else { 0.0f32 });
+        if(graph_h < 56.0f32) { () } else {
+            let gbox = Rect::new(x, graph_top, w, graph_h);
+            fill_rrect(ctx, gbox, 8.0f32, rgba(0.010f32, 0.028f32, 0.060f32, 0.72f32));
+            stroke_rrect(ctx, gbox, 8.0f32, 0.85f32, rgba(0.30f32, 0.80f32, 1.00f32, 0.22f32));
+
+            let show_col_hdrs = graph_h >= 198.0f32;
+            let pad_top = if(show_col_hdrs) { 18.0f32 } else { 9.0f32 };
+            let pad_bot = 8.0f32;
+            let inner_top = graph_top + pad_top;
+            let inner_h = max_f32(36.0f32, graph_h - pad_top - pad_bot);
+
+            // Staggered 2x8 sensor bank when single-column pitch would be < 14px
+            let sens_stagger = inner_h < 210.0f32;
+            let sx_col0 = if(is_wide) {
+                if(sens_stagger) { x + 58.0f32 } else { x + 64.0f32 }
+            } else {
+                if(sens_stagger) { x + 31.0f32 } else { x + 35.0f32 }
+            };
+            let sx_col1 = sx_col0 + (if(is_wide) { 60.0f32 } else { 37.0f32 });
+            let mx_col = if(is_wide) { x + w - 118.0f32 } else { x + w - 76.0f32 };
+            let hx_base = if(sens_stagger) {
+                sx_col1 + (mx_col - sx_col1) * 0.48f32
+            } else {
+                sx_col0 + (mx_col - sx_col0) * 0.47f32
+            };
+            let h_bow = if(is_wide) { 18.0f32 } else { 9.0f32 };
+
+            if(show_col_hdrs) {
+                let hcol = rgba(0.56f32, 0.78f32, 0.92f32, 0.62f32);
+                draw_text_baseline(ctx, FONT_MONO_BOLD, 7.4f32, x + 7.0f32, graph_top + 11.0f32, "16 SENSES", hcol);
+                draw_text_baseline(ctx, FONT_MONO_BOLD, 7.4f32, hx_base - 18.0f32, graph_top + 11.0f32, "7 HIDDEN", hcol);
+                draw_text_baseline(ctx, FONT_MONO_BOLD, 7.4f32, mx_col - 4.0f32, graph_top + 11.0f32, "9 MOTORS", hcol);
+            };
+
+            // Compute exact positions for 16 Sensory Inputs
+            let mut sx: [f32; 16] = [0.0f32; 16];
+            let mut sy: [f32; 16] = [0.0f32; 16];
+            let s_pitch = if(sens_stagger) { inner_h / 7.45f32 } else { inner_h / 15.0f32 };
+            if(sens_stagger) {
+                for(0usize..16usize) {
+                    s =>
+                        let col = s / 8usize;
+                        let row = s % 8usize;
+                        sx[s] = if(col == 0usize) { sx_col0 } else { sx_col1 };
+                        sy[s] = inner_top + ((row as f32) + (if(col != 0usize) { 0.45f32 } else { 0.0f32 })) * s_pitch;
+                        *Vec::index_mut(&mut st.sel_brain, PROBE_SX_BASE + s) = sx[s];
+                        *Vec::index_mut(&mut st.sel_brain, PROBE_SY_BASE + s) = sy[s];
+                };
+            } else {
+                for(0usize..16usize) {
+                    s =>
+                        sx[s] = sx_col0;
+                        sy[s] = inner_top + (s as f32) * s_pitch;
+                        *Vec::index_mut(&mut st.sel_brain, PROBE_SX_BASE + s) = sx[s];
+                        *Vec::index_mut(&mut st.sel_brain, PROBE_SY_BASE + s) = sy[s];
+                };
+            };
+
+            // Compute exact positions for 9 Motors (N0..N8) & 7 Hidden (H9..H15)
+            let mut nx: [f32; 16] = [0.0f32; 16];
+            let mut ny: [f32; 16] = [0.0f32; 16];
+            let mut nr: [f32; 16] = [0.0f32; 16];
+            let m_step = inner_h / 8.0f32;
+            for(0usize..9usize) {
+                i =>
+                    nx[i] = mx_col;
+                    ny[i] = inner_top + (i as f32) * m_step;
+                    let mmag = min_f32(1.0f32, fabs_f32(brain_act(st, i)));
+                    nr[i] = (if(is_wide) { 5.2f32 } else { 3.9f32 }) + mmag * (if(is_wide) { 2.2f32 } else { 1.5f32 });
+            };
+            let h_pad = inner_h * 0.06f32;
+            let h_step = (inner_h - h_pad * 2.0f32) / 6.0f32;
+            for(0usize..7usize) {
+                j =>
+                    let hi = 9usize + j;
+                    let t = (j as f32) / 6.0f32;
+                    nx[hi] = hx_base - sin_f32(t * PI_F32) * h_bow;
+                    ny[hi] = inner_top + h_pad + (j as f32) * h_step;
+                    let hmag = min_f32(1.0f32, fabs_f32(brain_act(st, hi)));
+                    nr[hi] = (if(is_wide) { 4.8f32 } else { 3.6f32 }) + hmag * (if(is_wide) { 2.1f32 } else { 1.5f32 });
+            };
+            for(0usize..16usize) {
+                i =>
+                    *Vec::index_mut(&mut st.sel_brain, PROBE_NX_BASE + i) = nx[i];
+                    *Vec::index_mut(&mut st.sel_brain, PROBE_NY_BASE + i) = ny[i];
+            };
+            *Vec::index_mut(&mut st.sel_brain, PROBE_VALID) = 1.0f32;
+
+            // Subtle separator between External (S0..S7) and Interoceptive/Social (S8..S15) senses
+            if(sens_stagger) {
+                let div_x = sx_col0 + (if(is_wide) { 8.5f32 } else { 6.0f32 });
+                line(
+                    ctx, div_x, inner_top - 2.0f32, div_x, inner_top + inner_h + 2.0f32,
+                    0.7f32, rgba(0.96f32, 0.72f32, 0.36f32, 0.16f32)
+                );
+            } else {
+                let div_y = (sy[7] + sy[8]) * 0.5f32;
+                line(
+                    ctx, x + 5.0f32, div_y, sx_col0 + 6.0f32, div_y,
+                    0.7f32, rgba(0.96f32, 0.72f32, 0.36f32, 0.22f32)
+                );
+            };
+
+            // Cache label row hit rects & compute hover over neuron or sensor (labels included!)
+            let m_row_h = max_f32(11.0f32, min_f32(22.0f32, m_step * 0.90f32));
+            for(0usize..9usize) {
+                i =>
+                    let mr = Rect::new(
+                        mx_col - 6.0f32, ny[i] - m_row_h * 0.5f32,
+                        (x + w - 4.0f32) - (mx_col - 6.0f32), m_row_h
+                    );
+                    store_rect_in_buf(&mut st.sel_brain, PROBE_MROW_BASE + i * 4usize, mr);
+            };
+            let s_row_h = max_f32(9.5f32, min_f32(19.0f32, s_pitch * 0.90f32));
+            for(0usize..16usize) {
+                s =>
+                    let (lx0, lx1) = if(sens_stagger) {
+                        if(s < 8usize) {
+                            (x + 3.0f32, sx_col0 + (if(is_wide) { 7.5f32 } else { 5.5f32 }))
+                        } else {
+                            (
+                                sx_col0 + (if(is_wide) { 9.0f32 } else { 6.5f32 }),
+                                sx_col1 + (if(is_wide) { 8.0f32 } else { 6.0f32 })
+                            )
+                        }
+                    } else {
+                        (x + 4.0f32, sx_col0 + 8.0f32)
+                    };
+                    let sr = Rect::new(lx0, sy[s] - s_row_h * 0.5f32, max_f32(12.0f32, lx1 - lx0), s_row_h);
+                    store_rect_in_buf(&mut st.sel_brain, PROBE_SROW_BASE + s * 4usize, sr);
+            };
+
+            let mut hov_n = find_hit_node_buf(
+                &st.sel_brain, PROBE_NX_BASE, PROBE_NY_BASE, 16usize,
+                st.mouse_x, st.mouse_y, if(is_wide) { 13.5f32 } else { 9.8f32 }
+            );
+            let mut hov_s = -1i32;
+            if(hov_n < 0i32) {
+                for(0usize..9usize) {
+                    i =>
+                        if(hov_n < 0i32) {
+                            let mr = load_rect_from_buf(&st.sel_brain, PROBE_MROW_BASE + i * 4usize);
+                            if(pt_in(mr, st.mouse_x, st.mouse_y)) { hov_n = i as i32; };
+                        };
+                };
+            };
+            if(hov_n < 0i32) {
+                for(0usize..16usize) {
+                    s =>
+                        if(hov_s < 0i32) {
+                            let sr = load_rect_from_buf(&st.sel_brain, PROBE_SROW_BASE + s * 4usize);
+                            if(pt_in(sr, st.mouse_x, st.mouse_y)) { hov_s = s as i32; };
+                        };
+                };
+            };
+
+            let pinned_n = (*Vec::index(&st.sel_brain, PROBE_PIN_N)) as i32;
+            let pinned_s = (*Vec::index(&st.sel_brain, PROBE_PIN_S)) as i32;
+            let mut p = if(hov_n >= 0i32) { hov_n } else if(hov_s >= 0i32) { -1i32 } else { pinned_n };
+            let mut ps = if(hov_s >= 0i32) {
+                hov_s
+            } else if(hov_n >= 0i32) {
+                -1i32
+            } else if(p < 0i32) {
+                pinned_s
+            } else {
+                -1i32
+            };
+            if(p < -1i32 or { p >= 16i32 }) { p = -1i32; };
+            if(ps < -1i32 or { ps >= 16i32 }) { ps = -1i32; };
+            let probing = p >= 0i32 or { ps >= 0i32 };
+
+            // Unpack Power-of-2 128 uint32_t INT8 weights (16 recurrent + 16 sensory per neuron = 512 synapses)
+            let mut rec_w: Vec<f32> = Vec::filled(256usize, 0.0f32);
+            let mut self_w: [f32; 16] = [0.0f32; 16];
+            let mut sens_w: Vec<f32> = Vec::filled(256usize, 0.0f32);
+            let mut sens_i8: Vec<i32> = Vec::filled(256usize, 0i32);
+            let mut sens_mag: [f32; 16] = [0.0f32; 16];
+            let mut strong_syns = 0i32;
+
+            if(has_w) {
+                for(0usize..16usize) {
+                    dst =>
+                        let sub = dst / 4usize;
+                        let local_row = dst % 4usize;
+                        let row_base = sub * 32usize + local_row * 8usize;
+
+                        for(0usize..4usize) {
+                            word_i =>
+                                let wd = *Vec::index(&st.sel_weights, row_base + word_i);
+                                for(0usize..4usize) {
+                                    b =>
+                                        let src = word_i * 4usize + b;
+                                        let wv = unpack_i8_w(wd, b);
+                                        *Vec::index_mut(&mut rec_w, dst * 16usize + src) = wv;
+                                        if(src == dst) { self_w[dst] = wv; };
+                                        if(fabs_f32(wv) > 0.42f32) { strong_syns = strong_syns + 1i32; };
+                                };
+                        };
+                        for(4usize..8usize) {
+                            word_i =>
+                                let wd = *Vec::index(&st.sel_weights, row_base + word_i);
+                                for(0usize..4usize) {
+                                    b =>
+                                        let inp = (word_i - 4usize) * 4usize + b;
+                                        let raw = unpack_i8(wd, b);
+                                        let wv = (raw as f32) * (1.0f32 / 64.0f32);
+                                        *Vec::index_mut(&mut sens_i8, dst * 16usize + inp) = raw;
+                                        *Vec::index_mut(&mut sens_w, dst * 16usize + inp) = wv;
+                                        let aw = fabs_f32(wv);
+                                        sens_mag[inp] = sens_mag[inp] + aw;
+                                        if(aw > 0.42f32) { strong_syns = strong_syns + 1i32; };
+                                };
+                        };
+                };
+            };
+
+            let mut conn_n: [i32; 16] = [0i32; 16];
+            let mut conn_s: [i32; 16] = [0i32; 16];
+            if(p >= 0i32) { conn_n[p as usize] = 1i32; };
+            if(ps >= 0i32) { conn_s[ps as usize] = 1i32; };
+
+            let mut probe_in_cnt = 0i32;
+            let mut probe_out_cnt = 0i32;
+
+            // ---- Synapse & Node Rendering clipped inside gbox ----
+            let gclip = push_clip(ctx, Rect::new(gbox.x + 1.0f32, gbox.y + 1.0f32, gbox.width - 2.0f32, gbox.height - 2.0f32));
+
+            if(has_w) {
+                // Pass 1: Background / Idle synapses
+                for(0usize..16usize) {
+                    dst =>
+                        for(0usize..16usize) {
+                            s =>
+                                if(p != (dst as i32) and { ps != (s as i32) }) {
+                                    let wv = *Vec::index(&sens_w, dst * 16usize + s);
+                                    let aw = fabs_f32(wv);
+                                    let thresh = if(probing) { 0.62f32 } else { 0.58f32 };
+                                    if(aw > thresh) {
+                                        let sr = if(wv >= 0.0f32) { 0.20f32 } else { 1.00f32 };
+                                        let sg = if(wv >= 0.0f32) { 0.88f32 } else { 0.36f32 };
+                                        let sb = if(wv >= 0.0f32) { 1.00f32 } else { 0.42f32 };
+                                        let lw = if(probing) { 0.55f32 } else { 0.48f32 + min_f32(1.20f32, (aw - 0.58f32) * 0.88f32) };
+                                        let al = if(probing) { 0.045f32 } else { 0.075f32 + min_f32(0.26f32, (aw - 0.58f32) * 0.22f32) };
+                                        draw_directed_synapse(
+                                            ctx, sx[s], sy[s], nx[dst], ny[dst], false, 0.0f32,
+                                            lw, sr, sg, sb, al, false, false, nr[dst]
+                                        );
+                                    };
+                                };
+                        };
+                        for(0usize..16usize) {
+                            src =>
+                                let skip = src == dst or { p >= 0i32 and { (src as i32) == p or { (dst as i32) == p } } };
+                                if(not(skip)) {
+                                    let wv = *Vec::index(&rec_w, dst * 16usize + src);
+                                    let aw = fabs_f32(wv);
+                                    let thresh = if(probing) { 0.56f32 } else { 0.48f32 };
+                                    if(aw > thresh) {
+                                        let sig = fabs_f32(wv * brain_act(st, src));
+                                        let sr = if(wv >= 0.0f32) { 0.22f32 } else { 1.00f32 };
+                                        let sg = if(wv >= 0.0f32) { 0.90f32 } else { 0.36f32 };
+                                        let sb = if(wv >= 0.0f32) { 1.00f32 } else { 0.42f32 };
+                                        let lw = if(probing) { 0.55f32 } else { 0.52f32 + min_f32(1.65f32, sig * 1.15f32 + (aw - 0.48f32) * 0.40f32) };
+                                        let al = if(probing) { 0.05f32 } else { 0.10f32 + min_f32(0.46f32, sig * 0.38f32 + (aw - 0.48f32) * 0.14f32) };
+                                        let same_col = (src < 9usize and { dst < 9usize }) or { src >= 9usize and { dst >= 9usize } };
+                                        let bow_dir = if(src < 9usize) { -1.0f32 } else if(src < dst) { -1.0f32 } else { 1.0f32 };
+                                        draw_directed_synapse(
+                                            ctx, nx[src], ny[src], nx[dst], ny[dst], same_col, bow_dir,
+                                            lw, sr, sg, sb, al, false, false, nr[dst]
+                                        );
+                                    };
+                                };
+                        };
+                };
+
+                // Pass 2: Spotlighted synapses for probed Neuron p or Sensor ps
+                if(p >= 0i32) {
+                    let pu = p as usize;
+                    // Outgoing recurrent synapses (p -> dst) in amber-gold
+                    for(0usize..16usize) {
+                        dst =>
+                            if(dst != pu) {
+                                let wv = *Vec::index(&rec_w, dst * 16usize + pu);
+                                let aw = fabs_f32(wv);
+                                if(aw > 0.26f32) {
+                                    probe_out_cnt = probe_out_cnt + 1i32;
+                                    conn_n[dst] = 1i32;
+                                    let sig = fabs_f32(wv * brain_act(st, pu));
+                                    let lw = 1.05f32 + min_f32(1.35f32, sig * 0.85f32 + (aw - 0.26f32) * 0.45f32);
+                                    let al = 0.56f32 + min_f32(0.36f32, sig * 0.24f32 + (aw - 0.26f32) * 0.16f32);
+                                    let same_col = (pu < 9usize and { dst < 9usize }) or { pu >= 9usize and { dst >= 9usize } };
+                                    let bow_dir = if(pu < 9usize) { -1.0f32 } else if(pu < dst) { -1.0f32 } else { 1.0f32 };
+                                    draw_directed_synapse(
+                                        ctx, nx[pu], ny[pu], nx[dst], ny[dst], same_col, bow_dir,
+                                        lw, 1.00f32, 0.78f32, 0.22f32, al, true, false, nr[dst]
+                                    );
+                                };
+                            };
+                    };
+                    // Incoming sensory synapses (S0..S15 -> p) in cyan (+) / crimson (-) + arrow
+                    for(0usize..16usize) {
+                        s =>
+                            let wv = *Vec::index(&sens_w, pu * 16usize + s);
+                            let aw = fabs_f32(wv);
+                            if(aw > 0.26f32) {
+                                probe_in_cnt = probe_in_cnt + 1i32;
+                                conn_s[s] = 1i32;
+                                let lw = 1.05f32 + min_f32(1.40f32, (aw - 0.26f32) * 0.75f32);
+                                let al = 0.62f32 + min_f32(0.34f32, (aw - 0.26f32) * 0.24f32);
+                                let sr = if(wv >= 0.0f32) { 0.18f32 } else { 1.00f32 };
+                                let sg = if(wv >= 0.0f32) { 0.96f32 } else { 0.28f32 };
+                                let sb = if(wv >= 0.0f32) { 1.00f32 } else { 0.40f32 };
+                                draw_directed_synapse(
+                                    ctx, sx[s], sy[s], nx[pu], ny[pu], false, 0.0f32,
+                                    lw, sr, sg, sb, al, true, true, nr[pu]
+                                );
+                            };
+                    };
+                    // Incoming recurrent synapses (src -> p) in cyan (+) / crimson (-) + arrow
+                    for(0usize..16usize) {
+                        src =>
+                            if(src != pu) {
+                                let wv = *Vec::index(&rec_w, pu * 16usize + src);
+                                let aw = fabs_f32(wv);
+                                if(aw > 0.26f32) {
+                                    probe_in_cnt = probe_in_cnt + 1i32;
+                                    conn_n[src] = 1i32;
+                                    let sig = fabs_f32(wv * brain_act(st, src));
+                                    let lw = 1.10f32 + min_f32(1.45f32, sig * 0.85f32 + (aw - 0.26f32) * 0.48f32);
+                                    let al = 0.64f32 + min_f32(0.34f32, sig * 0.24f32 + (aw - 0.26f32) * 0.16f32);
+                                    let sr = if(wv >= 0.0f32) { 0.18f32 } else { 1.00f32 };
+                                    let sg = if(wv >= 0.0f32) { 0.96f32 } else { 0.28f32 };
+                                    let sb = if(wv >= 0.0f32) { 1.00f32 } else { 0.40f32 };
+                                    let same_col = (src < 9usize and { pu < 9usize }) or { src >= 9usize and { pu >= 9usize } };
+                                    let bow_dir = if(src < 9usize) { -1.0f32 } else if(src < pu) { -1.0f32 } else { 1.0f32 };
+                                    draw_directed_synapse(
+                                        ctx, nx[src], ny[src], nx[pu], ny[pu], same_col, bow_dir,
+                                        lw, sr, sg, sb, al, true, true, nr[pu]
+                                    );
+                                };
+                            };
+                    };
+                } else if(ps >= 0i32) {
+                    let psu = ps as usize;
+                    for(0usize..16usize) {
+                        dst =>
+                            let wv = *Vec::index(&sens_w, dst * 16usize + psu);
+                            let aw = fabs_f32(wv);
+                            if(aw > 0.26f32) {
+                                probe_out_cnt = probe_out_cnt + 1i32;
+                                conn_n[dst] = 1i32;
+                                let lw = 1.10f32 + min_f32(1.45f32, (aw - 0.26f32) * 0.78f32);
+                                let al = 0.64f32 + min_f32(0.34f32, (aw - 0.26f32) * 0.24f32);
+                                let sr = if(wv >= 0.0f32) { 0.18f32 } else { 1.00f32 };
+                                let sg = if(wv >= 0.0f32) { 0.96f32 } else { 0.28f32 };
+                                let sb = if(wv >= 0.0f32) { 1.00f32 } else { 0.40f32 };
+                                draw_directed_synapse(
+                                    ctx, sx[psu], sy[psu], nx[dst], ny[dst], false, 0.0f32,
+                                    lw, sr, sg, sb, al, true, true, nr[dst]
+                                );
+                            };
+                    };
+                } else {
+                    ()
+                };
+            } else {
+                // Fallback live activity arcs when weight buffer isn't loaded
+                for(0usize..9usize) {
+                    i =>
+                        let hi = 9usize + (i % 7usize);
+                        let vh = brain_act(st, hi);
+                        let vm = brain_act(st, i);
+                        let prod = vh * vm;
+                        let st_v = fabs_f32(prod);
+                        if(st_v > 0.08f32) {
+                            let sr = if(prod >= 0.0f32) { 0.24f32 } else { 1.00f32 };
+                            let sg = if(prod >= 0.0f32) { 0.88f32 } else { 0.36f32 };
+                            let sb = if(prod >= 0.0f32) { 1.00f32 } else { 0.42f32 };
+                            draw_directed_synapse(
+                                ctx, nx[hi], ny[hi], nx[i], ny[i], false, 0.0f32,
+                                0.8f32 + st_v * 1.2f32, sr, sg, sb, 0.18f32 + st_v * 0.42f32, false, false, nr[i]
+                            );
+                        };
+                };
+            };
+
+            // ---- Draw 16 Sensory Input Diamonds + Labels ----
+            let s_font = if(is_wide) {
+                if(sens_stagger) { 7.8f32 } else { 8.4f32 }
+            } else {
+                if(sens_stagger) { 7.1f32 } else { 7.4f32 }
+            };
+            let s_rad_base = if(is_wide) { 3.4f32 } else { 2.5f32 };
+
+            for(0usize..16usize) {
+                s =>
+                    let strength = if(has_w) { min_f32(1.0f32, sens_mag[s] / 7.5f32) } else { 0.50f32 };
+                    let dim = if(probing and { conn_s[s] == 0i32 }) { 0.36f32 } else { 1.00f32 };
+                    let (r_s, g_s, b_s) = sens_rgb(s);
+                    let rad = s_rad_base + strength * (if(is_wide) { 1.4f32 } else { 1.0f32 });
+                    let is_ps = ps == (s as i32);
+
+                    let mut dm: Vec<Vec2> = Vec::with_capacity(4usize);
+                    Vec::push(&mut dm, Vec2::new(sx[s], sy[s] - rad));
+                    Vec::push(&mut dm, Vec2::new(sx[s] + rad, sy[s]));
+                    Vec::push(&mut dm, Vec2::new(sx[s], sy[s] + rad));
+                    Vec::push(&mut dm, Vec2::new(sx[s] - rad, sy[s]));
+                    poly_fill(ctx, &dm, rgba(r_s, g_s, b_s, (0.35f32 + strength * 0.65f32) * dim));
+                    poly_stroke(
+                        ctx, &dm, if(is_ps) { 1.4f32 } else { 0.75f32 },
+                        rgba(0.94f32, 0.98f32, 1.00f32, (if(is_ps) { 0.98f32 } else { 0.55f32 }) * dim)
+                    );
+
+                    if(is_ps) {
+                        let pulse = 0.5f32 + 0.5f32 * sin_f32(st.anim_time_s * 6.5f32);
+                        let pcol = if(pinned_s == (s as i32)) {
+                            rgba(1.00f32, 0.86f32, 0.28f32, 0.55f32 + pulse * 0.40f32)
+                        } else {
+                            rgba(0.34f32, 0.96f32, 1.00f32, 0.55f32 + pulse * 0.40f32)
+                        };
+                        ring(ctx, sx[s], sy[s], rad + 3.0f32 + pulse * 1.8f32, 1.35f32, pcol);
+                    };
+
+                    let mut slbl = String::new();
+                    if(is_wide) {
+                        String::push(&mut slbl, 'S');
+                        push_i32(&mut slbl, s as i32);
+                        String::push(&mut slbl, ' ');
+                    };
+                    String::push_str(&mut slbl, sens_short_name(s));
+
+                    let fid = if(is_ps or { conn_s[s] != 0i32 }) { FONT_MONO_BOLD } else { FONT_MONO };
+                    let tw = measure_text(ctx, fid, s_font, String::as_str(&slbl));
+                    let lh = text_line_height(ctx, fid, s_font);
+                    let min_lx = if(sens_stagger and { s >= 8usize }) {
+                        sx_col0 + (if(is_wide) { 10.0f32 } else { 7.5f32 })
+                    } else {
+                        x + 3.0f32
+                    };
+                    let lx = max_f32(min_lx, sx[s] - rad - 3.5f32 - tw);
+                    let ly = sy[s] - lh * 0.5f32;
+                    let tcol = if(is_ps) {
+                        rgba(1.00f32, 0.98f32, 0.78f32, 1.00f32)
+                    } else if(s >= 8usize) {
+                        rgba(
+                            r_s * 0.45f32 + 0.55f32, g_s * 0.45f32 + 0.55f32, b_s * 0.45f32 + 0.55f32,
+                            (0.58f32 + strength * 0.40f32) * dim
+                        )
+                    } else {
+                        rgba(0.76f32, 0.88f32, 0.96f32, (0.52f32 + strength * 0.46f32) * dim)
+                    };
+                    draw_text(ctx, fid, s_font, lx, ly, String::as_str(&slbl), tcol);
+
+                    if(hov_s == (s as i32)) {
+                        let mut stip = String::from_str("S");
+                        push_i32(&mut stip, s as i32);
+                        String::push(&mut stip, ' ');
+                        String::push_str(&mut stip, sens_short_name(s));
+                        String::push_str(&mut stip, ": ");
+                        String::push_str(&mut stip, sens_desc_text(s));
+                        String::push_str(&mut stip, " (Total |w| = ");
+                        push_f2(&mut stip, sens_mag[s]);
+                        String::push(&mut stip, ')');
+                        st.tooltip = stip;
+                    };
+            };
+
+            // ---- Draw 7 Hidden Interneurons (H9..H15) + 9 Motors (N0..N8) ----
+            for(0usize..16usize) {
+                i =>
+                    let val = brain_act(st, i);
+                    let mag = min_f32(1.0f32, fabs_f32(val));
+                    let dim = if(probing and { conn_n[i] == 0i32 }) { 0.38f32 } else { 1.00f32 };
+                    let is_motor = i < 9usize;
+                    let is_p = p == (i as i32);
+
+                    let r_c = if(val >= 0.0f32) { 0.22f32 } else { 1.00f32 };
+                    let g_c = if(val >= 0.0f32) { 0.90f32 } else { 0.34f32 };
+                    let b_c = if(val >= 0.0f32) { 1.00f32 } else { 0.40f32 };
+
+                    // Self-recurrent ring when strong
+                    if(has_w and { fabs_f32(self_w[i]) > 0.45f32 }) {
+                        let s_al = (if(is_p) { 0.88f32 } else { 0.42f32 }) * dim;
+                        let scol = if(self_w[i] > 0.0f32) {
+                            rgba(0.26f32, 0.94f32, 1.00f32, s_al)
+                        } else {
+                            rgba(1.00f32, 0.38f32, 0.44f32, s_al)
+                        };
+                        ring(ctx, nx[i], ny[i], nr[i] + 3.2f32, if(is_p) { 1.5f32 } else { 0.95f32 }, scol);
+                    };
+
+                    // Glow halo + solid neuron disc + border ring
+                    circle(ctx, nx[i], ny[i], nr[i] + 2.2f32, rgba(r_c, g_c, b_c, (0.14f32 + mag * 0.20f32) * dim));
+                    circle(ctx, nx[i], ny[i], nr[i], rgba(r_c, g_c, b_c, (0.46f32 + mag * 0.54f32) * dim));
+                    if(is_motor) {
+                        let (mr, mg, mb) = motor_rgb(i);
+                        ring(ctx, nx[i], ny[i], nr[i], if(is_p) { 2.0f32 } else { 1.50f32 }, rgba(mr, mg, mb, 0.96f32 * dim));
+                    } else {
+                        ring(ctx, nx[i], ny[i], nr[i], if(is_p) { 1.5f32 } else { 0.85f32 }, rgba(0.82f32, 0.94f32, 1.00f32, 0.72f32 * dim));
+                    };
+
+                    if(not(is_motor)) {
+                        let mut hlbl = String::from_str("H");
+                        push_i32(&mut hlbl, i as i32);
+                        let hfid = if(is_p) { FONT_MONO_BOLD } else { FONT_MONO };
+                        let hsz = if(is_wide) { 8.2f32 } else { 7.0f32 };
+                        let hlh = text_line_height(ctx, hfid, hsz);
+                        let hcol = rgba(
+                            if(is_p) { 1.00f32 } else { 0.68f32 },
+                            if(is_p) { 0.96f32 } else { 0.86f32 },
+                            if(is_p) { 0.70f32 } else { 0.98f32 },
+                            (if(is_p) { 1.00f32 } else { 0.72f32 }) * dim
+                        );
+                        draw_text(ctx, hfid, hsz, nx[i] + nr[i] + 3.5f32, ny[i] - hlh * 0.5f32, String::as_str(&hlbl), hcol);
+                    } else {
+                        let (mr, mg, mb) = motor_rgb(i);
+                        let repro_gated = i == 4usize and { st.sel_has_life != 0i32 } and { st.sel_cur_mat < st.sel_repro_mat_min };
+                        let mut mlbl = String::new();
+                        if(is_wide) {
+                            String::push(&mut mlbl, 'N');
+                            push_i32(&mut mlbl, i as i32);
+                            String::push(&mut mlbl, ' ');
+                        };
+                        String::push_str(&mut mlbl, motor_short_name(i));
+                        let msz = if(is_wide) { 8.6f32 } else { 7.5f32 };
+                        let mlh = text_line_height(ctx, FONT_MONO_BOLD, msz);
+                        let mcol = if(is_p) {
+                            rgba(1.00f32, 0.98f32, 0.76f32, 1.00f32)
+                        } else if(repro_gated) {
+                            rgba(mr * 0.65f32, mg * 0.65f32, mb * 0.65f32, 0.62f32 * dim)
+                        } else {
+                            rgba(mr, mg, mb, 0.96f32 * dim)
+                        };
+                        draw_text(ctx, FONT_MONO_BOLD, msz, nx[i] + nr[i] + 4.0f32, ny[i] - mlh * 0.5f32, String::as_str(&mlbl), mcol);
+
+                        // Live bipolar activation mini-bar to the right of motor label
+                        let bar_x = if(is_wide) { nx[i] + 62.0f32 } else { nx[i] + 38.0f32 };
+                        let bar_w = (x + w - 5.0f32) - bar_x;
+                        if(bar_w >= 14.0f32) {
+                            let bar_h = if(is_wide) { 5.6f32 } else { 4.2f32 };
+                            let bar_y = ny[i] - bar_h * 0.5f32;
+                            fill_rrect(ctx, Rect::new(bar_x, bar_y, bar_w, bar_h), bar_h * 0.5f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.08f32 * dim));
+                            let mid = bar_x + bar_w * 0.5f32;
+                            let half = bar_w * 0.5f32;
+                            let fv = clamp_f32(val, -1.0f32, 1.0f32);
+                            if(fabs_f32(fv) > 0.02f32) {
+                                let fw = max_f32(2.0f32, fabs_f32(fv) * half);
+                                let fx = if(fv >= 0.0f32) { mid } else { mid - fw };
+                                let fcol = if(fv >= 0.0f32) {
+                                    rgba(mr, mg, mb, (if(repro_gated) { 0.45f32 } else { 0.88f32 }) * dim)
+                                } else {
+                                    rgba(1.00f32, 0.36f32, 0.42f32, 0.80f32 * dim)
+                                };
+                                fill_rrect(ctx, Rect::new(fx, bar_y, fw, bar_h), bar_h * 0.5f32, fcol);
+                            };
+                            line(ctx, mid, bar_y - 0.5f32, mid, bar_y + bar_h + 0.5f32, 0.7f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.28f32 * dim));
+                        };
+                    };
+
+                    if(hov_n == (i as i32)) {
+                        let mut ntip = String::new();
+                        if(i == 4usize and { st.sel_has_life != 0i32 }) {
+                            let mature = st.sel_cur_mat >= st.sel_repro_mat_min;
+                            String::push_str(&mut ntip, motor_tip_text(4usize));
+                            String::push_str(&mut ntip, " | act=");
+                            push_signed_f2(&mut ntip, val);
+                            String::push_str(&mut ntip, if(mature) { " | MATURE - Ready (Mat " } else { " | JUVENILE - Gated (Mat " });
+                            push_pct_int(&mut ntip, st.sel_cur_mat);
+                            String::push_str(&mut ntip, " / Pub ");
+                            push_pct_int(&mut ntip, st.sel_repro_mat_min);
+                            String::push(&mut ntip, ')');
+                        } else if(is_motor) {
+                            String::push_str(&mut ntip, motor_tip_text(i));
+                            String::push_str(&mut ntip, " | live act = ");
+                            push_signed_f2(&mut ntip, val);
+                        } else {
+                            String::push_str(&mut ntip, "H");
+                            push_i32(&mut ntip, i as i32);
+                            String::push_str(&mut ntip, " Hidden Recurrent Interneuron | live act = ");
+                            push_signed_f2(&mut ntip, val);
+                            String::push_str(&mut ntip, " (Click to pin)");
+                        };
+                        st.tooltip = ntip;
+                    };
+            };
+
+            // Pulsing target halo around probed neuron p
+            if(p >= 0i32) {
+                let pu = p as usize;
+                let pulse = 0.5f32 + 0.5f32 * sin_f32(st.anim_time_s * 6.5f32);
+                let is_pinned = pinned_n == p;
+                let hcol = if(is_pinned) {
+                    rgba(1.00f32, 0.86f32, 0.28f32, 0.50f32 + pulse * 0.44f32)
+                } else {
+                    rgba(0.34f32, 0.96f32, 1.00f32, 0.50f32 + pulse * 0.44f32)
+                };
+                ring(ctx, nx[pu], ny[pu], nr[pu] + 3.6f32 + pulse * 2.5f32, 1.65f32, hcol);
+                ring(ctx, nx[pu], ny[pu], nr[pu] + 1.8f32, 1.2f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.94f32));
+            };
+
+            pop_clip(ctx, gclip);
+
+            if(hov_n < 0i32 and { hov_s < 0i32 }) {
+                set_tooltip_if_hovered(
+                    st, gbox,
+                    "Hover or click any of the 16 sensors, 7 hidden, or 9 motor neurons to probe live INT8 synapses"
+                );
+            };
+
+            // ---- Bottom Probe Telemetry / Auto-Translated Evolved Reflexes Strip (34px) ----
+            if(bottom_h <= 0.0f32 and { not(probing) }) { () } else {
+                let pr_h = 34.0f32;
+                let pr = Rect::new(x, y + h - pr_h, w, pr_h);
+
+                if(p >= 0i32) {
+                    let pu = p as usize;
+                    let is_pinned = pinned_n == p;
+                    fill_rrect(ctx, pr, 6.0f32, rgba(0.012f32, 0.038f32, 0.080f32, 0.88f32));
+                    stroke_rrect(
+                        ctx, pr, 6.0f32, 0.9f32,
+                        if(is_pinned) { rgba(1.00f32, 0.84f32, 0.28f32, 0.65f32) } else { rgba(0.30f32, 0.92f32, 1.00f32, 0.52f32) }
+                    );
+
+                    // Right side: crisp 64x18 live 48-sample firing sparkline
+                    let sp_w = 64.0f32;
+                    let sp_h = 18.0f32;
+                    let sp_x = pr.x + pr.width - sp_w - 6.0f32;
+                    let sp_y = pr.y + (pr.height - sp_h) * 0.5f32;
+                    draw_probe_sparkline(ctx, st, sp_x, sp_y, sp_w, sp_h, pu);
+
+                    let mut text_right = sp_x - 6.0f32;
+                    if(w >= 390.0f32) {
+                        let kx = sp_x - 66.0f32;
+                        text_right = kx - 8.0f32;
+                        circle(ctx, kx + 3.0f32, pr.y + 10.5f32, 2.2f32, rgba(0.18f32, 0.96f32, 1.00f32, 0.95f32));
+                        circle(ctx, kx + 9.0f32, pr.y + 10.5f32, 2.2f32, rgba(1.00f32, 0.28f32, 0.40f32, 0.95f32));
+                        draw_text_baseline(ctx, FONT_MONO_BOLD, 7.6f32, kx + 15.0f32, pr.y + 13.0f32, "IN +/-", rgba(0.76f32, 0.90f32, 0.98f32, 0.86f32));
+
+                        circle(ctx, kx + 6.0f32, pr.y + 23.5f32, 2.2f32, rgba(1.00f32, 0.78f32, 0.22f32, 0.96f32));
+                        draw_text_baseline(ctx, FONT_MONO_BOLD, 7.6f32, kx + 15.0f32, pr.y + 26.0f32, "OUT", rgba(1.00f32, 0.86f32, 0.44f32, 0.90f32));
+                    };
+
+                    // Top sensory driver across all 16 inputs
+                    let mut top_inp = 0usize;
+                    let mut top_w = 0.0f32;
+                    if(has_w) {
+                        let mut best_abs = -1.0f32;
+                        for(0usize..16usize) {
+                            inp =>
+                                let wv = *Vec::index(&sens_w, pu * 16usize + inp);
+                                let aw = fabs_f32(wv);
+                                if(aw > best_abs) {
+                                    best_abs = aw;
+                                    top_inp = inp;
+                                    top_w = wv;
+                                };
+                        };
+                    };
+
+                    let mut role_buf = String::new();
+                    if(pu < 9usize) {
+                        String::push_str(&mut role_buf, motor_role_text(pu));
+                    } else {
+                        String::push_str(&mut role_buf, "H");
+                        push_i32(&mut role_buf, p);
+                        String::push_str(&mut role_buf, ": Hidden Interneuron (");
+                        push_i32(&mut role_buf, probe_in_cnt);
+                        String::push_str(&mut role_buf, " IN / ");
+                        push_i32(&mut role_buf, probe_out_cnt);
+                        String::push_str(&mut role_buf, " OUT)");
+                    };
+
+                    let tx = pr.x + 7.0f32;
+                    let left_w = max_f32(24.0f32, text_right - tx);
+                    let tclip = push_clip(ctx, Rect::new(tx - 1.0f32, pr.y + 1.0f32, left_w + 2.0f32, pr.height - 2.0f32));
+
+                    let role_col = if(pu < 9usize) {
+                        let (mr, mg, mb) = motor_rgb(pu);
+                        rgba(mr, mg, mb, 0.98f32)
+                    } else {
+                        rgba(0.62f32, 0.95f32, 1.00f32, 0.98f32)
+                    };
+                    let rw = measure_text(ctx, FONT_BOLD, 9.3f32, String::as_str(&role_buf));
+                    draw_text_baseline(ctx, FONT_BOLD, 9.3f32, tx, pr.y + 13.0f32, String::as_str(&role_buf), role_col);
+
+                    if(is_pinned) {
+                        let px_pin = tx + rw + 6.0f32;
+                        if(px_pin + 24.0f32 <= tx + left_w) {
+                            let pin_r = Rect::new(px_pin, pr.y + 4.0f32, 23.0f32, 11.5f32);
+                            fill_rrect(ctx, pin_r, 3.0f32, rgba(1.00f32, 0.84f32, 0.28f32, 0.24f32));
+                            stroke_rrect(ctx, pin_r, 3.0f32, 0.7f32, rgba(1.00f32, 0.84f32, 0.28f32, 0.85f32));
+                            draw_text_centered(ctx, FONT_MONO_BOLD, 7.2f32, pin_r.x + pin_r.width * 0.5f32, pin_r.y + pin_r.height * 0.5f32, "PIN", rgba(1.00f32, 0.92f32, 0.56f32, 0.98f32));
+                        };
+                    };
+
+                    let act_v = brain_act(st, pu);
+                    let mut act_buf = String::from_str("act=");
+                    push_signed_f2(&mut act_buf, act_v);
+                    let act_w = measure_text(ctx, FONT_MONO_BOLD, 8.2f32, String::as_str(&act_buf));
+                    let act_col = if(act_v >= 0.0f32) {
+                        rgba(0.28f32, 0.95f32, 1.00f32, 0.96f32)
+                    } else {
+                        rgba(1.00f32, 0.42f32, 0.48f32, 0.96f32)
+                    };
+                    draw_text_baseline(ctx, FONT_MONO_BOLD, 8.2f32, tx, pr.y + 27.0f32, String::as_str(&act_buf), act_col);
+
+                    let mut top_buf = String::from_str("TopIn:");
+                    if(has_w) {
+                        String::push_str(&mut top_buf, sens_short_name(top_inp));
+                        String::push(&mut top_buf, '(');
+                        push_signed_f2(&mut top_buf, top_w);
+                        String::push(&mut top_buf, ')');
+                    } else {
+                        String::push_str(&mut top_buf, " N/A");
+                    };
+                    let sep_x = tx + act_w + 4.0f32;
+                    draw_text_baseline(ctx, FONT_MONO_BOLD, 8.2f32, sep_x, pr.y + 27.0f32, "·", rgba(0.56f32, 0.74f32, 0.88f32, 0.65f32));
+                    let top_col = if(not(has_w)) {
+                        rgba(0.62f32, 0.78f32, 0.90f32, 0.75f32)
+                    } else if(top_w >= 0.0f32) {
+                        rgba(0.74f32, 0.96f32, 0.88f32, 0.94f32)
+                    } else {
+                        rgba(1.00f32, 0.68f32, 0.70f32, 0.94f32)
+                    };
+                    draw_text_baseline(ctx, FONT_MONO_BOLD, 8.2f32, sep_x + 7.0f32, pr.y + 27.0f32, String::as_str(&top_buf), top_col);
+
+                    pop_clip(ctx, tclip);
+                } else if(ps >= 0i32) {
+                    let psu = ps as usize;
+                    let is_pinned = pinned_s == ps;
+                    let (sr_c, sg_c, sb_c) = sens_rgb(psu);
+                    fill_rrect(ctx, pr, 6.0f32, rgba(0.012f32, 0.038f32, 0.080f32, 0.88f32));
+                    stroke_rrect(
+                        ctx, pr, 6.0f32, 0.9f32,
+                        if(is_pinned) { rgba(1.00f32, 0.84f32, 0.28f32, 0.65f32) } else { rgba(sr_c, sg_c, sb_c, 0.62f32) }
+                    );
+
+                    let mut top_dst = 0usize;
+                    let mut top_w = 0.0f32;
+                    if(has_w) {
+                        let mut best_abs = -1.0f32;
+                        for(0usize..16usize) {
+                            dst =>
+                                let wv = *Vec::index(&sens_w, dst * 16usize + psu);
+                                let aw = fabs_f32(wv);
+                                if(aw > best_abs) {
+                                    best_abs = aw;
+                                    top_dst = dst;
+                                    top_w = wv;
+                                };
+                        };
+                    };
+
+                    let tx = pr.x + 8.0f32;
+                    let sclip = push_clip(ctx, Rect::new(tx - 1.0f32, pr.y + 1.0f32, pr.width - 14.0f32, pr.height - 2.0f32));
+                    let mut s_title = String::from_str("S");
+                    push_i32(&mut s_title, ps);
+                    String::push(&mut s_title, ' ');
+                    String::push_str(&mut s_title, sens_short_name(psu));
+                    String::push_str(&mut s_title, " — ");
+                    String::push_str(&mut s_title, sens_desc_text(psu));
+                    draw_text_baseline(ctx, FONT_BOLD, 9.2f32, tx, pr.y + 13.0f32, String::as_str(&s_title), rgba(sr_c, sg_c, sb_c, 0.98f32));
+
+                    let mut s_sub = String::new();
+                    if(has_w) {
+                        push_i32(&mut s_sub, probe_out_cnt);
+                        String::push_str(&mut s_sub, " links · gain ");
+                        push_f2(&mut s_sub, sens_mag[psu]);
+                        String::push_str(&mut s_sub, " · Top -> ");
+                        if(top_dst < 9usize) {
+                            String::push(&mut s_sub, 'N');
+                            push_i32(&mut s_sub, top_dst as i32);
+                            String::push(&mut s_sub, ' ');
+                            String::push_str(&mut s_sub, motor_short_name(top_dst));
+                        } else {
+                            String::push(&mut s_sub, 'H');
+                            push_i32(&mut s_sub, top_dst as i32);
+                        };
+                        String::push_str(&mut s_sub, " (");
+                        push_signed_f2(&mut s_sub, top_w);
+                        String::push(&mut s_sub, ')');
+                    } else {
+                        String::push_str(&mut s_sub, "Sensory input channel S");
+                        push_i32(&mut s_sub, ps);
+                        String::push_str(&mut s_sub, if(ps >= 8i32) { " (Interoceptive/Social)" } else { " (External)" });
+                    };
+                    draw_text_baseline(ctx, FONT_MONO_BOLD, 8.2f32, tx, pr.y + 27.0f32, String::as_str(&s_sub), rgba(0.78f32, 0.90f32, 0.98f32, 0.92f32));
+                    pop_clip(ctx, sclip);
+                } else {
+                    // Idle Footer: Auto-Translated "EVOLVED REFLEXES" Summary Strip (Top 3 direct S0..S15 -> N0..N8 circuits)
+                    fill_rrect(ctx, pr, 6.0f32, rgba(0.014f32, 0.036f32, 0.072f32, 0.68f32));
+                    stroke_rrect(ctx, pr, 6.0f32, 0.75f32, rgba(0.30f32, 0.80f32, 1.00f32, 0.22f32));
+
+                    draw_text_baseline(ctx, FONT_BOLD, 7.8f32, pr.x + 7.0f32, pr.y + 10.6f32, "EVOLVED REFLEXES", rgba(0.56f32, 0.90f32, 0.98f32, 0.92f32));
+
+                    let mut sum_buf = String::new();
+                    if(has_w) {
+                        push_i32(&mut sum_buf, strong_syns);
+                        String::push_str(&mut sum_buf, if(is_wide) { " strong / 512 INT8 syn" } else { "/512 syn" });
+                    } else {
+                        String::push_str(&mut sum_buf, "512 INT8 syn (live)");
+                    };
+                    let key_w = if(is_wide) { 82.0f32 } else { 42.0f32 };
+                    draw_text_right_baseline(
+                        ctx, FONT_MONO_BOLD, 7.4f32,
+                        pr.x + pr.width - key_w - 8.0f32, pr.y + 10.6f32,
+                        String::as_str(&sum_buf), rgba(0.68f32, 0.86f32, 0.96f32, 0.84f32)
+                    );
+
+                    let kx = pr.x + pr.width - key_w;
+                    circle(ctx, kx + 2.0f32, pr.y + 8.0f32, 2.0f32, rgba(0.20f32, 0.94f32, 1.00f32, 0.95f32));
+                    draw_text_baseline(
+                        ctx, FONT_MONO_BOLD, 7.2f32, kx + 6.0f32, pr.y + 10.4f32,
+                        if(is_wide) { "+Exc" } else { "+" }, rgba(0.74f32, 0.94f32, 1.00f32, 0.86f32)
+                    );
+                    let inh_off = if(is_wide) { 40.0f32 } else { 20.0f32 };
+                    circle(ctx, kx + inh_off + 2.0f32, pr.y + 8.0f32, 2.0f32, rgba(1.00f32, 0.34f32, 0.44f32, 0.95f32));
+                    draw_text_baseline(
+                        ctx, FONT_MONO_BOLD, 7.2f32, kx + inh_off + 6.0f32, pr.y + 10.4f32,
+                        if(is_wide) { "-Inh" } else { "-" }, rgba(1.00f32, 0.72f32, 0.76f32, 0.86f32)
+                    );
+
+                    // Scan all 16 x 9 = 144 direct sensory -> motor circuits and pick top 3 distinct (|w| >= 22)
+                    let mut top_s: [i32; 3] = [-1i32; 3];
+                    let mut top_m: [i32; 3] = [-1i32; 3];
+                    let mut top_raw: [i32; 3] = [0i32; 3];
+                    let mut top_abs: [i32; 3] = [0i32; 3];
+                    let mut rcnt = 0usize;
+
+                    if(has_w) {
+                        for(0usize..9usize) {
+                            m =>
+                                for(0usize..16usize) {
+                                    s =>
+                                        let raw = *Vec::index(&sens_i8, m * 16usize + s);
+                                        let aw = if(raw < 0i32) { 0i32 - raw } else { raw };
+                                        if(aw >= 22i32) {
+                                            let mut pos = 3usize;
+                                            for(0usize..3usize) {
+                                                k =>
+                                                    if(pos == 3usize and { aw > top_abs[k] }) { pos = k; };
+                                            };
+                                            if(pos < 3usize) {
+                                                let mut k = 2usize;
+                                                while({ k > pos }) {
+                                                    top_s[k]   = top_s[k - 1usize];
+                                                    top_m[k]   = top_m[k - 1usize];
+                                                    top_raw[k] = top_raw[k - 1usize];
+                                                    top_abs[k] = top_abs[k - 1usize];
+                                                    k = k - 1usize
+                                                };
+                                                top_s[pos]   = s as i32;
+                                                top_m[pos]   = m as i32;
+                                                top_raw[pos] = raw;
+                                                top_abs[pos] = aw;
+                                                if(rcnt < 3usize) { rcnt = rcnt + 1usize; };
+                                            };
+                                        };
+                                };
+                        };
+                    };
+
+                    if(rcnt > 0usize) {
+                        let pad_x = 6.0f32;
+                        let gap_x = 5.0f32;
+                        let pill_w = (pr.width - pad_x * 2.0f32 - gap_x * ((rcnt - 1usize) as f32)) / (rcnt as f32);
+                        let pill_y = pr.y + 15.0f32;
+                        let pill_h = 15.0f32;
+                        let rsz = if(is_wide) { 8.2f32 } else { 7.5f32 };
+
+                        for(0usize..rcnt) {
+                            k =>
+                                let px_p = pr.x + pad_x + (k as f32) * (pill_w + gap_x);
+                                let rp = Rect::new(px_p, pill_y, pill_w, pill_h);
+                                let excit = top_raw[k] > 0i32;
+                                let rr = if(excit) { 0.18f32 } else { 1.00f32 };
+                                let rg = if(excit) { 0.92f32 } else { 0.34f32 };
+                                let rb = if(excit) { 1.00f32 } else { 0.46f32 };
+
+                                fill_rrect(ctx, rp, 4.0f32, rgba(rr, rg, rb, 0.16f32));
+                                stroke_rrect(ctx, rp, 4.0f32, 0.8f32, rgba(rr, rg, rb, 0.72f32));
+
+                                let mut rlbl = String::from_str(sens_short_name(top_s[k] as usize));
+                                String::push_str(&mut rlbl, "→");
+                                String::push(&mut rlbl, if(excit) { '+' } else { '-' });
+                                String::push_str(&mut rlbl, motor_short_name(top_m[k] as usize));
+                                if(is_wide) {
+                                    String::push_str(&mut rlbl, " (");
+                                    push_signed_f2(&mut rlbl, (top_raw[k] as f32) / 64.0f32);
+                                    String::push(&mut rlbl, ')');
+                                };
+                                let rclip = push_clip(ctx, Rect::new(rp.x + 1.0f32, rp.y + 1.0f32, rp.width - 2.0f32, rp.height - 2.0f32));
+                                let rtcol = if(excit) {
+                                    rgba(0.78f32, 0.98f32, 1.00f32, 0.98f32)
+                                } else {
+                                    rgba(1.00f32, 0.76f32, 0.80f32, 0.98f32)
+                                };
+                                draw_text_centered(ctx, FONT_MONO_BOLD, rsz, rp.x + rp.width * 0.5f32, rp.y + rp.height * 0.5f32, String::as_str(&rlbl), rtcol);
+                                pop_clip(ctx, rclip);
+
+                                if(pt_in(rp, st.mouse_x, st.mouse_y)) {
+                                    let mut rtip = String::from_str("Evolved Reflex #");
+                                    push_i32(&mut rtip, (k + 1usize) as i32);
+                                    String::push_str(&mut rtip, ": S");
+                                    push_i32(&mut rtip, top_s[k]);
+                                    String::push(&mut rtip, ' ');
+                                    String::push_str(&mut rtip, sens_short_name(top_s[k] as usize));
+                                    String::push_str(&mut rtip, " -> ");
+                                    String::push(&mut rtip, if(excit) { '+' } else { '-' });
+                                    String::push(&mut rtip, 'N');
+                                    push_i32(&mut rtip, top_m[k]);
+                                    String::push(&mut rtip, ' ');
+                                    String::push_str(&mut rtip, motor_short_name(top_m[k] as usize));
+                                    String::push_str(&mut rtip, " (INT8=");
+                                    push_signed_i32(&mut rtip, top_raw[k]);
+                                    String::push_str(&mut rtip, " / w=");
+                                    push_signed_f2(&mut rtip, (top_raw[k] as f32) / 64.0f32);
+                                    String::push_str(&mut rtip, ") — Hover/click nodes to probe");
+                                    st.tooltip = rtip;
+                                };
+                        };
+                    } else {
+                        let hint = if(has_w) {
+                            "No strong direct reflexes (|w| >= 22) — hover/click nodes to probe"
+                        } else {
+                            "Hover or click any sensor or neuron to probe synapses & trace"
+                        };
+                        let hw = measure_text(ctx, FONT_ITALIC, 8.1f32, hint);
+                        draw_text_baseline(
+                            ctx, FONT_ITALIC, 8.1f32,
+                            pr.x + max_f32(6.0f32, (pr.width - hw) * 0.5f32), pr.y + 26.2f32,
+                            hint, rgba(0.58f32, 0.78f32, 0.92f32, 0.74f32)
+                        );
+                    };
+                };
+            };
+        };
+    }
+}
+
+// =========================================================================
+// COMPACT 2-COL METER & LIFE-HISTORY / EVOLVABILITY CARD
+// =========================================================================
+
+fn draw_compact_meter(
+    ctx: &mut DrawCtx, x: f32, y: f32, w: f32, lbl_w: f32,
+    label: &str, frac: f32, col: Color
+) {
+    let f = clamp_f32(frac, 0.0f32, 1.0f32);
+    draw_text_baseline(ctx, FONT_SANS, 10.2f32, x, y + 9.2f32, label, rgba(0.78f32, 0.88f32, 0.96f32, 0.92f32));
+
+    let pct_w = 30.0f32;
+    let bx = x + lbl_w;
+    let bw = max_f32(18.0f32, w - lbl_w - pct_w - 4.0f32);
+    fill_rrect(ctx, Rect::new(bx, y + 2.0f32, bw, 7.5f32), 3.75f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.10f32));
+    if(f > 0.01f32) {
+        fill_rrect(ctx, Rect::new(bx, y + 2.0f32, max_f32(4.5f32, bw * f), 7.5f32), 3.75f32, with_alpha(col, 0.92f32));
+    };
+
+    let pct = fmt_pct(f);
+    draw_text_right_baseline(ctx, FONT_MONO, 9.2f32, x + w - 1.0f32, y + 9.0f32, String::as_str(&pct), rgba(0.74f32, 0.86f32, 0.95f32, 0.90f32));
+}
+
+fn mut_gene_rgb(val: f32) -> (f32, f32, f32) {
+    if(val < 0.80f32) {
+        (0.26f32, 0.88f32, 1.00f32)
+    } else if(val <= 1.60f32) {
+        (0.42f32, 0.86f32, 0.82f32)
+    } else if(val <= 2.30f32) {
+        (1.00f32, 0.74f32, 0.26f32)
+    } else {
+        (0.96f32, 0.36f32, 0.92f32)
+    }
+}
+
+fn mut_lbl(i: usize) -> &'static str {
+    if(i == 0usize) { "Glob" }
+    else if(i == 1usize) { "BrnW" }
+    else if(i == 2usize) { "BrnC" }
+    else if(i == 3usize) { "BdyG" }
+    else { "BdyS" }
+}
+
+fn mut_tip_text(i: usize) -> &'static str {
+    if(i == 0usize) { "Global Mutability Gene (0.15x-3.50x): scales overall genome mutation tempo" }
+    else if(i == 1usize) { "Brain Weight Mutability (0.15x-3.00x): synaptic weight drift rate" }
+    else if(i == 2usize) { "Brain Connection Mutability (0.15x-3.00x): synapse rewiring & topology rate" }
+    else if(i == 3usize) { "Body Geometry Mutability (0.15x-3.00x): limb angle, length, radius & trait drift" }
+    else { "Body Structure Mutability (0.15x-3.00x): organ tissue swap, bud & prune rate" }
+}
+
+fn draw_life_history_card(ctx: &mut DrawCtx, st: &mut UiState, x: f32, y: f32, w: f32, h: f32) {
+    let card = Rect::new(x, y, w, h);
+    fill_rrect(ctx, card, 8.0f32, rgba(0.014f32, 0.040f32, 0.082f32, 0.74f32));
+    stroke_rrect(ctx, card, 8.0f32, 0.85f32, rgba(0.34f32, 0.86f32, 0.94f32, 0.26f32));
+
+    let wear      = clamp_f32(st.sel_wear, 0.0f32, 1.0f32);
+    let integrity = 1.0f32 - wear;
+    let cur_mat   = clamp_f32(st.sel_cur_mat, 0.0f32, 1.0f32);
+    let pub_min   = clamp_f32(st.sel_repro_mat_min, 0.35f32, 0.95f32);
+    let longevity = clamp_f32(st.sel_longevity, 0.50f32, 5.00f32);
+    let is_mature = cur_mat >= pub_min;
+
+    let px = x + 8.0f32;
+    let pw = w - 16.0f32;
+    let tight = w < 276.0f32;
+
+    // ---- Row 1: Title + Repair/Longevity & Puberty Chips ----
+    draw_text_baseline(
+        ctx, FONT_BOLD, if(tight) { 8.3f32 } else { 8.8f32 },
+        px, y + 12.0f32,
+        if(tight) { "LIFE & EVOLVABILITY" } else { "LIFE-HISTORY & EVOLVABILITY" },
+        rgba(0.56f32, 0.92f32, 0.96f32, 0.96f32)
+    );
+
+    let mut pub_txt = String::from_str(if(tight) { "Pub " } else { "Puberty " });
+    push_pct_int(&mut pub_txt, pub_min);
+    let mut rep_txt = String::from_str(if(tight) { "Rep " } else { "Repair " });
+    push_f2(&mut rep_txt, longevity);
+    String::push(&mut rep_txt, 'x');
+
+    let csz = if(tight) { 7.6f32 } else { 8.0f32 };
+    let pub_tw = measure_text(ctx, FONT_MONO_BOLD, csz, String::as_str(&pub_txt));
+    let rep_tw = measure_text(ctx, FONT_MONO_BOLD, csz, String::as_str(&rep_txt));
+
+    let chip_h = 13.0f32;
+    let chip_y = y + 3.0f32;
+    let pub_w  = pub_tw + 8.0f32;
+    let rep_w  = rep_tw + 8.0f32;
+    let r_pub = Rect::new(x + w - 7.0f32 - pub_w, chip_y, pub_w, chip_h);
+    let r_rep = Rect::new(r_pub.x - 4.0f32 - rep_w, chip_y, rep_w, chip_h);
+
+    let rep_t = clamp_f32((longevity - 1.10f32) / (4.50f32 - 1.10f32), 0.0f32, 1.0f32);
+    let rr = 0.28f32 + rep_t * 0.14f32;
+    let rg = 0.84f32 + rep_t * 0.14f32;
+    let rb = 0.94f32 - rep_t * 0.24f32;
+    fill_rrect(ctx, r_rep, 3.8f32, rgba(rr, rg, rb, 0.16f32));
+    stroke_rrect(ctx, r_rep, 3.8f32, 0.75f32, rgba(rr, rg, rb, 0.65f32));
+    draw_text_centered(ctx, FONT_MONO_BOLD, csz, r_rep.x + r_rep.width * 0.5f32, r_rep.y + r_rep.height * 0.5f32, String::as_str(&rep_txt), rgba(rr, rg, rb, 0.98f32));
+
+    let pr_r = if(is_mature) { 0.30f32 } else { 1.00f32 };
+    let pr_g = if(is_mature) { 0.96f32 } else { 0.78f32 };
+    let pr_b = if(is_mature) { 0.62f32 } else { 0.28f32 };
+    fill_rrect(ctx, r_pub, 3.8f32, rgba(pr_r, pr_g, pr_b, 0.16f32));
+    stroke_rrect(ctx, r_pub, 3.8f32, 0.75f32, rgba(pr_r, pr_g, pr_b, 0.68f32));
+    draw_text_centered(ctx, FONT_MONO_BOLD, csz, r_pub.x + r_pub.width * 0.5f32, r_pub.y + r_pub.height * 0.5f32, String::as_str(&pub_txt), rgba(pr_r, pr_g, pr_b, 0.98f32));
+
+    if(pt_in(r_rep, st.mouse_x, st.mouse_y)) {
+        let mut tip = String::from_str("Repair / Longevity Gene: ");
+        push_f2(&mut tip, longevity);
+        String::push_str(&mut tip, "x (1.1x-4.5x) — slows age entropy & boosts N5 Heal efficiency");
+        st.tooltip = tip;
+    };
+    if(pt_in(r_pub, st.mouse_x, st.mouse_y)) {
+        let mut tip = String::from_str("Genetic Puberty Gate: ");
+        push_pct_int(&mut tip, pub_min);
+        String::push_str(&mut tip, " Maturity required for N4 Repro (");
+        String::push_str(&mut tip, if(is_mature) { "CROSSED - Mature)" } else { "Juvenile)" });
+        st.tooltip = tip;
+    };
+
+    // ---- Row 2: Integrity Bar (1 - wear: emerald >70% -> amber 35..70% -> crimson <35%) + HEALING badge ----
+    let row_h = if(h < 78.0f32) { 13.5f32 } else { 15.0f32 };
+    let ry1 = y + 18.5f32;
+    let icol = if(integrity > 0.70f32) {
+        rgb(0.22f32, 0.94f32, 0.56f32)
+    } else if(integrity >= 0.35f32) {
+        rgb(1.00f32, 0.76f32, 0.24f32)
+    } else {
+        rgb(1.00f32, 0.34f32, 0.38f32)
+    };
+
+    let lbl_w = if(tight) { 48.0f32 } else { 54.0f32 };
+    if(st.sel_is_healing != 0i32) {
+        let heal_pulse = 0.5f32 + 0.5f32 * sin_f32(st.anim_time_s * 5.2f32);
+        let badge_x = px + (if(tight) { 44.0f32 } else { 45.0f32 });
+        let badge_w = 38.0f32;
+        let badge_h = 10.5f32;
+        let badge_y = ry1 + 0.5f32;
+        let int_lbl_w = (badge_x - px) + badge_w + 5.0f32;
+        draw_compact_meter(ctx, px, ry1, pw, int_lbl_w, "Integrity", integrity, icol);
+
+        // Soft glowing cyan HEALING pill directly beside Integrity label
+        fill_rrect(
+            ctx, Rect::new(badge_x - 1.0f32, badge_y - 1.0f32, badge_w + 2.0f32, badge_h + 2.0f32),
+            4.0f32, rgba(0.16f32, 0.94f32, 1.00f32, 0.12f32 + heal_pulse * 0.12f32)
+        );
+        let br = Rect::new(badge_x, badge_y, badge_w, badge_h);
+        fill_rrect(ctx, br, 3.2f32, rgba(0.14f32, 0.92f32, 1.00f32, 0.22f32 + heal_pulse * 0.10f32));
+        stroke_rrect(ctx, br, 3.2f32, 0.8f32, rgba(0.32f32, 0.98f32, 1.00f32, 0.72f32 + heal_pulse * 0.24f32));
+        draw_text_centered(ctx, FONT_MONO_BOLD, 6.8f32, br.x + br.width * 0.5f32, br.y + br.height * 0.5f32, "HEALING", rgba(0.76f32, 1.00f32, 1.00f32, 0.98f32));
+    } else {
+        draw_compact_meter(ctx, px, ry1, pw, lbl_w, "Integrity", integrity, icol);
+    };
+
+    let r_int = Rect::new(px, ry1, pw, row_h);
+    if(pt_in(r_int, st.mouse_x, st.mouse_y)) {
+        let mut tip = String::from_str("Somatic Integrity: ");
+        push_pct_int(&mut tip, integrity);
+        if(st.sel_is_healing != 0i32) {
+            String::push_str(&mut tip, " (ACTIVE N5 HEAL REPAIRING, Wear ");
+            push_pct_int(&mut tip, wear);
+            String::push_str(&mut tip, ") — spending energy to restore body");
+        } else {
+            String::push_str(&mut tip, " (Wear ");
+            push_pct_int(&mut tip, wear);
+            String::push_str(&mut tip, ") — bites, exertion & entropy add wear; N5 Heal repairs");
+        };
+        st.tooltip = tip;
+    };
+
+    // ---- Row 3: Growth / Maturity Bar with Golden Puberty Gate Tick & Caret ----
+    let ry2 = ry1 + row_h;
+    let mcol = if(is_mature) { rgb(0.34f32, 0.94f32, 0.68f32) } else { rgb(0.36f32, 0.82f32, 1.00f32) };
+    draw_compact_meter(ctx, px, ry2, pw, lbl_w, "Maturity", cur_mat, mcol);
+
+    let pct_w = 30.0f32;
+    let bx = px + lbl_w;
+    let bw = max_f32(18.0f32, pw - lbl_w - pct_w - 4.0f32);
+    let tick_x = bx + bw * pub_min;
+    let bar_top = ry2 + 2.0f32;
+    let bar_bot = bar_top + 7.5f32;
+    line(ctx, tick_x, bar_top - 1.8f32, tick_x, bar_bot + 1.8f32, 1.7f32, rgba(1.00f32, 0.86f32, 0.30f32, 0.98f32));
+
+    let mut caret: Vec<Vec2> = Vec::with_capacity(3usize);
+    Vec::push(&mut caret, Vec2::new(tick_x, bar_top - 0.8f32));
+    Vec::push(&mut caret, Vec2::new(tick_x - 2.6f32, bar_top - 3.6f32));
+    Vec::push(&mut caret, Vec2::new(tick_x + 2.6f32, bar_top - 3.6f32));
+    poly_fill(ctx, &caret, rgba(1.00f32, 0.88f32, 0.34f32, 0.98f32));
+
+    let r_mat = Rect::new(px, ry2, pw, row_h);
+    if(pt_in(r_mat, st.mouse_x, st.mouse_y)) {
+        let mut tip = String::from_str("Growth Maturity: ");
+        push_pct_int(&mut tip, cur_mat);
+        String::push_str(&mut tip, " (25%->100% via N6 Grow) | Puberty Gate: ");
+        push_pct_int(&mut tip, pub_min);
+        String::push_str(&mut tip, if(is_mature) { " (Mature - Can Lay Eggs)" } else { " (Juvenile - Growing)" });
+        st.tooltip = tip;
+    };
+
+    // ---- Row 4: 5-Mini-Bar Evolvability / Mutability Strip ----
+    let sy = ry2 + row_h + 2.0f32;
+    let sh = max_f32(18.0f32, (y + h - 5.0f32) - sy);
+    let mut_vals: [f32; 5] = [st.sel_mut_global, st.sel_mut_bw, st.sel_mut_bc, st.sel_mut_bg, st.sel_mut_bs];
+    let mut_max: [f32; 5]  = [3.50f32, 3.00f32, 3.00f32, 3.00f32, 3.00f32];
+
+    let gap = 5.0f32;
+    let col_w = (pw - gap * 4.0f32) / 5.0f32;
+    let msz = if(tight) { 7.0f32 } else { 7.6f32 };
+    for(0usize..5usize) {
+        i =>
+            let cx0 = px + (i as f32) * (col_w + gap);
+            let mv = clamp_f32(mut_vals[i], 0.15f32, mut_max[i]);
+            let norm = (mv - 0.15f32) / (mut_max[i] - 0.15f32);
+            let ref1 = (1.00f32 - 0.15f32) / (mut_max[i] - 0.15f32);
+            let (cr_r, cr_g, cr_b) = mut_gene_rgb(mv);
+
+            draw_text_baseline(ctx, FONT_MONO_BOLD, msz, cx0, sy + 8.5f32, mut_lbl(i), rgba(0.68f32, 0.84f32, 0.94f32, 0.84f32));
+
+            let mut vbuf = fmt_f1(mv);
+            String::push(&mut vbuf, 'x');
+            draw_text_right_baseline(ctx, FONT_MONO_BOLD, msz, cx0 + col_w, sy + 8.5f32, String::as_str(&vbuf), rgba(cr_r, cr_g, cr_b, 0.98f32));
+
+            let mb_y = sy + min_f32(sh - 5.5f32, 12.0f32);
+            let mb_h = 5.0f32;
+            fill_rrect(ctx, Rect::new(cx0, mb_y, col_w, mb_h), 2.5f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.10f32));
+            fill_rrect(ctx, Rect::new(cx0, mb_y, max_f32(3.5f32, col_w * norm), mb_h), 2.5f32, rgba(cr_r, cr_g, cr_b, 0.92f32));
+
+            let x1 = cx0 + col_w * ref1;
+            line(ctx, x1, mb_y - 0.8f32, x1, mb_y + mb_h + 0.8f32, 0.85f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.45f32));
+
+            let mr = Rect::new(cx0, sy, col_w, sh);
+            if(pt_in(mr, st.mouse_x, st.mouse_y)) {
+                let mut tip = String::from_str(mut_tip_text(i));
+                String::push_str(&mut tip, " | Value: ");
+                push_f2(&mut tip, mv);
+                String::push(&mut tip, 'x');
+                st.tooltip = tip;
+            };
+    };
+}
+
+// =========================================================================
+// INSPECTOR 2.0 CARD RENDERER
+// =========================================================================
+
+fn draw_btn_if_valid(
+    ctx: &mut DrawCtx, st: &mut UiState, r: Rect, label: &str,
+    active: Bool, accent: Color, font_sz: f32, tooltip: &str
+) {
+    if(r.width > 1.0f32 and { r.height > 1.0f32 }) {
+        let hov = pt_in(r, st.mouse_x, st.mouse_y);
+        draw_pill_btn_sized(ctx, r, label, active, hov, accent, font_sz);
+        set_tooltip_if_hovered(st, r, tooltip);
+    };
+}
+
+fn draw_ctrl_if_valid(ctx: &mut DrawCtx, st: &mut UiState, r: Rect, kind: i32, tooltip: &str) {
+    if(r.width > 1.0f32 and { r.height > 1.0f32 }) {
+        let hov = pt_in(r, st.mouse_x, st.mouse_y);
+        draw_pane_ctrl_btn(ctx, r, kind, hov);
+        set_tooltip_if_hovered(st, r, tooltip);
+    };
+}
+
+fn tissue_short_lbl(t: usize) -> &'static str {
+    if(t == 0usize) { "Mus" }
+    else if(t == 1usize) { "Dig" }
+    else if(t == 2usize) { "Arm" }
+    else if(t == 3usize) { "Sen" }
+    else if(t == 4usize) { "Sto" }
+    else if(t == 5usize) { "Ven" }
+    else { "Brd" }
+}
+
+fn tissue_legend_rgb(t: usize) -> (f32, f32, f32) {
+    if(t == 0usize) { (0.34f32, 0.88f32, 0.98f32) }
+    else if(t == 1usize) { (0.36f32, 0.92f32, 0.56f32) }
+    else if(t == 2usize) { (0.78f32, 0.86f32, 0.96f32) }
+    else if(t == 3usize) { (0.44f32, 0.94f32, 1.00f32) }
+    else if(t == 4usize) { (0.98f32, 0.78f32, 0.28f32) }
+    else if(t == 5usize) { (0.82f32, 0.36f32, 1.00f32) }
+    else { (0.98f32, 0.56f32, 0.74f32) }
+}
+
+pub fn draw_inspector_card(ctx: &mut DrawCtx, st: &mut UiState, tw: &TreeWorld) {
+    ensure_probe_buf(&mut st.sel_brain);
+    *Vec::index_mut(&mut st.sel_brain, PROBE_VALID) = 0.0f32;
+
+    if(st.has_selected == 0i32) {
+        *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_N) = -1.0f32;
+        *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_S) = -1.0f32;
+    } else {
+        reset_brain_probe_if_switched(st);
+
+        let clade = if(st.sel_lineage > 0i32) { find_clade_by_id(tw, st.sel_lineage) } else { None };
+        let (has_sci, sci_name, clade_r, clade_g, clade_b) = match(clade) {
+            Some(c) =>
+                let has_n = String::len(&c.sci_name) > 0usize;
+                (has_n, c.sci_name, c.cur_r, c.cur_g, c.cur_b),
+            None => (false, String::new(), 0.0f32, 0.0f32, 0.0f32)
+        };
+
+        let ins_card      = st.layout.inspect_card;
+        let btn_follow    = st.layout.btn_follow;
+        let btn_autochild = st.layout.btn_autochild;
+        let btn_ins_min   = st.layout.btn_ins_min;
+        let btn_ins_max   = st.layout.btn_ins_max;
+        let btn_close_ins = st.layout.btn_close_ins;
+        let btn_ins_tree  = st.layout.btn_ins_tree;
+        let btn_ins_zoo   = st.layout.btn_ins_zoo;
+        let btn_ins_clone = st.layout.btn_ins_clone;
+        let btn_ins_mut   = st.layout.btn_ins_mut;
+        let btn_ins_feed  = st.layout.btn_ins_feed;
+        let btn_ins_kill  = st.layout.btn_ins_kill;
+
+        // ---- Collapsed 1-line glass pill mode ----
+        if(st.min_inspect != 0i32) {
+            let mut nm = String::new();
+            if(has_sci) {
+                String::push_str(&mut nm, String::as_str(&sci_name));
+            } else {
+                String::push_str(&mut nm, "Swimmer #");
+                push_i32(&mut nm, st.sel_global_id);
+            };
+
+            let mut pill = String::new();
+            let accent = if(st.sel_alive == 0i32) {
+                String::push_str(&mut pill, String::as_str(&nm));
+                String::push_str(&mut pill, " · Dissolved");
+                rgb(0.72f32, 0.82f32, 0.92f32)
+            } else if(st.sel_alive < 0i32) {
+                String::push_str(&mut pill, "Corpse #");
+                push_i32(&mut pill, st.sel_global_id);
+                String::push_str(&mut pill, " · ");
+                push_pct_int(&mut pill, st.sel_energy_frac);
+                String::push_str(&mut pill, " Bio");
+                rgb(0.90f32, 0.86f32, 0.70f32)
+            } else if(st.sel_age_s < 0.0f32) {
+                String::push_str(&mut pill, "Egg · ");
+                String::push_str(&mut pill, String::as_str(&nm));
+                String::push_str(&mut pill, " · ");
+                push_f1(&mut pill, 0.0f32 - st.sel_age_s);
+                String::push(&mut pill, 's');
+                rgb(0.98f32, 0.64f32, 0.78f32)
+            } else {
+                String::push_str(&mut pill, String::as_str(&nm));
+                String::push_str(&mut pill, " · G");
+                push_i32(&mut pill, st.sel_gen);
+                String::push_str(&mut pill, " · ");
+                push_pct_int(&mut pill, st.sel_energy_frac);
+                String::push_str(&mut pill, " E");
+                rgb(0.42f32, 0.94f32, 1.00f32)
+            };
+
+            let hov = pt_in(ins_card, st.mouse_x, st.mouse_y);
+            draw_min_pill(ctx, ins_card, String::as_str(&pill), accent, hov);
+            set_tooltip_if_hovered(st, ins_card, "Click to expand Creature Inspector");
+        } else {
+            // ---- Full / Expanded Obsidian-Glass Card ----
+            draw_glass_panel_alpha(ctx, ins_card, 12.0f32, 0.84f32, glass_border_default());
+
+            let x = ins_card.x + 14.0f32;
+            let y = ins_card.y + 12.0f32;
+            let w = ins_card.width - 28.0f32;
+
+            let hdr_btns: [Rect; 5] = [btn_follow, btn_autochild, btn_ins_min, btn_ins_max, btn_close_ins];
+            let mut row1_right = x + w;
+            let mut hdr_bottom = y + 20.0f32;
+            for(0usize..5usize) {
+                i =>
+                    let b = hdr_btns[i];
+                    if(b.width > 1.0f32 and { b.height > 1.0f32 }) {
+                        if(b.y < y + 20.0f32 and { b.x - 6.0f32 < row1_right }) {
+                            row1_right = b.x - 6.0f32;
+                        };
+                        if(b.y < y + 48.0f32 and { b.y + b.height > hdr_bottom }) {
+                            hdr_bottom = b.y + b.height;
+                        };
+                    };
+            };
+
+            // Header Title: Species Binomial sci_name (or SWIMMER #ID)
+            let mut hdr = String::new();
+            if(has_sci) {
+                String::push_str(&mut hdr, String::as_str(&sci_name));
+            } else {
+                String::push_str(&mut hdr, "SWIMMER #");
+                push_i32(&mut hdr, st.sel_global_id);
+            };
+            let hclip = push_clip(ctx, Rect::new(x - 2.0f32, y - 4.0f32, max_f32(36.0f32, row1_right - x + 2.0f32), 24.0f32));
+            draw_text_baseline(
+                ctx, if(has_sci) { FONT_ITALIC } else { FONT_BOLD }, 13.0f32,
+                x, y + 13.0f32, String::as_str(&hdr), rgba(0.38f32, 0.92f32, 1.00f32, 0.98f32)
+            );
+            pop_clip(ctx, hclip);
+
+            // Header buttons: Child, Follow, Minimize (-), Expand/Restore (⤢/⤡), Close (×)
+            let follow_lbl = if(btn_follow.width > 1.0f32 and { btn_follow.width < 68.0f32 }) {
+                if(st.follow_cam != 0i32) { "Follow*" } else { "Follow" }
+            } else {
+                if(st.follow_cam != 0i32) { "Following" } else { "Follow [F]" }
+            };
+            let child_lbl = if(btn_autochild.width > 1.0f32 and { btn_autochild.width < 60.0f32 }) {
+                if(st.auto_follow_child != 0i32) { "Child*" } else { "Child" }
+            } else {
+                "AutoChild"
+            };
+            draw_btn_if_valid(
+                ctx, st, btn_follow, follow_lbl, st.follow_cam != 0i32,
+                rgb(0.24f32, 0.92f32, 0.62f32), 9.8f32,
+                "Lock smooth Follow-Cam on this swimmer [F]"
+            );
+            draw_btn_if_valid(
+                ctx, st, btn_autochild, child_lbl, st.auto_follow_child != 0i32,
+                rgb(0.34f32, 0.84f32, 1.00f32), 9.5f32,
+                "Auto-follow offspring on death"
+            );
+            draw_ctrl_if_valid(ctx, st, btn_ins_min, 0i32, "Collapse Inspector to 1-line pill");
+            let is_exp = st.max_pane == 2i32;
+            draw_ctrl_if_valid(
+                ctx, st, btn_ins_max, if(is_exp) { 2i32 } else { 1i32 },
+                if(is_exp) { "Restore Inspector size" } else { "Expand Inspector pane" }
+            );
+            draw_ctrl_if_valid(ctx, st, btn_close_ins, 3i32, "Close Inspector [Esc]");
+
+            // ---- Dissolved / vanished creature state ----
+            if(st.sel_alive == 0i32) {
+                let mut sy = hdr_bottom + 14.0f32;
+                if(st.sel_uid != 0u32) {
+                    let mut ubuf = String::from_str("UID #");
+                    push_u32(&mut ubuf, st.sel_uid);
+                    String::push_str(&mut ubuf, " · Clade #");
+                    push_i32(&mut ubuf, st.sel_lineage);
+                    draw_text_baseline(ctx, FONT_MONO, 10.0f32, x, sy, String::as_str(&ubuf), rgba(0.64f32, 0.82f32, 0.94f32, 0.85f32));
+                    sy = sy + 22.0f32;
+                };
+                draw_text_baseline(ctx, FONT_ITALIC, 12.0f32, x, sy, "Dissolved into algae or migrated.", rgba(0.72f32, 0.82f32, 0.92f32, 0.88f32));
+                draw_text_baseline(
+                    ctx, FONT_ITALIC, 12.0f32, x, sy + 20.0f32,
+                    if(st.auto_follow_child != 0i32) { "AutoChild active: watching for offspring..." } else { "Click any swimmer or corpse to inspect." },
+                    rgba(0.72f32, 0.82f32, 0.92f32, 0.88f32)
+                );
+                if(st.sel_lineage > 0i32) {
+                    draw_btn_if_valid(
+                        ctx, st, btn_ins_tree, "Tree [Y]", false,
+                        rgb(0.34f32, 0.88f32, 1.00f32), 10.0f32,
+                        "Open Tree of Life on this species [Y]"
+                    );
+                };
+            } else if(st.sel_alive < 0i32) {
+                // ---- Drifting corpse state ----
+                let sy = hdr_bottom + 8.0f32;
+                let cr = Rect::new(x, sy, 122.0f32, 20.0f32);
+                fill_rrect(ctx, cr, 6.0f32, rgba(0.80f32, 0.76f32, 0.62f32, 0.24f32));
+                stroke_rrect(ctx, cr, 6.0f32, 1.0f32, rgba(0.82f32, 0.78f32, 0.64f32, 0.82f32));
+                draw_text_baseline(ctx, FONT_BOLD, 10.2f32, x + 10.0f32, sy + 14.0f32, "DRIFTING CORPSE", rgba(0.92f32, 0.88f32, 0.74f32, 1.00f32));
+
+                if(st.sel_uid != 0u32) {
+                    let mut ubuf = String::from_str("UID #");
+                    push_u32(&mut ubuf, st.sel_uid);
+                    draw_text_baseline(ctx, FONT_MONO, 9.8f32, x + 130.0f32, sy + 14.0f32, String::as_str(&ubuf), rgba(0.72f32, 0.82f32, 0.90f32, 0.84f32));
+                };
+
+                let mut my = sy + 30.0f32;
+                draw_labeled_meter(ctx, x, my, w, "Biomass", st.sel_energy_frac, rgb(0.84f32, 0.78f32, 0.60f32));
+                my = my + 24.0f32;
+                draw_text_baseline(ctx, FONT_SANS, 11.2f32, x, my + 12.0f32, "Edible by scavengers with jaw-snap.", rgba(0.74f32, 0.88f32, 0.82f32, 0.92f32));
+                draw_text_baseline(ctx, FONT_SANS, 11.2f32, x, my + 30.0f32, "Slowly decaying into detritus -> algae.", rgba(0.74f32, 0.88f32, 0.82f32, 0.92f32));
+                if(st.sel_lineage > 0i32) {
+                    draw_btn_if_valid(
+                        ctx, st, btn_ins_tree, "Tree [Y]", false,
+                        rgb(0.34f32, 0.88f32, 1.00f32), 10.0f32,
+                        "Open Tree of Life on this species [Y]"
+                    );
+                };
+            } else {
+                // ---- Living Creature Sub-Header: Incubating Egg OR Trophic Badge + UID / Gen / Age ----
+                let is_egg = st.sel_age_s < 0.0f32;
+                let (gname, gr, gg, gb) = if(st.sel_diet < 0.35f32) {
+                    ("PLANT-LEAN", 0.24f32, 0.94f32, 0.56f32)
+                } else if(st.sel_diet > 0.65f32) {
+                    ("MEAT-LEAN", 1.00f32, 0.36f32, 0.38f32)
+                } else {
+                    ("OMNIVORE", 1.00f32, 0.78f32, 0.24f32)
+                };
+
+                let row2_y = y + 23.0f32;
+                let mut row2_right = x + w;
+                for(0usize..5usize) {
+                    i =>
+                        let b = hdr_btns[i];
+                        if(b.width > 1.0f32 and { b.height > 1.0f32 } and { b.y >= y + 18.0f32 } and { b.y < y + 48.0f32 }) {
+                            if(b.x - 6.0f32 < row2_right) { row2_right = b.x - 6.0f32; };
+                        };
+                };
+
+                if(is_egg) {
+                    let pill_w = 104.0f32;
+                    let pr = Rect::new(x, row2_y, pill_w, 18.0f32);
+                    fill_rrect(ctx, pr, 5.5f32, rgba(0.98f32, 0.56f32, 0.74f32, 0.24f32));
+                    stroke_rrect(ctx, pr, 5.5f32, 0.95f32, rgba(0.98f32, 0.56f32, 0.74f32, 0.88f32));
+                    draw_text_centered(ctx, FONT_BOLD, 9.2f32, pr.x + pr.width * 0.5f32, pr.y + pr.height * 0.5f32, "INCUBATING EGG", rgba(1.00f32, 0.72f32, 0.84f32, 1.00f32));
+
+                    let mut hbuf = String::from_str("Hatches in ");
+                    push_f1(&mut hbuf, 0.0f32 - st.sel_age_s);
+                    String::push_str(&mut hbuf, "s · G");
+                    push_i32(&mut hbuf, st.sel_gen);
+                    let r2clip = push_clip(ctx, Rect::new(x + pill_w + 4.0f32, row2_y - 2.0f32, max_f32(24.0f32, row2_right - (x + pill_w + 4.0f32)), 22.0f32));
+                    draw_text_baseline(ctx, FONT_MONO_BOLD, 9.4f32, x + pill_w + 6.0f32, row2_y + 12.5f32, String::as_str(&hbuf), rgba(1.00f32, 0.82f32, 0.90f32, 0.96f32));
+                    pop_clip(ctx, r2clip);
+                } else {
+                    let pr = Rect::new(x, row2_y, 76.0f32, 18.0f32);
+                    fill_rrect(ctx, pr, 5.5f32, rgba(gr, gg, gb, 0.24f32));
+                    stroke_rrect(ctx, pr, 5.5f32, 0.9f32, rgba(gr, gg, gb, 0.82f32));
+                    draw_text_centered(ctx, FONT_BOLD, 9.4f32, pr.x + pr.width * 0.5f32, pr.y + pr.height * 0.5f32, gname, rgba(gr, gg, gb, 1.00f32));
+
+                    let mut sub = String::new();
+                    if(st.sel_uid != 0u32) {
+                        String::push_str(&mut sub, "UID #");
+                        push_u32(&mut sub, st.sel_uid);
+                        String::push_str(&mut sub, " · G");
+                        push_i32(&mut sub, st.sel_gen);
+                        String::push_str(&mut sub, " · ");
+                        push_i32(&mut sub, st.sel_age_s as i32);
+                        String::push(&mut sub, 's');
+                    } else {
+                        String::push(&mut sub, '#');
+                        push_i32(&mut sub, st.sel_global_id);
+                        String::push_str(&mut sub, " · G");
+                        push_i32(&mut sub, st.sel_gen);
+                        String::push_str(&mut sub, " · C");
+                        push_i32(&mut sub, st.sel_lineage);
+                        String::push_str(&mut sub, " · ");
+                        push_i32(&mut sub, st.sel_age_s as i32);
+                        String::push(&mut sub, 's');
+                    };
+                    let r2clip = push_clip(ctx, Rect::new(x + 80.0f32, row2_y - 2.0f32, max_f32(24.0f32, row2_right - (x + 80.0f32)), 22.0f32));
+                    draw_text_baseline(ctx, FONT_MONO, 9.6f32, x + 82.0f32, row2_y + 12.5f32, String::as_str(&sub), rgba(0.76f32, 0.88f32, 0.96f32, 0.90f32));
+                    pop_clip(ctx, r2clip);
+                };
+
+                let mut my = max_f32(row2_y + 23.0f32, hdr_bottom + 6.0f32);
+
+                // ---- Modular Anatomy Box (Animated Blueprint + 7-Tissue Breakdown) ----
+                let anat_h = if(is_exp and { ins_card.height > 620.0f32 }) { 78.0f32 } else { 64.0f32 };
+                let anat_r = Rect::new(x, my, w, anat_h);
+                fill_rrect(ctx, anat_r, 8.0f32, rgba(0.015f32, 0.040f32, 0.080f32, 0.68f32));
+                stroke_rrect(
+                    ctx, anat_r, 8.0f32, 0.8f32,
+                    if(is_egg) { rgba(0.98f32, 0.56f32, 0.74f32, 0.42f32) } else { rgba(0.32f32, 0.80f32, 1.00f32, 0.24f32) }
+                );
+
+                let (sr, sg, sb) = if(clade_r + clade_g + clade_b > 0.08f32) {
+                    (clade_r, clade_g, clade_b)
+                } else {
+                    (gr, gg, gb)
+                };
+                let bp_scale = if(anat_h > 70.0f32) { 60.0f32 } else { 50.0f32 };
+                if(is_egg) {
+                    let epulse = 0.5f32 + 0.5f32 * sin_f32(st.anim_time_s * 4.5f32);
+                    let erad = bp_scale * 0.50f32 + epulse * 1.8f32;
+                    circle(ctx, x + 48.0f32, my + anat_h * 0.5f32, erad, rgba(0.98f32, 0.56f32, 0.74f32, 0.14f32 + epulse * 0.08f32));
+                    ring(ctx, x + 48.0f32, my + anat_h * 0.5f32, erad, 1.2f32, rgba(0.98f32, 0.62f32, 0.78f32, 0.62f32 + epulse * 0.22f32));
+                };
+                let bp_box_r = (if(is_egg) { bp_scale * 0.78f32 } else { bp_scale }) * 0.5f32;
+                let bp_col = rgba(sr, sg, sb, if(is_egg) { 0.90f32 } else { 0.98f32 });
+                let bp_t = if(is_egg) { st.anim_time_s * 0.48f32 } else { st.anim_time_s * 1.10f32 };
+                draw_modular_body_animated(ctx, &st.sel_body, x + 48.0f32, my + anat_h * 0.5f32, bp_box_r, bp_col, st.sel_diet, bp_t);
+
+                let ba = analyze_body(&st.sel_body);
+                let mut bsum = String::from_str(if(is_egg) { "EMBRYO ANATOMY (" } else { "MODULAR ANATOMY (" });
+                push_i32(&mut bsum, ba.segs);
+                String::push_str(&mut bsum, " segs)");
+                draw_text_baseline(
+                    ctx, FONT_BOLD, 9.8f32, x + 98.0f32, my + 16.0f32,
+                    String::as_str(&bsum),
+                    if(is_egg) { rgba(1.00f32, 0.74f32, 0.86f32, 0.96f32) } else { rgba(0.74f32, 0.92f32, 1.00f32, 0.95f32) }
+                );
+
+                let col_step = (w - 100.0f32) * 0.25f32;
+                let row_gap = if(anat_h > 70.0f32) { 20.0f32 } else { 17.0f32 };
+                for(0usize..TREE_TISSUE_COUNT) {
+                    t =>
+                        let cnt = if(t < Vec::len(&ba.tissues)) { *Vec::index(&ba.tissues, t) } else { 0i32 };
+                        let tx = x + 98.0f32 + ((t % 4usize) as f32) * col_step;
+                        let ty = my + 34.0f32 + ((t / 4usize) as f32) * row_gap;
+                        let (tr, tg, tb) = tissue_legend_rgb(t);
+                        let mut tbuf = String::from_str(tissue_short_lbl(t));
+                        String::push(&mut tbuf, ':');
+                        push_i32(&mut tbuf, cnt);
+                        draw_text_baseline(
+                            ctx, FONT_MONO_BOLD, 9.0f32, tx, ty, String::as_str(&tbuf),
+                            rgba(tr, tg, tb, if(cnt > 0i32) { 0.96f32 } else { 0.34f32 })
+                        );
+                };
+                my = my + anat_h + 7.0f32;
+
+                // ---- Compact Physiology Grid + 4-Column Ledger + Life-History & Evolvability ----
+                let el = compute_energy_ledger(st);
+                let side_by_side = is_exp and { w >= 460.0f32 } and { st.sel_has_life != 0i32 };
+                let phys_x = x;
+                let phys_w = if(side_by_side) { (w - 10.0f32) * 0.5f32 } else { w };
+                let mut py = my;
+                let bar_step = 13.8f32;
+                let c_gap = 8.0f32;
+                let cw2 = (phys_w - c_gap) * 0.5f32;
+                let clbl = if(side_by_side) { 36.0f32 } else { 40.0f32 };
+
+                draw_compact_meter(ctx, phys_x, py, phys_w, clbl, "Energy", st.sel_energy_frac, rgb(0.26f32, 0.88f32, 1.00f32));
+                py = py + bar_step;
+                draw_compact_meter(ctx, phys_x, py, cw2, clbl, "PlantG", st.sel_plant_gut, rgb(0.24f32, 0.94f32, 0.56f32));
+                draw_compact_meter(ctx, phys_x + cw2 + c_gap, py, cw2, clbl, "MeatG", st.sel_meat_gut, rgb(1.00f32, 0.36f32, 0.38f32));
+                py = py + bar_step;
+                draw_compact_meter(ctx, phys_x, py, cw2, clbl, "Diet", st.sel_diet, rgb(1.00f32, 0.78f32, 0.24f32));
+                draw_compact_meter(ctx, phys_x + cw2 + c_gap, py, cw2, clbl, "Armor", st.sel_arm, rgb(0.74f32, 0.86f32, 0.98f32));
+                py = py + bar_step;
+                draw_compact_meter(ctx, phys_x, py, cw2, clbl, "Jaws", st.sel_jaw, rgb(1.00f32, 0.38f32, 0.42f32));
+                draw_compact_meter(ctx, phys_x + cw2 + c_gap, py, cw2, clbl, "Toxin", st.sel_tox, rgb(0.76f32, 0.44f32, 1.00f32));
+                py = py + bar_step + 3.0f32;
+
+                // 4-Column Energy & Digestion Ledger Strip
+                let ledger_h = 20.0f32;
+                let ledger_r = Rect::new(phys_x, py, phys_w, ledger_h);
+                fill_rrect(ctx, ledger_r, 6.0f32, rgba(0.015f32, 0.045f32, 0.090f32, 0.72f32));
+                stroke_rrect(ctx, ledger_r, 6.0f32, 0.75f32, rgba(0.36f32, 0.82f32, 1.00f32, 0.22f32));
+
+                let gut_total = st.sel_plant_gut + st.sel_meat_gut;
+                let chk = clamp_f32(st.sel_chunk_sz, 0.0f32, 1.0f32);
+                let chk_cls = if(chk < 0.33f32) { "Fine" } else if(chk < 0.67f32) { "Med" } else { "Coarse" };
+
+                let lc_w = phys_w * 0.25f32;
+                let lsz = if(side_by_side) { 7.8f32 } else { 8.4f32 };
+
+                let mut l1 = String::from_str("MaxE ");
+                push_f2(&mut l1, el.max_e);
+                draw_text_baseline(ctx, FONT_MONO_BOLD, lsz, phys_x + 5.0f32, py + 13.3f32, String::as_str(&l1), rgba(0.98f32, 0.80f32, 0.32f32, if(el.stor_cap > 0.01f32) { 0.98f32 } else { 0.78f32 }));
+
+                let mut l2 = String::from_str("Vis ");
+                push_f2(&mut l2, el.vis_mult);
+                String::push(&mut l2, 'x');
+                draw_text_baseline(ctx, FONT_MONO_BOLD, lsz, phys_x + lc_w + 4.0f32, py + 13.3f32, String::as_str(&l2), rgba(0.40f32, 0.94f32, 1.00f32, if(el.sens_gain > 0.01f32) { 0.98f32 } else { 0.78f32 }));
+
+                let mut l3 = String::from_str("Upk ");
+                push_f2(&mut l3, el.upkeep_mult);
+                String::push(&mut l3, 'x');
+                draw_text_baseline(ctx, FONT_MONO_BOLD, lsz, phys_x + lc_w * 2.0f32 + 4.0f32, py + 13.3f32, String::as_str(&l3), rgba(1.00f32, 0.56f32, 0.46f32, 0.94f32));
+
+                let (l4, l4_col) = if(gut_total > 0.005f32) {
+                    let mut s4 = String::from_str("Chk ");
+                    String::push_str(&mut s4, chk_cls);
+                    let c4 = if(chk < 0.33f32) {
+                        rgba(0.30f32, 0.96f32, 0.72f32, 0.98f32)
+                    } else if(chk < 0.67f32) {
+                        rgba(1.00f32, 0.80f32, 0.30f32, 0.98f32)
+                    } else {
+                        rgba(1.00f32, 0.48f32, 0.34f32, 0.98f32)
+                    };
+                    (s4, c4)
+                } else {
+                    (String::from_str("Chk --"), rgba(0.58f32, 0.74f32, 0.86f32, 0.56f32))
+                };
+                draw_text_baseline(ctx, FONT_MONO_BOLD, lsz, phys_x + lc_w * 3.0f32 + 4.0f32, py + 13.3f32, String::as_str(&l4), l4_col);
+
+                for(1usize..4usize) {
+                    c =>
+                        let dx = phys_x + lc_w * (c as f32);
+                        line(ctx, dx, py + 3.5f32, dx, py + ledger_h - 3.5f32, 0.65f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.10f32));
+                };
+
+                if(pt_in(ledger_r, st.mouse_x, st.mouse_y)) {
+                    let mut ltip = String::from_str("Energy ");
+                    push_f2(&mut ltip, el.cur_e);
+                    String::push(&mut ltip, '/');
+                    push_f2(&mut ltip, el.max_e);
+                    if(gut_total > 0.005f32) {
+                        String::push_str(&mut ltip, " | Vis ");
+                        push_f2(&mut ltip, el.vis_mult);
+                        String::push_str(&mut ltip, "x | Upk ");
+                        push_f2(&mut ltip, el.upkeep_mult);
+                        String::push_str(&mut ltip, "x | Gut Chunk: ");
+                        String::push_str(&mut ltip, chk_cls);
+                        String::push_str(&mut ltip, " (");
+                        push_pct_int(&mut ltip, chk);
+                        String::push_str(&mut ltip, " — Fine digests fast, Coarse needs N8 Acid)");
+                    } else {
+                        String::push_str(&mut ltip, " (Stor +");
+                        push_i32(&mut ltip, floor(el.stor_cap * 105.7f32 + 0.5f32) as i32);
+                        String::push_str(&mut ltip, "%) | Vis ");
+                        push_f2(&mut ltip, el.vis_mult);
+                        String::push_str(&mut ltip, "x (Sens +");
+                        push_i32(&mut ltip, floor(el.sens_gain * 85.0f32 + 0.5f32) as i32);
+                        String::push_str(&mut ltip, "%) | Upk ");
+                        push_f2(&mut ltip, el.upkeep_mult);
+                        String::push_str(&mut ltip, "x | Stomach empty (Chunk --)");
+                    };
+                    st.tooltip = ltip;
+                };
+
+                let phys_end = py + ledger_h;
+                if(st.sel_has_life != 0i32) {
+                    if(side_by_side) {
+                        let life_x = phys_x + phys_w + 10.0f32;
+                        let life_w = w - phys_w - 10.0f32;
+                        let life_h = max_f32(78.0f32, phys_end - my);
+                        draw_life_history_card(ctx, st, life_x, my, life_w, life_h);
+                        my = max_f32(phys_end, my + life_h) + 6.0f32;
+                    } else {
+                        let life_y = phys_end + 5.0f32;
+                        let life_h = if(ins_card.height >= 600.0f32) { 78.0f32 } else { 73.0f32 };
+                        draw_life_history_card(ctx, st, x, life_y, w, life_h);
+                        my = life_y + life_h + 6.0f32;
+                    };
+                } else {
+                    my = phys_end + 6.0f32;
+                };
+
+                // ---- Real 16-Neuron INT8 CTRNN Interactive Brain Probe & Connectome ----
+                let mut brain_bot = ins_card.y + ins_card.height - 66.0f32;
+                if(btn_ins_tree.height > 1.0f32 and { btn_ins_tree.y > my + 50.0f32 }) {
+                    brain_bot = btn_ins_tree.y - 7.0f32;
+                };
+                draw_ctrnn_connectome(ctx, st, x, my, w, brain_bot - my);
+
+                // ---- Interactive Creature Action Buttons (2 rows: Tree/Save Zoo + Clone/Mutate/Feed/Kill) ----
+                draw_btn_if_valid(
+                    ctx, st, btn_ins_tree, "Tree [Y]", false,
+                    rgb(0.34f32, 0.88f32, 1.00f32), 9.8f32,
+                    "Open Tree of Life focused on this species [Y]"
+                );
+                draw_btn_if_valid(
+                    ctx, st, btn_ins_zoo, "Save Zoo", false,
+                    rgb(0.26f32, 0.92f32, 0.62f32), 9.8f32,
+                    "Save specimen DNA & brain to SQLite Specimen Zoo"
+                );
+                draw_btn_if_valid(
+                    ctx, st, btn_ins_clone, "Clone", false,
+                    rgb(0.42f32, 0.82f32, 1.00f32), 9.8f32,
+                    "Clone this swimmer beside its current position"
+                );
+                draw_btn_if_valid(
+                    ctx, st, btn_ins_mut, "Mutate", false,
+                    rgb(0.82f32, 0.44f32, 1.00f32), 9.8f32,
+                    "Mutate body morphology & INT8 CTRNN synapses"
+                );
+                draw_btn_if_valid(
+                    ctx, st, btn_ins_feed, "Feed", false,
+                    rgb(0.98f32, 0.78f32, 0.26f32), 9.8f32,
+                    "Restore energy & fill digestive gut"
+                );
+                draw_btn_if_valid(
+                    ctx, st, btn_ins_kill, "Kill", false,
+                    rgb(1.00f32, 0.36f32, 0.40f32), 9.8f32,
+                    "Terminate swimmer into an edible drifting corpse"
+                );
+            }
+        }
+    }
+}
+
+// =========================================================================
+// INSPECTOR 2.0 MOUSE HANDLER
+// =========================================================================
+
+pub fn handle_inspector_mouse(
+    st: &mut UiState,
+    mx: f32,
+    my: f32,
+    left_click: Bool,
+    right_click: Bool
+) -> i32 {
+    if(st.has_selected == 0i32) {
+        UI_ACT_NONE
+    } else if(not(pt_in(st.layout.inspect_card, mx, my))) {
+        UI_ACT_NONE
+    } else {
+        ensure_probe_buf(&mut st.sel_brain);
+
+        if(right_click) {
+            *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_N) = -1.0f32;
+            *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_S) = -1.0f32;
+            UI_ACT_CONSUMED
+        } else if(left_click) {
+            let l = &st.layout;
+            if(l.btn_close_ins.width > 1.0f32 and { pt_in(l.btn_close_ins, mx, my) }) {
+                *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_N) = -1.0f32;
+                *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_S) = -1.0f32;
+                UI_ACT_CLOSE_INSPECT
+            } else if(st.min_inspect != 0i32) {
+                st.min_inspect = 0i32;
+                UI_ACT_CONSUMED
+            } else if(l.btn_ins_min.width > 1.0f32 and { pt_in(l.btn_ins_min, mx, my) }) {
+                st.min_inspect = 1i32;
+                if(st.max_pane == 2i32) { st.max_pane = 0i32; };
+                UI_ACT_CONSUMED
+            } else if(l.btn_ins_max.width > 1.0f32 and { pt_in(l.btn_ins_max, mx, my) }) {
+                st.max_pane = if(st.max_pane == 2i32) { 0i32 } else { 2i32 };
+                UI_ACT_CONSUMED
+            } else if(l.btn_follow.width > 1.0f32 and { pt_in(l.btn_follow, mx, my) }) {
+                UI_ACT_TOGGLE_FOLLOW
+            } else if(l.btn_autochild.width > 1.0f32 and { pt_in(l.btn_autochild, mx, my) }) {
+                UI_ACT_TOGGLE_AUTOCHILD
+            } else if((st.sel_alive > 0i32 or { st.sel_lineage > 0i32 })
+                and { l.btn_ins_tree.width > 1.0f32 } and { pt_in(l.btn_ins_tree, mx, my) }) {
+                UI_ACT_OPEN_TREE_CLADE
+            } else if(st.sel_alive > 0i32) {
+                if(l.btn_ins_zoo.width > 1.0f32 and { pt_in(l.btn_ins_zoo, mx, my) }) {
+                    UI_ACT_INSPECT_SAVEZOO
+                } else if(l.btn_ins_clone.width > 1.0f32 and { pt_in(l.btn_ins_clone, mx, my) }) {
+                    UI_ACT_INSPECT_CLONE
+                } else if(l.btn_ins_mut.width > 1.0f32 and { pt_in(l.btn_ins_mut, mx, my) }) {
+                    UI_ACT_INSPECT_MUTATE
+                } else if(l.btn_ins_feed.width > 1.0f32 and { pt_in(l.btn_ins_feed, mx, my) }) {
+                    UI_ACT_INSPECT_FEED
+                } else if(l.btn_ins_kill.width > 1.0f32 and { pt_in(l.btn_ins_kill, mx, my) }) {
+                    UI_ACT_INSPECT_KILL
+                } else {
+                    // Interactive CTRNN Brain Probe: click neuron or sensor (or its label) to pin/unpin
+                    let valid = (*Vec::index(&st.sel_brain, PROBE_VALID)) > 0.5f32;
+                    if(valid) {
+                        let mut hit_n = find_hit_node_buf(&st.sel_brain, PROBE_NX_BASE, PROBE_NY_BASE, 16usize, mx, my, 13.5f32);
+                        if(hit_n < 0i32) {
+                            for(0usize..9usize) {
+                                i =>
+                                    if(hit_n < 0i32) {
+                                        let mr = load_rect_from_buf(&st.sel_brain, PROBE_MROW_BASE + i * 4usize);
+                                        if(pt_in(mr, mx, my)) { hit_n = i as i32; };
+                                    };
+                            };
+                        };
+                        let mut hit_s = -1i32;
+                        if(hit_n < 0i32) {
+                            hit_s = find_hit_node_buf(&st.sel_brain, PROBE_SX_BASE, PROBE_SY_BASE, 16usize, mx, my, 11.0f32);
+                            if(hit_s < 0i32) {
+                                for(0usize..16usize) {
+                                    s =>
+                                        if(hit_s < 0i32) {
+                                            let sr = load_rect_from_buf(&st.sel_brain, PROBE_SROW_BASE + s * 4usize);
+                                            if(pt_in(sr, mx, my)) { hit_s = s as i32; };
+                                        };
+                                };
+                            };
+                        };
+                        let cur_pn = (*Vec::index(&st.sel_brain, PROBE_PIN_N)) as i32;
+                        let cur_ps = (*Vec::index(&st.sel_brain, PROBE_PIN_S)) as i32;
+                        if(hit_n >= 0i32) {
+                            let next_pn = if(cur_pn == hit_n) { -1i32 } else { hit_n };
+                            *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_N) = next_pn as f32;
+                            *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_S) = -1.0f32;
+                        } else if(hit_s >= 0i32) {
+                            let next_ps = if(cur_ps == hit_s) { -1i32 } else { hit_s };
+                            *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_S) = next_ps as f32;
+                            *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_N) = -1.0f32;
+                        } else {
+                            *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_N) = -1.0f32;
+                            *Vec::index_mut(&mut st.sel_brain, PROBE_PIN_S) = -1.0f32;
+                        };
+                    };
+                    UI_ACT_CONSUMED
+                }
+            } else {
+                UI_ACT_CONSUMED
+            }
+        } else {
+            UI_ACT_CONSUMED
+        }
+    }
+}

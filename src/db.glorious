@@ -1,0 +1,3195 @@
+// Pelagic — Pure-Glorious SQLite + Zstd + CUDA Persistence Layer
+//
+// 100% pure Glorious replacement for `native/pelagic_db.c` & `native/pelagic_db.h`:
+//   - Direct `extern "C"` bindings to `libsqlite3`, `libzstd`, and `libcuda` (`_v2` 64-bit symbols)
+//   - Zero C wrapper code; 100% binary- and schema-compatible with existing `pelagic.db` v4 databases
+//   - Incremental auto-vacuum (`auto_vacuum = 2`), WAL mode, crash-safe atomic transactions
+//   - `fmt_ver = 4` version pool & automatic legacy run/snapshot purge (preserving Zoo specimens!)
+//   - Atomic rolling autosave compaction (`bookmarked = 0` replaced in-place; `1` bookmarks &
+//     `2` daily archives preserved) with immediate `PRAGMA incremental_vacuum(0)` reclamation
+//   - Full Census + Life-History telemetry + CSV export
+//   - Zoo / Specimen Bank (128-word brains, `life_state` & `evo_gene`, legacy 96w/112w repacking,
+//     GPU strided brain extract/upload, Custom Blueprint & Apex Invader packing)
+//   - Clade Phylogeny 3.0 flat serialization (exact 640B `PelagicClade` + legacy 632B support,
+//     `tree_meta` timeline, and `events` era milestones), Run Manager & Snapshot Forking
+
+use std::vec::{Vec};
+use std::text::{String, from_utf8};
+use std::c::{malloc, free, strlen, read_bytes, ptr_copy_nonoverlapping, ptr_write_bytes};
+use std::intrinsics::{
+    ptr_const, ptr_address, ptr_mut_address, fixed_ptr
+};
+
+// ============================================================================
+// Public Constants (1:1 parity with pelagic_db.h & pelagic_tree.h)
+// ============================================================================
+
+pub const PELAGIC_FMT_VER: i32  = 4i32;
+pub const DB_MAX_RUNS: i32      = 64i32;
+pub const DB_MAX_SPECIMENS: i32 = 64i32;
+pub const DB_MAX_EVENTS: i32    = 128i32;
+
+pub const DEFAULT_WORLD_CFG: u32  = 132618u32;
+pub const DEFAULT_LIFE_STATE: u32 = 436211711u32;
+pub const DEFAULT_EVO_GENE: u32   = 1246925856u32;
+
+// Simulation rule bitmask (persisted per run & live-toggleable)
+pub const SIM_FLAG_DAY_NIGHT: u32   = 1u32;
+pub const SIM_FLAG_CLIMATE: u32     = 2u32;
+pub const SIM_FLAG_BIOMES: u32      = 4u32;
+pub const SIM_FLAG_VENTS: u32       = 8u32;
+pub const SIM_FLAG_PLASTICITY: u32  = 16u32;
+pub const SIM_FLAG_ABIOGENESIS: u32 = 32u32;
+pub const SIM_FLAG_EGGS: u32        = 64u32;
+pub const SIM_FLAG_NUTRIENTS: u32   = 128u32;
+pub const SIM_FLAG_SEXUAL: u32      = 256u32;
+// DAY_NIGHT | VENTS | ABIOGENESIS | EGGS | NUTRIENTS | SEXUAL = 489
+pub const SIM_FLAG_DEFAULT: u32     = 489u32;
+
+// Genesis seeding modes
+pub const GENESIS_LUCA: i32        = 0i32;
+pub const GENESIS_RANDOM_SOUP: i32 = 1i32;
+pub const GENESIS_CUSTOM_ZOO: i32  = 2i32;
+
+// Tree of Life 3.0 layout constants
+pub const TREE_HIST_SAMPLES: usize = 48usize;
+pub const TREE_RANGE_CELLS: usize  = 240usize;
+pub const TREE_TISSUE_COUNT: usize = 7usize;
+pub const TREE_MAX_ERAS: i32       = 32i32;
+
+// SQLite3 & CUDA internal constants
+const SQLITE_OK: i32          = 0i32;
+const SQLITE_ROW: i32         = 100i32;
+const SQLITE_DONE: i32        = 101i32;
+const SQLITE_NULL: i32        = 5i32;
+const SQLITE_STATIC: usize    = 0usize;
+const SQLITE_TRANSIENT: usize = 18446744073709551615usize;
+const CUDA_SUCCESS: i32       = 0i32;
+
+// Exact C sizeof(PelagicClade) & sizeof(LegacyPelagicClade6) on x86-64 Linux
+const CLADE_BLOB_BYTES_V7: usize     = 640usize;
+const CLADE_BLOB_BYTES_LEGACY: usize = 632usize;
+
+// ============================================================================
+// Direct `extern "C"` Bindings (libsqlite3, libzstd, libcuda, libc)
+// ============================================================================
+
+#[link(name = "sqlite3")]
+extern "C" {
+    fn sqlite3_open(filename: usize, pp_db: usize) -> i32;
+    fn sqlite3_close(db: usize) -> i32;
+    fn sqlite3_exec(db: usize, sql: usize, callback: usize, arg: usize, errmsg: usize) -> i32;
+    fn sqlite3_prepare_v2(
+        db: usize, z_sql: usize, n_byte: i32, pp_stmt: usize, pz_tail: usize
+    ) -> i32;
+    fn sqlite3_step(stmt: usize) -> i32;
+    fn sqlite3_finalize(stmt: usize) -> i32;
+    fn sqlite3_reset(stmt: usize) -> i32;
+    fn sqlite3_clear_bindings(stmt: usize) -> i32;
+    fn sqlite3_bind_int(stmt: usize, col: i32, val: i32) -> i32;
+    fn sqlite3_bind_int64(stmt: usize, col: i32, val: i64) -> i32;
+    fn sqlite3_bind_double(stmt: usize, col: i32, val: f64) -> i32;
+    fn sqlite3_bind_text(
+        stmt: usize, col: i32, text: usize, n_bytes: i32, destructor: usize
+    ) -> i32;
+    fn sqlite3_bind_blob(
+        stmt: usize, col: i32, data: usize, n_bytes: i32, destructor: usize
+    ) -> i32;
+    fn sqlite3_bind_null(stmt: usize, col: i32) -> i32;
+    fn sqlite3_column_int(stmt: usize, col: i32) -> i32;
+    fn sqlite3_column_int64(stmt: usize, col: i32) -> i64;
+    fn sqlite3_column_double(stmt: usize, col: i32) -> f64;
+    fn sqlite3_column_text(stmt: usize, col: i32) -> usize;
+    fn sqlite3_column_blob(stmt: usize, col: i32) -> usize;
+    fn sqlite3_column_bytes(stmt: usize, col: i32) -> i32;
+    fn sqlite3_column_type(stmt: usize, col: i32) -> i32;
+    fn sqlite3_last_insert_rowid(db: usize) -> i64;
+    fn sqlite3_busy_timeout(db: usize, ms: i32) -> i32;
+    fn sqlite3_changes(db: usize) -> i32;
+    fn sqlite3_errmsg(db: usize) -> usize;
+    fn sqlite3_free(ptr: usize);
+}
+
+#[link(name = "zstd")]
+extern "C" {
+    fn ZSTD_compressBound(src_size: usize) -> usize;
+    fn ZSTD_compress(
+        dst: usize, dst_capacity: usize, src: usize, src_size: usize, compression_level: i32
+    ) -> usize;
+    fn ZSTD_decompress(
+        dst: usize, dst_capacity: usize, src: usize, compressed_size: usize
+    ) -> usize;
+    fn ZSTD_isError(code: usize) -> u32;
+}
+
+#[link(name = "cuda")]
+extern "C" {
+    fn cuMemcpyDtoH_v2(dst_host: usize, src_device: u64, byte_count: usize) -> i32;
+    fn cuMemcpyHtoD_v2(dst_device: u64, src_host: usize, byte_count: usize) -> i32;
+    fn cuMemsetD8_v2(dst_device: u64, uc: u8, n: usize) -> i32;
+}
+
+extern "C" {
+    fn time(tloc: usize) -> i64;
+    fn fopen(path: usize, mode: usize) -> usize;
+    fn fwrite(ptr: usize, size: usize, nmemb: usize, stream: usize) -> usize;
+    fn fclose(stream: usize) -> i32;
+    fn write(fd: i32, buf: usize, count: usize) -> isize;
+}
+
+// ============================================================================
+// Public Data Structs
+// ============================================================================
+
+pub struct RunInfo {
+    pub id: i64,
+    pub created_at: i64,
+    pub world_cfg: u32,
+    pub sim_flags: u32,
+    pub name: String,
+    pub snap_count: i32,
+    pub max_gen: i32,
+    pub last_pop: i32,
+    pub max_sim_min: f32
+}
+
+pub struct Specimen {
+    pub id: i64,
+    pub name: String,
+    pub gen: i32,
+    pub clade_id: i32,
+    pub diet: f32,
+    pub mass: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub body: Vec<u32>,
+    pub weights: Vec<u32>,
+    pub has_weights: Bool,
+    pub life_state: u32,
+    pub evo_gene: u32
+}
+
+pub struct EventRow {
+    pub id: i64,
+    pub run_id: i64,
+    pub snap_id: i64,
+    pub sim_min: f32,
+    pub kind: i32,
+    pub title: String
+}
+
+// Flat serializable clade record (100% binary compatible with C PelagicClade 640B)
+pub struct CladeRecord {
+    pub id: i32,
+    pub parent_id: i32,
+    pub depth: i32,
+    pub born_min: f32,
+    pub extinct_min: f32,
+    pub extinct_cause: i32,
+    pub live_pop: i32,
+    pub peak_pop: i32,
+    pub max_gen: i32,
+    pub sample_wx: f32,
+    pub sample_wy: f32,
+    pub sci_name: String,
+    pub mut_badge: String,
+    pub anc_body: Vec<u32>,
+    pub anc_diet: f32,
+    pub anc_mass: f32,
+    pub anc_arm: f32,
+    pub anc_jaw: f32,
+    pub anc_tox: f32,
+    pub anc_r: f32,
+    pub anc_g: f32,
+    pub anc_b: f32,
+    pub anc_tissues: Vec<i32>,
+    pub anc_segs: i32,
+    pub anc_gen: i32,
+    pub cur_body: Vec<u32>,
+    pub cur_diet: f32,
+    pub cur_mass: f32,
+    pub cur_arm: f32,
+    pub cur_jaw: f32,
+    pub cur_tox: f32,
+    pub cur_r: f32,
+    pub cur_g: f32,
+    pub cur_b: f32,
+    pub cur_tissues: Vec<i32>,
+    pub cur_segs: i32,
+    pub div_from_parent: f32,
+    pub spec_tag: i32,
+    pub pop_hist: Vec<u16>,
+    pub range_map: Vec<u8>
+}
+
+pub struct TreeEraRecord {
+    pub sim_min: f32,
+    pub kind: i32,
+    pub title: String
+}
+
+pub struct TreeLoadResult {
+    pub clades: Vec<CladeRecord>,
+    pub hist_times: Vec<f32>,
+    pub eras: Vec<TreeEraRecord>
+}
+
+pub struct PelagicDb {
+    pub db_ptr: usize,
+    pub run_id: i64,
+    pub cur_snap_id: i64,
+    pub snap_count: i32,
+    pub world_cfg: u32,
+    pub sim_flags: u32,
+    pub runs: Vec<RunInfo>,
+    pub specimens: Vec<Specimen>,
+    pub events: Vec<EventRow>
+}
+
+pub fn db_new() -> PelagicDb {
+    PelagicDb {
+        db_ptr: 0usize,
+        run_id: 0i64,
+        cur_snap_id: 0i64,
+        snap_count: 0i32,
+        world_cfg: DEFAULT_WORLD_CFG,
+        sim_flags: SIM_FLAG_DEFAULT,
+        runs: Vec::new(),
+        specimens: Vec::new(),
+        events: Vec::new()
+    }
+}
+
+// ============================================================================
+// Low-Level C-String, Formatting, Logging & Byte-Order Helpers
+// ============================================================================
+
+fn to_cstr(s: &str) -> Vec<u8> {
+    let bs = s.as_bytes();
+    let n = bs.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n + 1usize);
+    for(0usize..n) { i => Vec::push(&mut out, bs[i]); };
+    Vec::push(&mut out, 0u8);
+    out
+}
+
+fn cstr_ptr(buf: &Vec<u8>) -> usize {
+    ptr_address(ptr_const(Vec::as_mut_ptr(buf)))
+}
+
+fn vec_u32_ptr(buf: &Vec<u32>) -> usize {
+    ptr_address(ptr_const(Vec::as_mut_ptr(buf)))
+}
+
+fn bytes_to_string_lossy(raw: &[u8]) -> String {
+    let n = raw.len();
+    if(n == 0usize) {
+        String::new()
+    } else {
+        match(from_utf8(raw)) {
+            Ok(s) => String::from_str(s),
+            Err(_) =>
+                let mut out = String::new();
+                for(0usize..n) { i =>
+                    let b = raw[i];
+                    if(b >= 32u8 and { b <= 126u8 }) {
+                        String::push(&mut out, b as char);
+                    } else {
+                        String::push(&mut out, '?');
+                    };
+                };
+                out
+        }
+    }
+}
+
+fn cptr_to_string(ptr: usize, max_bytes: usize) -> String {
+    if(ptr == 0usize) {
+        String::new()
+    } else {
+        let len = unsafe { strlen(ptr) };
+        let capped = if(max_bytes > 0usize and { len > max_bytes }) { max_bytes } else { len };
+        if(capped == 0usize) {
+            String::new()
+        } else {
+            let bytes = unsafe { read_bytes(ptr, capped) };
+            bytes_to_string_lossy(Vec::as_slice(&bytes))
+        }
+    }
+}
+
+fn col_to_string(stmt: usize, col: i32, max_bytes: usize) -> String {
+    let ty = unsafe { sqlite3_column_type(stmt, col) };
+    if(ty == SQLITE_NULL) {
+        String::new()
+    } else {
+        let ptr = unsafe { sqlite3_column_text(stmt, col) };
+        if(ptr == 0usize) {
+            String::new()
+        } else {
+            let n_raw = unsafe { sqlite3_column_bytes(stmt, col) };
+            if(n_raw <= 0i32) {
+                String::new()
+            } else {
+                let mut n = n_raw as usize;
+                if(max_bytes > 0usize and { n > max_bytes }) { n = max_bytes; };
+                let bytes = unsafe { read_bytes(ptr, n) };
+                bytes_to_string_lossy(Vec::as_slice(&bytes))
+            }
+        }
+    }
+}
+
+fn log_stderr(msg: &str) {
+    let bs = msg.as_bytes();
+    if(bs.len() > 0usize) {
+        let ptr = ptr_mut_address(bs.as_ptr());
+        unsafe { discard(write(2i32, ptr, bs.len())); };
+    };
+}
+
+fn push_u64_dec(out: &mut String, n: u64) {
+    if(n == 0u64) {
+        String::push(out, '0');
+    } else {
+        let mut rev: Vec<u8> = Vec::with_capacity(24usize);
+        let mut v = n;
+        while({ v > 0u64 }) {
+            Vec::push(&mut rev, ((v % 10u64) + 48u64) as u8);
+            v = v / 10u64;
+        };
+        let mut i = Vec::len(&rev);
+        while({ i > 0usize }) {
+            i = i - 1usize;
+            String::push(out, (*Vec::index(&rev, i)) as char);
+        };
+    };
+}
+
+fn push_i64_dec(out: &mut String, v: i64) {
+    if(v < 0i64) {
+        String::push(out, '-');
+        let mag = if(v == -9223372036854775807i64 - 1i64) {
+            9223372036854775808u64
+        } else {
+            (0i64 - v) as u64
+        };
+        push_u64_dec(out, mag);
+    } else {
+        push_u64_dec(out, v as u64);
+    };
+}
+
+fn push_u32_hex(out: &mut String, v: u32) {
+    if(v == 0u32) {
+        String::push(out, '0');
+    } else {
+        let mut rev: Vec<u8> = Vec::with_capacity(8usize);
+        let mut cur = v;
+        while({ cur > 0u32 }) {
+            let d = (cur & 15u32) as u8;
+            let ch = if(d < 10u8) { 48u8 + d } else { 87u8 + d };
+            Vec::push(&mut rev, ch);
+            cur = cur >> 4u32;
+        };
+        let mut i = Vec::len(&rev);
+        while({ i > 0usize }) {
+            i = i - 1usize;
+            String::push(out, (*Vec::index(&rev, i)) as char);
+        };
+    };
+}
+
+fn push_f64_fixed4(out: &mut String, v: f64) {
+    if(f64::is_nan(v)) {
+        String::push_str(out, "0.0000");
+    } else if(f64::is_infinite(v)) {
+        if(v < 0.0f64) { String::push_str(out, "-0.0000"); }
+        else { String::push_str(out, "0.0000"); };
+    } else {
+        let neg = v < 0.0f64;
+        let mag = if(neg) { 0.0f64 - v } else { v };
+        let scaled = f64::floor(mag * 10000.0f64 + 0.5f64) as u64;
+        if(neg and { scaled > 0u64 }) { String::push(out, '-'); };
+        push_u64_dec(out, scaled / 10000u64);
+        String::push(out, '.');
+        let frac = scaled % 10000u64;
+        String::push(out, (((frac / 1000u64) + 48u64) as u8) as char);
+        String::push(out, ((((frac / 100u64) % 10u64) + 48u64) as u8) as char);
+        String::push(out, ((((frac / 10u64) % 10u64) + 48u64) as u8) as char);
+        String::push(out, (((frac % 10u64) + 48u64) as u8) as char);
+    };
+}
+
+fn now_unix_sec() -> i64 {
+    unsafe { time(0usize) }
+}
+
+// Little-endian byte serialization helpers for binary CladeRecord compatibility
+fn put_u16_le(buf: &mut Vec<u8>, off: usize, v: u16) {
+    *Vec::index_mut(buf, off + 0usize) = (v & 255u16) as u8;
+    *Vec::index_mut(buf, off + 1usize) = ((v >> 8u16) & 255u16) as u8;
+}
+
+fn put_u32_le(buf: &mut Vec<u8>, off: usize, v: u32) {
+    *Vec::index_mut(buf, off + 0usize) = (v & 255u32) as u8;
+    *Vec::index_mut(buf, off + 1usize) = ((v >> 8u32) & 255u32) as u8;
+    *Vec::index_mut(buf, off + 2usize) = ((v >> 16u32) & 255u32) as u8;
+    *Vec::index_mut(buf, off + 3usize) = ((v >> 24u32) & 255u32) as u8;
+}
+
+fn put_i32_le(buf: &mut Vec<u8>, off: usize, v: i32) {
+    put_u32_le(buf, off, v as u32);
+}
+
+fn put_f32_le(buf: &mut Vec<u8>, off: usize, v: f32) {
+    put_u32_le(buf, off, f32::to_bits(v));
+}
+
+fn put_cstr_fixed(buf: &mut Vec<u8>, off: usize, cap: usize, s: &str) {
+    if(cap > 0usize) {
+        let bs = s.as_bytes();
+        let max_copy = cap - 1usize;
+        let n = if(bs.len() < max_copy) { bs.len() } else { max_copy };
+        for(0usize..n) { i =>
+            *Vec::index_mut(buf, off + i) = bs[i];
+        };
+        for(n..cap) { i =>
+            *Vec::index_mut(buf, off + i) = 0u8;
+        };
+    };
+}
+
+fn get_u16_le(buf: &[u8], off: usize) -> u16 {
+    let b0 = buf[off + 0usize] as u16;
+    let b1 = buf[off + 1usize] as u16;
+    b0 | (b1 << 8u16)
+}
+
+fn get_u32_le(buf: &[u8], off: usize) -> u32 {
+    let b0 = buf[off + 0usize] as u32;
+    let b1 = buf[off + 1usize] as u32;
+    let b2 = buf[off + 2usize] as u32;
+    let b3 = buf[off + 3usize] as u32;
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn get_i32_le(buf: &[u8], off: usize) -> i32 {
+    get_u32_le(buf, off) as i32
+}
+
+fn get_f32_le(buf: &[u8], off: usize) -> f32 {
+    f32::from_bits(get_u32_le(buf, off))
+}
+
+fn get_cstr_fixed(buf: &[u8], off: usize, cap: usize) -> String {
+    let mut len = 0usize;
+    while({ len < cap and { buf[off + len] != 0u8 } }) {
+        len = len + 1usize;
+    };
+    if(len == 0usize) {
+        String::new()
+    } else {
+        let mut tmp: Vec<u8> = Vec::with_capacity(len);
+        for(0usize..len) { i => Vec::push(&mut tmp, buf[off + i]); };
+        bytes_to_string_lossy(Vec::as_slice(&tmp))
+    }
+}
+
+// ============================================================================
+// SQLite Statement & Execution Helpers
+// ============================================================================
+
+fn exec_sql_quiet(db_ptr: usize, sql: &str) -> i32 {
+    let c = to_cstr(sql);
+    unsafe { sqlite3_exec(db_ptr, cstr_ptr(&c), 0usize, 0usize, 0usize) }
+}
+
+fn exec_sql(db_ptr: usize, sql: &str) -> i32 {
+    let c = to_cstr(sql);
+    let err_slot = [0usize; 1];
+    let rc = unsafe {
+        sqlite3_exec(
+            db_ptr,
+            cstr_ptr(&c),
+            0usize,
+            0usize,
+            ptr_address(ptr_const(fixed_ptr(&err_slot)))
+        )
+    };
+    if(rc != SQLITE_OK) {
+        let err_ptr = err_slot[0];
+        let mut msg = String::from_str("[pelagic-db] SQL error: ");
+        if(err_ptr != 0usize) {
+            let es = cptr_to_string(err_ptr, 512usize);
+            String::push_string(&mut msg, &es);
+            unsafe { sqlite3_free(err_ptr); };
+        } else {
+            let ep = unsafe { sqlite3_errmsg(db_ptr) };
+            let es = cptr_to_string(ep, 512usize);
+            String::push_string(&mut msg, &es);
+        };
+        String::push(&mut msg, '\n');
+        log_stderr(String::as_str(&msg));
+        -1i32
+    } else {
+        0i32
+    }
+}
+
+fn prepare_stmt(db_ptr: usize, sql: &str) -> usize {
+    let c = to_cstr(sql);
+    let st_slot = [0usize; 1];
+    let rc = unsafe {
+        sqlite3_prepare_v2(
+            db_ptr,
+            cstr_ptr(&c),
+            -1i32,
+            ptr_address(ptr_const(fixed_ptr(&st_slot))),
+            0usize
+        )
+    };
+    if(rc == SQLITE_OK) { st_slot[0] } else { 0usize }
+}
+
+fn bind_text_str(stmt: usize, col: i32, s: &str) -> i32 {
+    let c = to_cstr(s);
+    unsafe { sqlite3_bind_text(stmt, col, cstr_ptr(&c), -1i32, SQLITE_TRANSIENT) }
+}
+
+fn exec_delete_by_run(db_ptr: usize, sql: &str, run_id: i64) -> i32 {
+    let st = prepare_stmt(db_ptr, sql);
+    if(st == 0usize) {
+        -1i32
+    } else {
+        unsafe {
+            discard(sqlite3_bind_int64(st, 1i32, run_id));
+            let rc = sqlite3_step(st);
+            discard(sqlite3_finalize(st));
+            if(rc == SQLITE_DONE) { 0i32 } else { -2i32 }
+        }
+    }
+}
+
+// ============================================================================
+// Run Name & Lab Notebook Label Builders
+// ============================================================================
+
+fn build_run_name(world_cfg: u32) -> String {
+    let bcols = world_cfg & 255u32;
+    let wstyle = (world_cfg >> 16u32) & 15u32;
+    let sz_s = if(bcols <= 12u32) { "Small 3.8k" }
+               else if(bcols <= 24u32) { "Med 15k" }
+               else if(bcols <= 34u32) { "Large 34k" }
+               else { "Mega 65k" };
+    let st_s = if(wstyle == 0u32) { "Archipelago" }
+               else if(wstyle == 1u32) { "Atolls" }
+               else { "Open Sea" };
+    let mut out = String::from_str(sz_s);
+    String::push_str(&mut out, " · ");
+    String::push_str(&mut out, st_s);
+    out
+}
+
+fn build_lab_notebook_name(world_cfg: u32, genesis_mode: i32, sim_flags: u32) -> String {
+    let bcols = world_cfg & 255u32;
+    let wstyle = (world_cfg >> 16u32) & 15u32;
+    let sz_s = if(bcols <= 12u32) { "3.8k" }
+               else if(bcols <= 24u32) { "15k" }
+               else if(bcols <= 34u32) { "34k" }
+               else { "65k" };
+    let st_s = if(wstyle == 0u32) { "Archip" }
+               else if(wstyle == 1u32) { "Atolls" }
+               else { "Open" };
+    let gen_s = if(genesis_mode == GENESIS_RANDOM_SOUP) { "Soup" }
+                else if(genesis_mode == GENESIS_CUSTOM_ZOO) { "Custom" }
+                else { "LUCA" };
+
+    let mut out = String::from_str(sz_s);
+    String::push(&mut out, ' ');
+    String::push_str(&mut out, st_s);
+    String::push_str(&mut out, " · ");
+    String::push_str(&mut out, gen_s);
+
+    let cap = 47usize;
+    let bits: [u32; 7] = [
+        SIM_FLAG_BIOMES,
+        SIM_FLAG_CLIMATE,
+        SIM_FLAG_EGGS,
+        SIM_FLAG_PLASTICITY,
+        SIM_FLAG_DAY_NIGHT,
+        SIM_FLAG_VENTS,
+        SIM_FLAG_ABIOGENESIS
+    ];
+    let tags: [&'static str; 7] = [
+        "Biomes", "Clim", "Eggs", "Plast", "Day", "Vents", "Abio"
+    ];
+
+    let mut added = 0i32;
+    let mut stopped = false;
+    for(0usize..7usize) { i =>
+        if(not(stopped) and { added < 3i32 } and { (sim_flags & bits[i]) != 0u32 }) {
+            let sep = if(added == 0i32) { " · " } else { "+" };
+            let need = sep.as_bytes().len() + tags[i].as_bytes().len();
+            if(String::len(&out) + need <= cap) {
+                String::push_str(&mut out, sep);
+                String::push_str(&mut out, tags[i]);
+                added = added + 1i32;
+            } else {
+                stopped = true;
+            };
+        };
+    };
+    if(added == 0i32) {
+        let classic = " · Classic";
+        if(String::len(&out) + classic.as_bytes().len() <= cap) {
+            String::push_str(&mut out, classic);
+        };
+    };
+    out
+}
+
+// ============================================================================
+// Core DB Lifecycle, Schema, Auto-Vacuum & fmt_ver=4 Legacy Purge
+// ============================================================================
+
+pub fn db_open(
+    db: &mut PelagicDb,
+    path: &str,
+    force_new: Bool,
+    seed: u64,
+    default_world_cfg: u32
+) -> i32 {
+    // Close any prior handle cleanly
+    if(db.db_ptr != 0usize) {
+        unsafe { discard(sqlite3_close(db.db_ptr)); };
+    };
+    db.db_ptr = 0usize;
+    db.run_id = 0i64;
+    db.cur_snap_id = 0i64;
+    db.snap_count = 0i32;
+    db.world_cfg = default_world_cfg;
+    db.sim_flags = SIM_FLAG_DEFAULT;
+    Vec::clear(&mut db.runs);
+    Vec::clear(&mut db.specimens);
+    Vec::clear(&mut db.events);
+
+    let effective_path = if(path.as_bytes().len() == 0usize) { "pelagic.db" } else { path };
+    let path_c = to_cstr(effective_path);
+    let db_slot = [0usize; 1];
+    let open_rc = unsafe {
+        sqlite3_open(cstr_ptr(&path_c), ptr_address(ptr_const(fixed_ptr(&db_slot))))
+    };
+    db.db_ptr = db_slot[0];
+    if(open_rc != SQLITE_OK or { db.db_ptr == 0usize }) {
+        let mut msg = String::from_str("[pelagic-db] failed to open ");
+        String::push_str(&mut msg, effective_path);
+        String::push_str(&mut msg, ": ");
+        if(db.db_ptr != 0usize) {
+            let ep = unsafe { sqlite3_errmsg(db.db_ptr) };
+            let es = cptr_to_string(ep, 256usize);
+            String::push_string(&mut msg, &es);
+            unsafe { discard(sqlite3_close(db.db_ptr)); };
+            db.db_ptr = 0usize;
+        } else {
+            String::push_str(&mut msg, "out of memory");
+        };
+        String::push(&mut msg, '\n');
+        log_stderr(String::as_str(&msg));
+        return(-1i32, @db_open);
+    };
+
+    unsafe { discard(sqlite3_busy_timeout(db.db_ptr, 3000i32)); };
+
+    let schema =
+        "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS runs ( id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, seed INTEGER NOT NULL, world_cfg INTEGER NOT NULL DEFAULT 132618, sim_flags INTEGER DEFAULT 105, name TEXT NOT NULL DEFAULT '', fmt_ver INTEGER DEFAULT 4 ); CREATE TABLE IF NOT EXISTS snapshots ( id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, tick INTEGER NOT NULL, pop INTEGER NOT NULL, max_gen INTEGER NOT NULL, plasticity INTEGER NOT NULL, upkeep_scale REAL NOT NULL, bookmarked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, fluid_zstd BLOB NOT NULL, org_zstd BLOB NOT NULL, brain_zstd BLOB NOT NULL, weights_zstd BLOB NOT NULL, body_zstd BLOB, env_zstd BLOB, stats_zstd BLOB, fmt_ver INTEGER DEFAULT 4 ); CREATE INDEX IF NOT EXISTS idx_snap_run ON snapshots(run_id, id DESC); CREATE TABLE IF NOT EXISTS census ( id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, tick INTEGER NOT NULL, sim_min REAL NOT NULL, pop INTEGER NOT NULL, herbs INTEGER NOT NULL, omnis INTEGER NOT NULL, carns INTEGER NOT NULL, avg_arm REAL NOT NULL, avg_jaw REAL NOT NULL, avg_tox REAL NOT NULL, max_gen INTEGER NOT NULL, births INTEGER NOT NULL, bites INTEGER NOT NULL, migs INTEGER NOT NULL, plasticity INTEGER NOT NULL, avg_long REAL DEFAULT 1.45, avg_rmat REAL DEFAULT 0.65, avg_mutg REAL DEFAULT 1.0 ); CREATE INDEX IF NOT EXISTS idx_census_run ON census(run_id, id DESC); CREATE TABLE IF NOT EXISTS clades ( run_id INTEGER NOT NULL, clade_id INTEGER NOT NULL, data BLOB NOT NULL, extinct_cause INTEGER NOT NULL DEFAULT 0, mutation_note TEXT NOT NULL DEFAULT '', pop_hist_blob BLOB, range_blob BLOB, PRIMARY KEY(run_id, clade_id) ); CREATE TABLE IF NOT EXISTS tree_meta ( run_id INTEGER PRIMARY KEY, hist_count INTEGER NOT NULL DEFAULT 0, hist_times_blob BLOB ); CREATE TABLE IF NOT EXISTS specimens ( id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, name TEXT NOT NULL, gen INTEGER NOT NULL, clade_id INTEGER NOT NULL, diet REAL NOT NULL, mass REAL NOT NULL, r REAL NOT NULL, g REAL NOT NULL, b REAL NOT NULL, body_blob BLOB NOT NULL, weights_blob BLOB, life_state INTEGER DEFAULT 436211711, evo_gene INTEGER DEFAULT 1246925856 ); CREATE TABLE IF NOT EXISTS events ( id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, snap_id INTEGER NOT NULL DEFAULT 0, sim_min REAL NOT NULL, kind INTEGER NOT NULL, title TEXT NOT NULL ); CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id DESC);";
+    if(exec_sql(db.db_ptr, schema) != 0i32) {
+        return(-2i32, @db_open);
+    };
+
+    // One-time upgrade for pre-existing DBs created without incremental auto-vacuum
+    let av_mode = db_auto_vacuum_mode(db);
+    if(av_mode != 2i32) {
+        discard(exec_sql_quiet(db.db_ptr, "PRAGMA auto_vacuum=INCREMENTAL; VACUUM;"));
+    };
+
+    // Safe idempotent schema migrations for pre-existing pelagic.db databases
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE runs ADD COLUMN world_cfg INTEGER NOT NULL DEFAULT 132618;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE runs ADD COLUMN sim_flags INTEGER DEFAULT 105;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE runs ADD COLUMN name TEXT NOT NULL DEFAULT '';"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE snapshots ADD COLUMN body_zstd BLOB;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE snapshots ADD COLUMN env_zstd BLOB;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE snapshots ADD COLUMN stats_zstd BLOB;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE clades ADD COLUMN extinct_cause INTEGER NOT NULL DEFAULT 0;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE clades ADD COLUMN mutation_note TEXT NOT NULL DEFAULT '';"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE clades ADD COLUMN pop_hist_blob BLOB;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE clades ADD COLUMN range_blob BLOB;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE specimens ADD COLUMN life_state INTEGER DEFAULT 436211711;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE specimens ADD COLUMN evo_gene INTEGER DEFAULT 1246925856;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE census ADD COLUMN avg_long REAL DEFAULT 1.45;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE census ADD COLUMN avg_rmat REAL DEFAULT 0.65;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE census ADD COLUMN avg_mutg REAL DEFAULT 1.0;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE runs ADD COLUMN fmt_ver INTEGER DEFAULT 0;"));
+    discard(exec_sql_quiet(db.db_ptr, "ALTER TABLE snapshots ADD COLUMN fmt_ver INTEGER DEFAULT 0;"));
+
+    // Automatically eliminate incompatible old-version runs & snapshots (preserving Zoo specimens!)
+    let mut purged_snaps = 0i32;
+    let mut purged_runs = 0i32;
+    if(exec_sql(db.db_ptr, "BEGIN IMMEDIATE;") == 0i32) {
+        let dst = prepare_stmt(db.db_ptr, "DELETE FROM snapshots WHERE COALESCE(fmt_ver, 0) != ?;");
+        if(dst != 0usize) {
+            unsafe {
+                discard(sqlite3_bind_int(dst, 1i32, PELAGIC_FMT_VER));
+                if(sqlite3_step(dst) == SQLITE_DONE) {
+                    purged_snaps = purged_snaps + sqlite3_changes(db.db_ptr);
+                };
+                discard(sqlite3_finalize(dst));
+            };
+        };
+        let orphan_sqls: [&'static str; 5] = [
+            "DELETE FROM census WHERE run_id IN (SELECT id FROM runs WHERE COALESCE(fmt_ver, 0) != ?);",
+            "DELETE FROM clades WHERE run_id IN (SELECT id FROM runs WHERE COALESCE(fmt_ver, 0) != ?);",
+            "DELETE FROM tree_meta WHERE run_id IN (SELECT id FROM runs WHERE COALESCE(fmt_ver, 0) != ?);",
+            "DELETE FROM events WHERE run_id IN (SELECT id FROM runs WHERE COALESCE(fmt_ver, 0) != ?);",
+            "DELETE FROM snapshots WHERE run_id IN (SELECT id FROM runs WHERE COALESCE(fmt_ver, 0) != ?);"
+        ];
+        for(0usize..5usize) { i =>
+            let ost = prepare_stmt(db.db_ptr, orphan_sqls[i]);
+            if(ost != 0usize) {
+                unsafe {
+                    discard(sqlite3_bind_int(ost, 1i32, PELAGIC_FMT_VER));
+                    if(sqlite3_step(ost) == SQLITE_DONE and { i == 4usize }) {
+                        purged_snaps = purged_snaps + sqlite3_changes(db.db_ptr);
+                    };
+                    discard(sqlite3_finalize(ost));
+                };
+            };
+        };
+        let rst = prepare_stmt(db.db_ptr, "DELETE FROM runs WHERE COALESCE(fmt_ver, 0) != ?;");
+        if(rst != 0usize) {
+            unsafe {
+                discard(sqlite3_bind_int(rst, 1i32, PELAGIC_FMT_VER));
+                if(sqlite3_step(rst) == SQLITE_DONE) {
+                    purged_runs = sqlite3_changes(db.db_ptr);
+                };
+                discard(sqlite3_finalize(rst));
+            };
+        };
+        // Defensive cleanup of any dangling child rows referencing deleted runs
+        discard(exec_sql_quiet(db.db_ptr, "DELETE FROM snapshots WHERE run_id NOT IN (SELECT id FROM runs);"));
+        discard(exec_sql_quiet(db.db_ptr, "DELETE FROM census WHERE run_id NOT IN (SELECT id FROM runs);"));
+        discard(exec_sql_quiet(db.db_ptr, "DELETE FROM clades WHERE run_id NOT IN (SELECT id FROM runs);"));
+        discard(exec_sql_quiet(db.db_ptr, "DELETE FROM tree_meta WHERE run_id NOT IN (SELECT id FROM runs);"));
+        discard(exec_sql_quiet(db.db_ptr, "DELETE FROM events WHERE run_id NOT IN (SELECT id FROM runs);"));
+
+        if(exec_sql(db.db_ptr, "COMMIT;") != 0i32) {
+            discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        } else if(purged_snaps > 0i32 or { purged_runs > 0i32 }) {
+            discard(exec_sql_quiet(db.db_ptr, "PRAGMA incremental_vacuum(0);"));
+            let mut msg = String::from_str("[pelagic-db] Purged ");
+            push_i64_dec(&mut msg, purged_runs as i64);
+            String::push_str(&mut msg, " incompatible legacy run(s) & ");
+            push_i64_dec(&mut msg, purged_snaps as i64);
+            String::push_str(&mut msg, " snapshot(s) (fmt_ver != ");
+            push_i64_dec(&mut msg, PELAGIC_FMT_VER as i64);
+            String::push_str(&mut msg, "; Zoo specimens preserved)\n");
+            log_stderr(String::as_str(&msg));
+        } else {
+            ()
+        };
+    };
+
+    if(not(force_new)) {
+        let st = prepare_stmt(
+            db.db_ptr,
+            "SELECT s.run_id, s.id, COALESCE(r.world_cfg, 132618), COALESCE(r.sim_flags, 105)  FROM snapshots s INNER JOIN runs r ON r.id = s.run_id  WHERE s.fmt_ver = ? AND r.fmt_ver = ?  ORDER BY s.id DESC LIMIT 1;"
+        );
+        if(st != 0usize) {
+            unsafe {
+                discard(sqlite3_bind_int(st, 1i32, PELAGIC_FMT_VER));
+                discard(sqlite3_bind_int(st, 2i32, PELAGIC_FMT_VER));
+                if(sqlite3_step(st) == SQLITE_ROW) {
+                    db.run_id = sqlite3_column_int64(st, 0i32);
+                    db.cur_snap_id = sqlite3_column_int64(st, 1i32);
+                    db.world_cfg = sqlite3_column_int64(st, 2i32) as u32;
+                    db.sim_flags = sqlite3_column_int64(st, 3i32) as u32;
+                };
+                discard(sqlite3_finalize(st));
+            };
+        };
+    };
+
+    if(db.run_id == 0i64) {
+        let def_name = build_run_name(default_world_cfg);
+        let st = prepare_stmt(
+            db.db_ptr,
+            "INSERT INTO runs(created_at, seed, world_cfg, sim_flags, name, fmt_ver) VALUES(?, ?, ?, ?, ?, ?);"
+        );
+        if(st == 0usize) {
+            return(-3i32, @db_open);
+        };
+        unsafe {
+            discard(sqlite3_bind_int64(st, 1i32, now_unix_sec()));
+            discard(sqlite3_bind_int64(st, 2i32, seed as i64));
+            discard(sqlite3_bind_int64(st, 3i32, default_world_cfg as i64));
+            discard(sqlite3_bind_int64(st, 4i32, db.sim_flags as i64));
+            discard(bind_text_str(st, 5i32, String::as_str(&def_name)));
+            discard(sqlite3_bind_int(st, 6i32, PELAGIC_FMT_VER));
+            let rc = sqlite3_step(st);
+            discard(sqlite3_finalize(st));
+            if(rc != SQLITE_DONE) {
+                return(-4i32, @db_open);
+            };
+            db.run_id = sqlite3_last_insert_rowid(db.db_ptr);
+        };
+        db.cur_snap_id = 0i64;
+        db.world_cfg = default_world_cfg;
+
+        let mut msg = String::from_str("[pelagic-db] Opened ");
+        String::push_str(&mut msg, effective_path);
+        String::push_str(&mut msg, " (new run #");
+        push_i64_dec(&mut msg, db.run_id);
+        String::push_str(&mut msg, ", fmt_ver=");
+        push_i64_dec(&mut msg, PELAGIC_FMT_VER as i64);
+        String::push_str(&mut msg, ", world_cfg=0x");
+        push_u32_hex(&mut msg, db.world_cfg);
+        String::push_str(&mut msg, ", sim_flags=0x");
+        push_u32_hex(&mut msg, db.sim_flags);
+        String::push_str(&mut msg, ")\n");
+        log_stderr(String::as_str(&msg));
+    } else {
+        let st = prepare_stmt(
+            db.db_ptr,
+            "SELECT COUNT(*) FROM snapshots WHERE run_id=? AND fmt_ver=?;"
+        );
+        if(st != 0usize) {
+            unsafe {
+                discard(sqlite3_bind_int64(st, 1i32, db.run_id));
+                discard(sqlite3_bind_int(st, 2i32, PELAGIC_FMT_VER));
+                if(sqlite3_step(st) == SQLITE_ROW) {
+                    db.snap_count = sqlite3_column_int(st, 0i32);
+                };
+                discard(sqlite3_finalize(st));
+            };
+        };
+        let mut msg = String::from_str("[pelagic-db] Opened ");
+        String::push_str(&mut msg, effective_path);
+        String::push_str(&mut msg, " (resuming run #");
+        push_i64_dec(&mut msg, db.run_id);
+        String::push_str(&mut msg, ", fmt_ver=");
+        push_i64_dec(&mut msg, PELAGIC_FMT_VER as i64);
+        String::push_str(&mut msg, ", latest snapshot #");
+        push_i64_dec(&mut msg, db.cur_snap_id);
+        String::push_str(&mut msg, ", ");
+        push_i64_dec(&mut msg, db.snap_count as i64);
+        String::push_str(&mut msg, " saved, world_cfg=0x");
+        push_u32_hex(&mut msg, db.world_cfg);
+        String::push_str(&mut msg, ", sim_flags=0x");
+        push_u32_hex(&mut msg, db.sim_flags);
+        String::push_str(&mut msg, ")\n");
+        log_stderr(String::as_str(&msg));
+    };
+
+    db_refresh_caches(db);
+    0i32
+}
+
+pub fn db_close(db: &mut PelagicDb) {
+    if(db.db_ptr != 0usize) {
+        unsafe { discard(sqlite3_close(db.db_ptr)); };
+        db.db_ptr = 0usize;
+    };
+    db.run_id = 0i64;
+    db.cur_snap_id = 0i64;
+    db.snap_count = 0i32;
+    db.sim_flags = SIM_FLAG_DEFAULT;
+    Vec::clear(&mut db.runs);
+    Vec::clear(&mut db.specimens);
+    Vec::clear(&mut db.events);
+}
+
+pub fn db_is_open(db: &PelagicDb) -> Bool { db.db_ptr != 0usize }
+pub fn db_fmt_ver() -> i32 { PELAGIC_FMT_VER }
+pub fn db_has_resume(db: &PelagicDb) -> Bool { db.cur_snap_id > 0i64 }
+pub fn db_run_id(db: &PelagicDb) -> i64 { db.run_id }
+pub fn db_cur_snap_id(db: &PelagicDb) -> i64 { db.cur_snap_id }
+pub fn db_snap_count(db: &PelagicDb) -> i32 { db.snap_count }
+pub fn db_world_cfg(db: &PelagicDb) -> u32 { db.world_cfg }
+pub fn db_sim_flags(db: &PelagicDb) -> u32 { db.sim_flags }
+pub fn db_run_count(db: &PelagicDb) -> i32 { Vec::len(&db.runs) as i32 }
+pub fn db_specimen_count(db: &PelagicDb) -> i32 { Vec::len(&db.specimens) as i32 }
+pub fn db_event_count(db: &PelagicDb) -> i32 { Vec::len(&db.events) as i32 }
+
+pub fn db_auto_vacuum_mode(db: &PelagicDb) -> i32 {
+    if(db.db_ptr == 0usize) {
+        -1i32
+    } else {
+        let st = prepare_stmt(db.db_ptr, "PRAGMA auto_vacuum;");
+        if(st == 0usize) {
+            -1i32
+        } else {
+            let mut mode = 0i32;
+            unsafe {
+                if(sqlite3_step(st) == SQLITE_ROW) {
+                    mode = sqlite3_column_int(st, 0i32);
+                };
+                discard(sqlite3_finalize(st));
+            };
+            mode
+        }
+    }
+}
+
+pub fn db_exec_raw(db: &PelagicDb, sql: &str) -> i32 {
+    if(db.db_ptr == 0usize) { -1i32 } else { exec_sql(db.db_ptr, sql) }
+}
+
+pub fn db_set_sim_flags(db: &mut PelagicDb, sim_flags: u32) {
+    db.sim_flags = sim_flags;
+    if(db.db_ptr != 0usize and { db.run_id > 0i64 }) {
+        let st = prepare_stmt(db.db_ptr, "UPDATE runs SET sim_flags=? WHERE id=?;");
+        if(st != 0usize) {
+            unsafe {
+                discard(sqlite3_bind_int64(st, 1i32, sim_flags as i64));
+                discard(sqlite3_bind_int64(st, 2i32, db.run_id));
+                discard(sqlite3_step(st));
+                discard(sqlite3_finalize(st));
+            };
+        };
+        db_refresh_caches(db);
+    };
+}
+
+pub fn db_set_run_label(db: &mut PelagicDb, genesis_mode: i32, sim_flags: u32) {
+    db.sim_flags = sim_flags;
+    if(db.db_ptr != 0usize and { db.run_id > 0i64 }) {
+        let label = build_lab_notebook_name(db.world_cfg, genesis_mode, sim_flags);
+        let st = prepare_stmt(db.db_ptr, "UPDATE runs SET name=?, sim_flags=? WHERE id=?;");
+        if(st != 0usize) {
+            unsafe {
+                discard(bind_text_str(st, 1i32, String::as_str(&label)));
+                discard(sqlite3_bind_int64(st, 2i32, sim_flags as i64));
+                discard(sqlite3_bind_int64(st, 3i32, db.run_id));
+                discard(sqlite3_step(st));
+                discard(sqlite3_finalize(st));
+            };
+        };
+        db_refresh_caches(db);
+    };
+}
+
+pub fn db_start_new_run(db: &mut PelagicDb, seed: u64, world_cfg: u32) -> i32 {
+    if(db.db_ptr == 0usize) {
+        return(-1i32, @db_start_new_run);
+    };
+    let def_name = build_run_name(world_cfg);
+    let st = prepare_stmt(
+        db.db_ptr,
+        "INSERT INTO runs(created_at, seed, world_cfg, sim_flags, name, fmt_ver) VALUES(?, ?, ?, ?, ?, ?);"
+    );
+    if(st == 0usize) {
+        return(-2i32, @db_start_new_run);
+    };
+    unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, now_unix_sec()));
+        discard(sqlite3_bind_int64(st, 2i32, seed as i64));
+        discard(sqlite3_bind_int64(st, 3i32, world_cfg as i64));
+        discard(sqlite3_bind_int64(st, 4i32, db.sim_flags as i64));
+        discard(bind_text_str(st, 5i32, String::as_str(&def_name)));
+        discard(sqlite3_bind_int(st, 6i32, PELAGIC_FMT_VER));
+        let rc = sqlite3_step(st);
+        discard(sqlite3_finalize(st));
+        if(rc != SQLITE_DONE) {
+            return(-3i32, @db_start_new_run);
+        };
+        db.run_id = sqlite3_last_insert_rowid(db.db_ptr);
+    };
+    db.cur_snap_id = 0i64;
+    db.snap_count = 0i32;
+    db.world_cfg = world_cfg;
+    db_refresh_caches(db);
+    0i32
+}
+
+// ============================================================================
+// Zstd + CUDA Compression / Decompression Helpers
+// ============================================================================
+
+struct CompressedBuf {
+    ptr: usize,
+    len: usize,
+    rc: i32
+}
+
+fn free_compressed(b: &CompressedBuf) {
+    if(b.ptr != 0usize) {
+        unsafe { free(b.ptr); };
+    };
+}
+
+fn compress_host_ptr(src_ptr: usize, raw_bytes: usize) -> CompressedBuf {
+    if(src_ptr == 0usize or { raw_bytes == 0usize }) {
+        CompressedBuf { ptr: 0usize, len: 0usize, rc: -1i32 }
+    } else {
+        let cap = unsafe { ZSTD_compressBound(raw_bytes) };
+        let dst = unsafe { malloc(cap) };
+        if(dst == 0usize) {
+            CompressedBuf { ptr: 0usize, len: 0usize, rc: -3i32 }
+        } else {
+            let csz = unsafe { ZSTD_compress(dst, cap, src_ptr, raw_bytes, 1i32) };
+            if(unsafe { ZSTD_isError(csz) } != 0u32) {
+                unsafe { free(dst); };
+                CompressedBuf { ptr: 0usize, len: 0usize, rc: -4i32 }
+            } else {
+                CompressedBuf { ptr: dst, len: csz, rc: 0i32 }
+            }
+        }
+    }
+}
+
+fn compress_dptr(dptr: u64, raw_bytes: usize) -> CompressedBuf {
+    if(dptr == 0u64 or { raw_bytes == 0usize }) {
+        CompressedBuf { ptr: 0usize, len: 0usize, rc: -1i32 }
+    } else {
+        let raw = unsafe { malloc(raw_bytes) };
+        if(raw == 0usize) {
+            CompressedBuf { ptr: 0usize, len: 0usize, rc: -1i32 }
+        } else {
+            let crc = unsafe { cuMemcpyDtoH_v2(raw, dptr, raw_bytes) };
+            if(crc != CUDA_SUCCESS) {
+                unsafe { free(raw); };
+                CompressedBuf { ptr: 0usize, len: 0usize, rc: -2i32 }
+            } else {
+                let res = compress_host_ptr(raw, raw_bytes);
+                unsafe { free(raw); };
+                res
+            }
+        }
+    }
+}
+
+fn decompress_to_host_ptr(
+    blob_ptr: usize, blob_len: usize, dst_ptr: usize, expected_bytes: usize
+) -> i32 {
+    if(blob_ptr == 0usize or { blob_len == 0usize } or { dst_ptr == 0usize } or { expected_bytes == 0usize }) {
+        -1i32
+    } else {
+        let dsz = unsafe { ZSTD_decompress(dst_ptr, expected_bytes, blob_ptr, blob_len) };
+        if(unsafe { ZSTD_isError(dsz) } != 0u32 or { dsz != expected_bytes }) {
+            -2i32
+        } else {
+            0i32
+        }
+    }
+}
+
+fn decompress_to_dptr(
+    blob_ptr: usize, blob_len: usize, dptr: u64, expected_bytes: usize
+) -> i32 {
+    if(blob_ptr == 0usize or { blob_len == 0usize } or { dptr == 0u64 } or { expected_bytes == 0usize }) {
+        -1i32
+    } else {
+        let raw = unsafe { malloc(expected_bytes) };
+        if(raw == 0usize) {
+            -1i32
+        } else {
+            let drc = decompress_to_host_ptr(blob_ptr, blob_len, raw, expected_bytes);
+            if(drc != 0i32) {
+                unsafe { free(raw); };
+                -2i32
+            } else {
+                let crc = unsafe { cuMemcpyHtoD_v2(dptr, raw, expected_bytes) };
+                unsafe { free(raw); };
+                if(crc == CUDA_SUCCESS) { 0i32 } else { -3i32 }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Snapshots (Atomic Rolling Autosave Compaction + Bookmarks + Daily Archives)
+// ============================================================================
+
+fn save_snapshot_compressed_blobs(
+    db: &mut PelagicDb,
+    tick: u64,
+    pop: i32,
+    max_gen: i32,
+    plasticity: i32,
+    upkeep_scale: f32,
+    bookmarked: i32,
+    cf: &CompressedBuf,
+    co: &CompressedBuf,
+    cb: &CompressedBuf,
+    cw: &CompressedBuf,
+    cbd: &CompressedBuf,
+    ce: &CompressedBuf
+) -> i32 {
+    // Atomic rolling autosave compaction inside a single transaction:
+    //   bookmarked == 0: rolling autosave — delete prior rolling autosave(s) for this run
+    //                    before inserting the new one so SQLite immediately reuses freed pages
+    //                    while AUTOINCREMENT advances cur_snap_id monotonically.
+    //   bookmarked == 1: explicit F5 user bookmark — NEVER auto-pruned.
+    //   bookmarked == 2: daily 24-sim-hour archive — NEVER auto-pruned.
+    if(exec_sql(db.db_ptr, "BEGIN IMMEDIATE;") != 0i32) {
+        return(-10i32, @save_snapshot_compressed_blobs);
+    };
+
+    let mut pruned_auto = 0i32;
+    if(bookmarked == 0i32) {
+        let pr = prepare_stmt(
+            db.db_ptr,
+            "DELETE FROM snapshots WHERE run_id=? AND bookmarked=0;"
+        );
+        if(pr == 0usize) {
+            discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+            return(-10i32, @save_snapshot_compressed_blobs);
+        };
+        let prc = unsafe {
+            discard(sqlite3_bind_int64(pr, 1i32, db.run_id));
+            let r = sqlite3_step(pr);
+            discard(sqlite3_finalize(pr));
+            r
+        };
+        if(prc != SQLITE_DONE) {
+            discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+            return(-10i32, @save_snapshot_compressed_blobs);
+        };
+        pruned_auto = unsafe { sqlite3_changes(db.db_ptr) };
+    };
+
+    let st = prepare_stmt(
+        db.db_ptr,
+        "INSERT INTO snapshots(run_id, tick, pop, max_gen, plasticity, upkeep_scale, bookmarked, created_at, fluid_zstd, org_zstd, brain_zstd, weights_zstd, body_zstd, env_zstd, fmt_ver) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);"
+    );
+    if(st == 0usize) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-10i32, @save_snapshot_compressed_blobs);
+    };
+
+    let rc = unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, db.run_id));
+        discard(sqlite3_bind_int64(st, 2i32, tick as i64));
+        discard(sqlite3_bind_int(st, 3i32, pop));
+        discard(sqlite3_bind_int(st, 4i32, max_gen));
+        discard(sqlite3_bind_int(st, 5i32, plasticity));
+        discard(sqlite3_bind_double(st, 6i32, upkeep_scale as f64));
+        discard(sqlite3_bind_int(st, 7i32, bookmarked));
+        discard(sqlite3_bind_int64(st, 8i32, now_unix_sec()));
+        discard(sqlite3_bind_blob(st, 9i32, cf.ptr, cf.len as i32, SQLITE_STATIC));
+        discard(sqlite3_bind_blob(st, 10i32, co.ptr, co.len as i32, SQLITE_STATIC));
+        discard(sqlite3_bind_blob(st, 11i32, cb.ptr, cb.len as i32, SQLITE_STATIC));
+        discard(sqlite3_bind_blob(st, 12i32, cw.ptr, cw.len as i32, SQLITE_STATIC));
+        if(cbd.ptr != 0usize and { cbd.len > 0usize }) {
+            discard(sqlite3_bind_blob(st, 13i32, cbd.ptr, cbd.len as i32, SQLITE_STATIC));
+        } else {
+            discard(sqlite3_bind_null(st, 13i32));
+        };
+        if(ce.ptr != 0usize and { ce.len > 0usize }) {
+            discard(sqlite3_bind_blob(st, 14i32, ce.ptr, ce.len as i32, SQLITE_STATIC));
+        } else {
+            discard(sqlite3_bind_null(st, 14i32));
+        };
+        discard(sqlite3_bind_int(st, 15i32, PELAGIC_FMT_VER));
+        let step_rc = sqlite3_step(st);
+        discard(sqlite3_finalize(st));
+        step_rc
+    };
+
+    if(rc != SQLITE_DONE) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-5i32, @save_snapshot_compressed_blobs);
+    };
+
+    let new_snap_id = unsafe { sqlite3_last_insert_rowid(db.db_ptr) };
+    if(exec_sql(db.db_ptr, "COMMIT;") != 0i32) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-6i32, @save_snapshot_compressed_blobs);
+    };
+
+    db.cur_snap_id = new_snap_id;
+
+    // Reclaim any leftover freed pages back to disk when rolling autosave(s) were replaced
+    if(pruned_auto > 0i32) {
+        discard(exec_sql_quiet(db.db_ptr, "PRAGMA incremental_vacuum(0);"));
+    };
+
+    let cs = prepare_stmt(
+        db.db_ptr,
+        "SELECT COUNT(*) FROM snapshots WHERE run_id=? AND fmt_ver=?;"
+    );
+    if(cs != 0usize) {
+        unsafe {
+            discard(sqlite3_bind_int64(cs, 1i32, db.run_id));
+            discard(sqlite3_bind_int(cs, 2i32, PELAGIC_FMT_VER));
+            if(sqlite3_step(cs) == SQLITE_ROW) {
+                db.snap_count = sqlite3_column_int(cs, 0i32);
+            };
+            discard(sqlite3_finalize(cs));
+        };
+    };
+    db_refresh_caches(db);
+    ((cf.len + co.len + cb.len + cw.len + cbd.len + ce.len) / 1024usize) as i32
+}
+
+pub fn db_save_snapshot_ext(
+    db: &mut PelagicDb,
+    tick: u64,
+    pop: i32,
+    max_gen: i32,
+    plasticity: i32,
+    upkeep_scale: f32,
+    bookmarked: i32,
+    d_fluid: u64, fluid_bytes: usize,
+    d_org: u64, org_bytes: usize,
+    d_brain: u64, brain_bytes: usize,
+    d_weights: u64, weights_bytes: usize,
+    d_body: u64, body_bytes: usize,
+    d_env: u64, env_bytes: usize
+) -> i32 {
+    if(db.db_ptr == 0usize) {
+        return(-1i32, @db_save_snapshot_ext);
+    };
+
+    let empty = CompressedBuf { ptr: 0usize, len: 0usize, rc: 0i32 };
+    let cf = compress_dptr(d_fluid, fluid_bytes);
+    if(cf.rc != 0i32) {
+        free_compressed(&cf);
+        return(-10i32, @db_save_snapshot_ext);
+    };
+    let co = compress_dptr(d_org, org_bytes);
+    if(co.rc != 0i32) {
+        free_compressed(&cf); free_compressed(&co);
+        return(-10i32, @db_save_snapshot_ext);
+    };
+    let cb = compress_dptr(d_brain, brain_bytes);
+    if(cb.rc != 0i32) {
+        free_compressed(&cf); free_compressed(&co); free_compressed(&cb);
+        return(-10i32, @db_save_snapshot_ext);
+    };
+    let cw = compress_dptr(d_weights, weights_bytes);
+    if(cw.rc != 0i32) {
+        free_compressed(&cf); free_compressed(&co); free_compressed(&cb); free_compressed(&cw);
+        return(-10i32, @db_save_snapshot_ext);
+    };
+    let cbd = if(d_body != 0u64 and { body_bytes > 0usize }) {
+        compress_dptr(d_body, body_bytes)
+    } else {
+        CompressedBuf { ptr: empty.ptr, len: empty.len, rc: 0i32 }
+    };
+    if(cbd.rc != 0i32) {
+        free_compressed(&cf); free_compressed(&co); free_compressed(&cb);
+        free_compressed(&cw); free_compressed(&cbd);
+        return(-10i32, @db_save_snapshot_ext);
+    };
+    let ce = if(d_env != 0u64 and { env_bytes > 0usize }) {
+        compress_dptr(d_env, env_bytes)
+    } else {
+        CompressedBuf { ptr: 0usize, len: 0usize, rc: 0i32 }
+    };
+    if(ce.rc != 0i32) {
+        free_compressed(&cf); free_compressed(&co); free_compressed(&cb);
+        free_compressed(&cw); free_compressed(&cbd); free_compressed(&ce);
+        return(-10i32, @db_save_snapshot_ext);
+    };
+
+    let res = save_snapshot_compressed_blobs(
+        db, tick, pop, max_gen, plasticity, upkeep_scale, bookmarked,
+        &cf, &co, &cb, &cw, &cbd, &ce
+    );
+    free_compressed(&cf);
+    free_compressed(&co);
+    free_compressed(&cb);
+    free_compressed(&cw);
+    free_compressed(&cbd);
+    free_compressed(&ce);
+    res
+}
+
+pub fn db_save_snapshot(
+    db: &mut PelagicDb,
+    tick: u64,
+    pop: i32,
+    max_gen: i32,
+    plasticity: i32,
+    upkeep_scale: f32,
+    bookmarked: i32,
+    d_fluid: u64, fluid_bytes: usize,
+    d_org: u64, org_bytes: usize,
+    d_brain: u64, brain_bytes: usize,
+    d_weights: u64, weights_bytes: usize,
+    d_body: u64, body_bytes: usize
+) -> i32 {
+    db_save_snapshot_ext(
+        db, tick, pop, max_gen, plasticity, upkeep_scale, bookmarked,
+        d_fluid, fluid_bytes,
+        d_org, org_bytes,
+        d_brain, brain_bytes,
+        d_weights, weights_bytes,
+        d_body, body_bytes,
+        0u64, 0usize
+    )
+}
+
+// Host-buffer variant sharing the exact same SQL compaction + Zstd path (useful for CPU tests/tools)
+pub fn db_save_snapshot_host(
+    db: &mut PelagicDb,
+    tick: u64,
+    pop: i32,
+    max_gen: i32,
+    plasticity: i32,
+    upkeep_scale: f32,
+    bookmarked: i32,
+    fluid: &[u8],
+    org: &[u8],
+    brain: &[u8],
+    weights: &[u8],
+    body: &[u8],
+    env: &[u8]
+) -> i32 {
+    if(db.db_ptr == 0usize) {
+        return(-1i32, @db_save_snapshot_host);
+    };
+    let cf = compress_host_ptr(ptr_mut_address(fluid.as_ptr()), fluid.len());
+    if(cf.rc != 0i32) { free_compressed(&cf); return(-10i32, @db_save_snapshot_host); };
+    let co = compress_host_ptr(ptr_mut_address(org.as_ptr()), org.len());
+    if(co.rc != 0i32) { free_compressed(&cf); free_compressed(&co); return(-10i32, @db_save_snapshot_host); };
+    let cb = compress_host_ptr(ptr_mut_address(brain.as_ptr()), brain.len());
+    if(cb.rc != 0i32) {
+        free_compressed(&cf); free_compressed(&co); free_compressed(&cb);
+        return(-10i32, @db_save_snapshot_host);
+    };
+    let cw = compress_host_ptr(ptr_mut_address(weights.as_ptr()), weights.len());
+    if(cw.rc != 0i32) {
+        free_compressed(&cf); free_compressed(&co); free_compressed(&cb); free_compressed(&cw);
+        return(-10i32, @db_save_snapshot_host);
+    };
+    let cbd = if(body.len() > 0usize) {
+        compress_host_ptr(ptr_mut_address(body.as_ptr()), body.len())
+    } else {
+        CompressedBuf { ptr: 0usize, len: 0usize, rc: 0i32 }
+    };
+    if(cbd.rc != 0i32) {
+        free_compressed(&cf); free_compressed(&co); free_compressed(&cb);
+        free_compressed(&cw); free_compressed(&cbd);
+        return(-10i32, @db_save_snapshot_host);
+    };
+    let ce = if(env.len() > 0usize) {
+        compress_host_ptr(ptr_mut_address(env.as_ptr()), env.len())
+    } else {
+        CompressedBuf { ptr: 0usize, len: 0usize, rc: 0i32 }
+    };
+    if(ce.rc != 0i32) {
+        free_compressed(&cf); free_compressed(&co); free_compressed(&cb);
+        free_compressed(&cw); free_compressed(&cbd); free_compressed(&ce);
+        return(-10i32, @db_save_snapshot_host);
+    };
+    let res = save_snapshot_compressed_blobs(
+        db, tick, pop, max_gen, plasticity, upkeep_scale, bookmarked,
+        &cf, &co, &cb, &cw, &cbd, &ce
+    );
+    free_compressed(&cf);
+    free_compressed(&co);
+    free_compressed(&cb);
+    free_compressed(&cw);
+    free_compressed(&cbd);
+    free_compressed(&ce);
+    res
+}
+
+fn load_snap_stmt(
+    db: &mut PelagicDb,
+    st: usize,
+    out_tick: &mut u64,
+    out_plasticity: &mut i32,
+    out_upkeep: &mut f32,
+    d_fluid: u64, fluid_bytes: usize,
+    d_org: u64, org_bytes: usize,
+    d_brain: u64, brain_bytes: usize,
+    d_weights: u64, weights_bytes: usize,
+    d_body: u64, body_bytes: usize,
+    d_env: u64, env_bytes: usize
+) -> i32 {
+    let sid = unsafe { sqlite3_column_int64(st, 0i32) };
+    let tick = unsafe { sqlite3_column_int64(st, 1i32) };
+    let plast = unsafe { sqlite3_column_int(st, 2i32) };
+    let upkeep = (unsafe { sqlite3_column_double(st, 3i32) }) as f32;
+
+    let bf = unsafe { sqlite3_column_blob(st, 4i32) };
+    let lbf = unsafe { sqlite3_column_bytes(st, 4i32) };
+    let bo = unsafe { sqlite3_column_blob(st, 5i32) };
+    let lbo = unsafe { sqlite3_column_bytes(st, 5i32) };
+    let bb = unsafe { sqlite3_column_blob(st, 6i32) };
+    let lbb = unsafe { sqlite3_column_bytes(st, 6i32) };
+    let bw = unsafe { sqlite3_column_blob(st, 7i32) };
+    let lbw = unsafe { sqlite3_column_bytes(st, 7i32) };
+    let bd = unsafe { sqlite3_column_blob(st, 8i32) };
+    let lbd = unsafe { sqlite3_column_bytes(st, 8i32) };
+    let be = unsafe { sqlite3_column_blob(st, 9i32) };
+    let lbe = unsafe { sqlite3_column_bytes(st, 9i32) };
+
+    if(lbf <= 0i32 or { decompress_to_dptr(bf, lbf as usize, d_fluid, fluid_bytes) != 0i32 }) {
+        return(-11i32, @load_snap_stmt);
+    };
+    if(lbo <= 0i32 or { decompress_to_dptr(bo, lbo as usize, d_org, org_bytes) != 0i32 }) {
+        return(-12i32, @load_snap_stmt);
+    };
+    if(lbb <= 0i32 or { decompress_to_dptr(bb, lbb as usize, d_brain, brain_bytes) != 0i32 }) {
+        return(-13i32, @load_snap_stmt);
+    };
+    if(lbw <= 0i32 or { decompress_to_dptr(bw, lbw as usize, d_weights, weights_bytes) != 0i32 }) {
+        return(-14i32, @load_snap_stmt);
+    };
+
+    let mut legacy_body = 0i32;
+    if(d_body != 0u64 and { body_bytes > 0usize }) {
+        if(bd != 0usize and { lbd > 0i32 }) {
+            if(decompress_to_dptr(bd, lbd as usize, d_body, body_bytes) != 0i32) {
+                legacy_body = 1i32;
+            };
+        } else {
+            legacy_body = 1i32;
+        };
+    };
+
+    if(d_env != 0u64 and { env_bytes > 0usize }) {
+        if(be != 0usize and { lbe > 0i32 }) {
+            if(decompress_to_dptr(be, lbe as usize, d_env, env_bytes) != 0i32) {
+                unsafe { discard(cuMemsetD8_v2(d_env, 0u8, env_bytes)); };
+            };
+        } else {
+            unsafe { discard(cuMemsetD8_v2(d_env, 0u8, env_bytes)); };
+        };
+    };
+
+    db.cur_snap_id = sid;
+    *out_tick = tick as u64;
+    *out_plasticity = plast;
+    *out_upkeep = upkeep;
+    legacy_body
+}
+
+pub fn db_load_snapshot_by_id(
+    db: &mut PelagicDb,
+    snap_id: i64,
+    out_tick: &mut u64,
+    out_plasticity: &mut i32,
+    out_upkeep: &mut f32,
+    d_fluid: u64, fluid_bytes: usize,
+    d_org: u64, org_bytes: usize,
+    d_brain: u64, brain_bytes: usize,
+    d_weights: u64, weights_bytes: usize,
+    d_body: u64, body_bytes: usize,
+    d_env: u64, env_bytes: usize
+) -> i32 {
+    if(db.db_ptr == 0usize) {
+        return(-1i32, @db_load_snapshot_by_id);
+    };
+    let sql = if(snap_id <= 0i64) {
+        "SELECT id, tick, plasticity, upkeep_scale, fluid_zstd, org_zstd, brain_zstd, weights_zstd, body_zstd, env_zstd  FROM snapshots WHERE run_id=? AND fmt_ver=? ORDER BY id DESC LIMIT 1;"
+    } else {
+        "SELECT id, tick, plasticity, upkeep_scale, fluid_zstd, org_zstd, brain_zstd, weights_zstd, body_zstd, env_zstd  FROM snapshots WHERE id=? AND fmt_ver=? LIMIT 1;"
+    };
+    let st = prepare_stmt(db.db_ptr, sql);
+    if(st == 0usize) {
+        return(-2i32, @db_load_snapshot_by_id);
+    };
+    let bind_id = if(snap_id <= 0i64) { db.run_id } else { snap_id };
+    unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, bind_id));
+        discard(sqlite3_bind_int(st, 2i32, PELAGIC_FMT_VER));
+    };
+    let mut rc = -3i32;
+    if(unsafe { sqlite3_step(st) } == SQLITE_ROW) {
+        rc = load_snap_stmt(
+            db, st, out_tick, out_plasticity, out_upkeep,
+            d_fluid, fluid_bytes, d_org, org_bytes, d_brain, brain_bytes,
+            d_weights, weights_bytes, d_body, body_bytes, d_env, env_bytes
+        );
+    };
+    unsafe { discard(sqlite3_finalize(st)); };
+    rc
+}
+
+pub fn db_load_snapshot(
+    db: &mut PelagicDb,
+    mode: i32,
+    out_tick: &mut u64,
+    out_plasticity: &mut i32,
+    out_upkeep: &mut f32,
+    d_fluid: u64, fluid_bytes: usize,
+    d_org: u64, org_bytes: usize,
+    d_brain: u64, brain_bytes: usize,
+    d_weights: u64, weights_bytes: usize,
+    d_body: u64, body_bytes: usize
+) -> i32 {
+    if(mode == 0i32) {
+        return(
+            db_load_snapshot_by_id(
+                db, 0i64, out_tick, out_plasticity, out_upkeep,
+                d_fluid, fluid_bytes, d_org, org_bytes, d_brain, brain_bytes,
+                d_weights, weights_bytes, d_body, body_bytes, 0u64, 0usize
+            ),
+            @db_load_snapshot
+        );
+    };
+    if(db.db_ptr == 0usize) {
+        return(-1i32, @db_load_snapshot);
+    };
+    let sql = if(mode < 0i32) {
+        "SELECT id FROM snapshots WHERE run_id=? AND fmt_ver=? AND id < ? ORDER BY id DESC LIMIT 1;"
+    } else {
+        "SELECT id FROM snapshots WHERE run_id=? AND fmt_ver=? AND id > ? ORDER BY id ASC LIMIT 1;"
+    };
+    let st = prepare_stmt(db.db_ptr, sql);
+    if(st == 0usize) {
+        return(-2i32, @db_load_snapshot);
+    };
+    let mut target_id = 0i64;
+    unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, db.run_id));
+        discard(sqlite3_bind_int(st, 2i32, PELAGIC_FMT_VER));
+        discard(sqlite3_bind_int64(st, 3i32, db.cur_snap_id));
+        if(sqlite3_step(st) == SQLITE_ROW) {
+            target_id = sqlite3_column_int64(st, 0i32);
+        };
+        discard(sqlite3_finalize(st));
+    };
+    if(target_id <= 0i64) {
+        -3i32
+    } else {
+        db_load_snapshot_by_id(
+            db, target_id, out_tick, out_plasticity, out_upkeep,
+            d_fluid, fluid_bytes, d_org, org_bytes, d_brain, brain_bytes,
+            d_weights, weights_bytes, d_body, body_bytes, 0u64, 0usize
+        )
+    }
+}
+
+pub fn db_load_snapshot_by_id_host(
+    db: &mut PelagicDb,
+    snap_id: i64,
+    out_tick: &mut u64,
+    out_plasticity: &mut i32,
+    out_upkeep: &mut f32,
+    out_fluid: &mut Vec<u8>,
+    out_org: &mut Vec<u8>,
+    out_brain: &mut Vec<u8>,
+    out_weights: &mut Vec<u8>,
+    out_body: &mut Vec<u8>,
+    out_env: &mut Vec<u8>
+) -> i32 {
+    if(db.db_ptr == 0usize) {
+        return(-1i32, @db_load_snapshot_by_id_host);
+    };
+    let sql = if(snap_id <= 0i64) {
+        "SELECT id, tick, plasticity, upkeep_scale, fluid_zstd, org_zstd, brain_zstd, weights_zstd, body_zstd, env_zstd  FROM snapshots WHERE run_id=? AND fmt_ver=? ORDER BY id DESC LIMIT 1;"
+    } else {
+        "SELECT id, tick, plasticity, upkeep_scale, fluid_zstd, org_zstd, brain_zstd, weights_zstd, body_zstd, env_zstd  FROM snapshots WHERE id=? AND fmt_ver=? LIMIT 1;"
+    };
+    let st = prepare_stmt(db.db_ptr, sql);
+    if(st == 0usize) {
+        return(-2i32, @db_load_snapshot_by_id_host);
+    };
+    let bind_id = if(snap_id <= 0i64) { db.run_id } else { snap_id };
+    unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, bind_id));
+        discard(sqlite3_bind_int(st, 2i32, PELAGIC_FMT_VER));
+    };
+    if(unsafe { sqlite3_step(st) } != SQLITE_ROW) {
+        unsafe { discard(sqlite3_finalize(st)); };
+        return(-3i32, @db_load_snapshot_by_id_host);
+    };
+    let sid = unsafe { sqlite3_column_int64(st, 0i32) };
+    let tick = unsafe { sqlite3_column_int64(st, 1i32) };
+    let plast = unsafe { sqlite3_column_int(st, 2i32) };
+    let upkeep = (unsafe { sqlite3_column_double(st, 3i32) }) as f32;
+
+    let bf = unsafe { sqlite3_column_blob(st, 4i32) };
+    let lbf = unsafe { sqlite3_column_bytes(st, 4i32) };
+    let bo = unsafe { sqlite3_column_blob(st, 5i32) };
+    let lbo = unsafe { sqlite3_column_bytes(st, 5i32) };
+    let bb = unsafe { sqlite3_column_blob(st, 6i32) };
+    let lbb = unsafe { sqlite3_column_bytes(st, 6i32) };
+    let bw = unsafe { sqlite3_column_blob(st, 7i32) };
+    let lbw = unsafe { sqlite3_column_bytes(st, 7i32) };
+    let bd = unsafe { sqlite3_column_blob(st, 8i32) };
+    let lbd = unsafe { sqlite3_column_bytes(st, 8i32) };
+    let be = unsafe { sqlite3_column_blob(st, 9i32) };
+    let lbe = unsafe { sqlite3_column_bytes(st, 9i32) };
+
+    let mut rc = 0i32;
+    if(lbf <= 0i32 or { decompress_to_host_ptr(bf, lbf as usize, cstr_ptr(out_fluid), Vec::len(out_fluid)) != 0i32 }) {
+        rc = -11i32;
+    } else if(lbo <= 0i32 or { decompress_to_host_ptr(bo, lbo as usize, cstr_ptr(out_org), Vec::len(out_org)) != 0i32 }) {
+        rc = -12i32;
+    } else if(lbb <= 0i32 or { decompress_to_host_ptr(bb, lbb as usize, cstr_ptr(out_brain), Vec::len(out_brain)) != 0i32 }) {
+        rc = -13i32;
+    } else if(lbw <= 0i32 or { decompress_to_host_ptr(bw, lbw as usize, cstr_ptr(out_weights), Vec::len(out_weights)) != 0i32 }) {
+        rc = -14i32;
+    } else {
+        if(Vec::len(out_body) > 0usize) {
+            if(bd != 0usize and { lbd > 0i32 }) {
+                if(decompress_to_host_ptr(bd, lbd as usize, cstr_ptr(out_body), Vec::len(out_body)) != 0i32) {
+                    rc = 1i32;
+                };
+            } else {
+                rc = 1i32;
+            };
+        };
+        if(Vec::len(out_env) > 0usize) {
+            if(be != 0usize and { lbe > 0i32 }) {
+                if(decompress_to_host_ptr(be, lbe as usize, cstr_ptr(out_env), Vec::len(out_env)) != 0i32) {
+                    unsafe { ptr_write_bytes(cstr_ptr(out_env), 0u8, Vec::len(out_env)); };
+                };
+            } else {
+                unsafe { ptr_write_bytes(cstr_ptr(out_env), 0u8, Vec::len(out_env)); };
+            };
+        };
+        db.cur_snap_id = sid;
+        *out_tick = tick as u64;
+        *out_plasticity = plast;
+        *out_upkeep = upkeep;
+    };
+    unsafe { discard(sqlite3_finalize(st)); };
+    rc
+}
+
+fn save_stats_compressed(db: &PelagicDb, cs: &CompressedBuf) -> i32 {
+    let st = prepare_stmt(db.db_ptr, "UPDATE snapshots SET stats_zstd=? WHERE id=?;");
+    if(st == 0usize) {
+        return(-3i32, @save_stats_compressed);
+    };
+    let rc = unsafe {
+        discard(sqlite3_bind_blob(st, 1i32, cs.ptr, cs.len as i32, SQLITE_STATIC));
+        discard(sqlite3_bind_int64(st, 2i32, db.cur_snap_id));
+        let r = sqlite3_step(st);
+        discard(sqlite3_finalize(st));
+        r
+    };
+    if(rc != SQLITE_DONE) {
+        -4i32
+    } else {
+        // Reclaim old overflow pages immediately so disk usage stays minimal
+        discard(exec_sql_quiet(db.db_ptr, "PRAGMA incremental_vacuum(0);"));
+        0i32
+    }
+}
+
+pub fn db_save_stats_blob(db: &PelagicDb, stats_dptr: u64, stats_bytes: usize) -> i32 {
+    if(db.db_ptr == 0usize or { db.cur_snap_id <= 0i64 } or { stats_dptr == 0u64 } or { stats_bytes == 0usize }) {
+        return(-1i32, @db_save_stats_blob);
+    };
+    let cs = compress_dptr(stats_dptr, stats_bytes);
+    if(cs.rc != 0i32) {
+        free_compressed(&cs);
+        return(-2i32, @db_save_stats_blob);
+    };
+    let res = save_stats_compressed(db, &cs);
+    free_compressed(&cs);
+    res
+}
+
+pub fn db_save_stats_blob_host(db: &PelagicDb, stats_bytes: &[u8]) -> i32 {
+    if(db.db_ptr == 0usize or { db.cur_snap_id <= 0i64 } or { stats_bytes.len() == 0usize }) {
+        return(-1i32, @db_save_stats_blob_host);
+    };
+    let cs = compress_host_ptr(ptr_mut_address(stats_bytes.as_ptr()), stats_bytes.len());
+    if(cs.rc != 0i32) {
+        free_compressed(&cs);
+        return(-2i32, @db_save_stats_blob_host);
+    };
+    let res = save_stats_compressed(db, &cs);
+    free_compressed(&cs);
+    res
+}
+
+pub fn db_load_stats_blob(db: &PelagicDb, stats_dptr: u64, stats_bytes: usize) -> i32 {
+    if(db.db_ptr == 0usize or { db.cur_snap_id <= 0i64 } or { stats_dptr == 0u64 } or { stats_bytes == 0usize }) {
+        return(-1i32, @db_load_stats_blob);
+    };
+    let st = prepare_stmt(db.db_ptr, "SELECT stats_zstd FROM snapshots WHERE id=? LIMIT 1;");
+    if(st == 0usize) {
+        return(-2i32, @db_load_stats_blob);
+    };
+    let mut rc = 0i32;
+    unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, db.cur_snap_id));
+        if(sqlite3_step(st) == SQLITE_ROW) {
+            if(sqlite3_column_type(st, 0i32) != SQLITE_NULL) {
+                let bs = sqlite3_column_blob(st, 0i32);
+                let lbs = sqlite3_column_bytes(st, 0i32);
+                if(bs != 0usize and { lbs > 0i32 }) {
+                    rc = if(decompress_to_dptr(bs, lbs as usize, stats_dptr, stats_bytes) == 0i32) {
+                        1i32
+                    } else {
+                        -3i32
+                    };
+                };
+            };
+        };
+        discard(sqlite3_finalize(st));
+    };
+    rc
+}
+
+pub fn db_load_stats_blob_host(db: &PelagicDb, out_stats: &mut Vec<u8>) -> i32 {
+    if(db.db_ptr == 0usize or { db.cur_snap_id <= 0i64 } or { Vec::len(out_stats) == 0usize }) {
+        return(-1i32, @db_load_stats_blob_host);
+    };
+    let st = prepare_stmt(db.db_ptr, "SELECT stats_zstd FROM snapshots WHERE id=? LIMIT 1;");
+    if(st == 0usize) {
+        return(-2i32, @db_load_stats_blob_host);
+    };
+    let mut rc = 0i32;
+    unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, db.cur_snap_id));
+        if(sqlite3_step(st) == SQLITE_ROW) {
+            if(sqlite3_column_type(st, 0i32) != SQLITE_NULL) {
+                let bs = sqlite3_column_blob(st, 0i32);
+                let lbs = sqlite3_column_bytes(st, 0i32);
+                if(bs != 0usize and { lbs > 0i32 }) {
+                    let expected = Vec::len(out_stats);
+                    rc = if(decompress_to_host_ptr(bs, lbs as usize, cstr_ptr(out_stats), expected) == 0i32) {
+                        1i32
+                    } else {
+                        -3i32
+                    };
+                };
+            };
+        };
+        discard(sqlite3_finalize(st));
+    };
+    rc
+}
+
+// ============================================================================
+// Census & Life-History Telemetry
+// ============================================================================
+
+pub fn db_log_census(
+    db: &PelagicDb,
+    tick: u64,
+    sim_min: f32,
+    pop: i32,
+    herbs: i32,
+    omnis: i32,
+    carns: i32,
+    avg_arm: f32,
+    avg_jaw: f32,
+    avg_tox: f32,
+    max_gen: i32,
+    births: u64,
+    bites: u64,
+    migs: u64,
+    plasticity: i32
+) -> i32 {
+    if(db.db_ptr == 0usize) {
+        return(-1i32, @db_log_census);
+    };
+    let st = prepare_stmt(
+        db.db_ptr,
+        "INSERT INTO census(run_id, tick, sim_min, pop, herbs, omnis, carns, avg_arm, avg_jaw, avg_tox, max_gen, births, bites, migs, plasticity) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);"
+    );
+    if(st == 0usize) {
+        return(-2i32, @db_log_census);
+    };
+    let rc = unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, db.run_id));
+        discard(sqlite3_bind_int64(st, 2i32, tick as i64));
+        discard(sqlite3_bind_double(st, 3i32, sim_min as f64));
+        discard(sqlite3_bind_int(st, 4i32, pop));
+        discard(sqlite3_bind_int(st, 5i32, herbs));
+        discard(sqlite3_bind_int(st, 6i32, omnis));
+        discard(sqlite3_bind_int(st, 7i32, carns));
+        discard(sqlite3_bind_double(st, 8i32, avg_arm as f64));
+        discard(sqlite3_bind_double(st, 9i32, avg_jaw as f64));
+        discard(sqlite3_bind_double(st, 10i32, avg_tox as f64));
+        discard(sqlite3_bind_int(st, 11i32, max_gen));
+        discard(sqlite3_bind_int64(st, 12i32, births as i64));
+        discard(sqlite3_bind_int64(st, 13i32, bites as i64));
+        discard(sqlite3_bind_int64(st, 14i32, migs as i64));
+        discard(sqlite3_bind_int(st, 15i32, plasticity));
+        let r = sqlite3_step(st);
+        discard(sqlite3_finalize(st));
+        r
+    };
+    if(rc == SQLITE_DONE) { 0i32 } else { -3i32 }
+}
+
+pub fn db_load_census_history(db: &PelagicDb, out_buf: &mut Vec<f32>, max_points: i32) -> i32 {
+    Vec::clear(out_buf);
+    if(db.db_ptr == 0usize or { max_points <= 0i32 }) {
+        return(0i32, @db_load_census_history);
+    };
+    let st = prepare_stmt(
+        db.db_ptr,
+        "SELECT sim_min, herbs, omnis, carns, avg_arm, avg_jaw, avg_tox, max_gen FROM ( SELECT id, sim_min, herbs, omnis, carns, avg_arm, avg_jaw, avg_tox, max_gen  FROM census WHERE run_id=? ORDER BY id DESC LIMIT ? ) ORDER BY id ASC;"
+    );
+    if(st == 0usize) {
+        return(0i32, @db_load_census_history);
+    };
+    unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, db.run_id));
+        discard(sqlite3_bind_int(st, 2i32, max_points));
+    };
+    let mut count = 0i32;
+    while({ count < max_points and { unsafe { sqlite3_step(st) } == SQLITE_ROW } }) {
+        unsafe {
+            Vec::push(out_buf, sqlite3_column_double(st, 0i32) as f32);
+            Vec::push(out_buf, sqlite3_column_int(st, 1i32) as f32);
+            Vec::push(out_buf, sqlite3_column_int(st, 2i32) as f32);
+            Vec::push(out_buf, sqlite3_column_int(st, 3i32) as f32);
+            Vec::push(out_buf, sqlite3_column_double(st, 4i32) as f32);
+            Vec::push(out_buf, sqlite3_column_double(st, 5i32) as f32);
+            Vec::push(out_buf, sqlite3_column_double(st, 6i32) as f32);
+            Vec::push(out_buf, sqlite3_column_int(st, 7i32) as f32);
+        };
+        count = count + 1i32;
+    };
+    unsafe { discard(sqlite3_finalize(st)); };
+    count
+}
+
+pub fn db_log_census_life(db: &PelagicDb, avg_long: f32, avg_rmat: f32, avg_mutg: f32) -> i32 {
+    if(db.db_ptr == 0usize or { db.run_id <= 0i64 }) {
+        return(-1i32, @db_log_census_life);
+    };
+    let st = prepare_stmt(
+        db.db_ptr,
+        "UPDATE census SET avg_long=?, avg_rmat=?, avg_mutg=?  WHERE id = (SELECT MAX(id) FROM census WHERE run_id = ?);"
+    );
+    if(st == 0usize) {
+        return(-2i32, @db_log_census_life);
+    };
+    let rc = unsafe {
+        discard(sqlite3_bind_double(st, 1i32, avg_long as f64));
+        discard(sqlite3_bind_double(st, 2i32, avg_rmat as f64));
+        discard(sqlite3_bind_double(st, 3i32, avg_mutg as f64));
+        discard(sqlite3_bind_int64(st, 4i32, db.run_id));
+        let r = sqlite3_step(st);
+        discard(sqlite3_finalize(st));
+        r
+    };
+    if(rc == SQLITE_DONE) { 0i32 } else { -3i32 }
+}
+
+pub fn db_load_census_life_history(
+    db: &PelagicDb, out_buf3: &mut Vec<f32>, max_points: i32
+) -> i32 {
+    Vec::clear(out_buf3);
+    if(db.db_ptr == 0usize or { max_points <= 0i32 }) {
+        return(0i32, @db_load_census_life_history);
+    };
+    let st = prepare_stmt(
+        db.db_ptr,
+        "SELECT COALESCE(avg_long, 1.45), COALESCE(avg_rmat, 0.65), COALESCE(avg_mutg, 1.0) FROM ( SELECT id, avg_long, avg_rmat, avg_mutg  FROM census WHERE run_id=? ORDER BY id DESC LIMIT ? ) ORDER BY id ASC;"
+    );
+    if(st == 0usize) {
+        return(0i32, @db_load_census_life_history);
+    };
+    unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, db.run_id));
+        discard(sqlite3_bind_int(st, 2i32, max_points));
+    };
+    let mut count = 0i32;
+    while({ count < max_points and { unsafe { sqlite3_step(st) } == SQLITE_ROW } }) {
+        unsafe {
+            Vec::push(out_buf3, sqlite3_column_double(st, 0i32) as f32);
+            Vec::push(out_buf3, sqlite3_column_double(st, 1i32) as f32);
+            Vec::push(out_buf3, sqlite3_column_double(st, 2i32) as f32);
+        };
+        count = count + 1i32;
+    };
+    unsafe { discard(sqlite3_finalize(st)); };
+    count
+}
+
+pub fn db_export_census_csv(db: &PelagicDb, csv_path: &str) -> i32 {
+    if(db.db_ptr == 0usize or { db.run_id <= 0i64 } or { csv_path.as_bytes().len() == 0usize }) {
+        return(-1i32, @db_export_census_csv);
+    };
+    let path_c = to_cstr(csv_path);
+    let mode_c = to_cstr("w");
+    let fp = unsafe { fopen(cstr_ptr(&path_c), cstr_ptr(&mode_c)) };
+    if(fp == 0usize) {
+        return(-2i32, @db_export_census_csv);
+    };
+
+    let st = prepare_stmt(
+        db.db_ptr,
+        "SELECT id, run_id, tick, sim_min, pop, herbs, omnis, carns, avg_arm, avg_jaw, avg_tox, max_gen, births, bites, migs, plasticity  FROM census WHERE run_id=? ORDER BY id ASC;"
+    );
+    if(st == 0usize) {
+        unsafe { discard(fclose(fp)); };
+        return(-3i32, @db_export_census_csv);
+    };
+    unsafe { discard(sqlite3_bind_int64(st, 1i32, db.run_id)); };
+
+    let header = "id,run_id,tick,sim_min,pop,herbs,omnis,carns,avg_arm,avg_jaw,avg_tox,max_gen,births,bites,migs,plasticity\n";
+    let hbs = header.as_bytes();
+    unsafe { discard(fwrite(ptr_mut_address(hbs.as_ptr()), 1usize, hbs.len(), fp)); };
+
+    let mut rows = 0i32;
+    let mut line = String::with_capacity(192usize);
+    while({ unsafe { sqlite3_step(st) } == SQLITE_ROW }) {
+        String::clear(&mut line);
+        unsafe {
+            push_i64_dec(&mut line, sqlite3_column_int64(st, 0i32));
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int64(st, 1i32));
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int64(st, 2i32));
+            String::push(&mut line, ',');
+            push_f64_fixed4(&mut line, sqlite3_column_double(st, 3i32));
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int(st, 4i32) as i64);
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int(st, 5i32) as i64);
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int(st, 6i32) as i64);
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int(st, 7i32) as i64);
+            String::push(&mut line, ',');
+            push_f64_fixed4(&mut line, sqlite3_column_double(st, 8i32));
+            String::push(&mut line, ',');
+            push_f64_fixed4(&mut line, sqlite3_column_double(st, 9i32));
+            String::push(&mut line, ',');
+            push_f64_fixed4(&mut line, sqlite3_column_double(st, 10i32));
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int(st, 11i32) as i64);
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int64(st, 12i32));
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int64(st, 13i32));
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int64(st, 14i32));
+            String::push(&mut line, ',');
+            push_i64_dec(&mut line, sqlite3_column_int(st, 15i32) as i64);
+            String::push(&mut line, '\n');
+        };
+        let lbs = String::as_bytes(&line);
+        unsafe { discard(fwrite(ptr_mut_address(lbs.as_ptr()), 1usize, lbs.len(), fp)); };
+        rows = rows + 1i32;
+    };
+    unsafe { discard(sqlite3_finalize(st)); };
+    if(unsafe { fclose(fp) } != 0i32) { -4i32 } else { rows }
+}
+
+// ============================================================================
+// Clade Phylogeny 3.0 Flat Persistence (Exact 640B Binary Layout + Legacy 632B)
+// ============================================================================
+
+fn analyze_body_local(body8: &Vec<u32>) -> (Vec<i32>, i32) {
+    let mut tis: Vec<i32> = Vec::filled(TREE_TISSUE_COUNT, 0i32);
+    let mut segs = 0i32;
+    if(Vec::len(body8) >= 8usize) {
+        let mut act_mask = 1u32;
+        for(0u32..8u32) { k =>
+            let nd = *Vec::index(body8, k as usize);
+            let par = nd & 7u32;
+            let is_act = if(k == 0u32) {
+                true
+            } else {
+                par < k and { ((act_mask >> par) & 1u32) != 0u32 }
+            };
+            if(is_act) {
+                act_mask = act_mask | (1u32 << k);
+                let t = (nd >> 3u32) & 7u32;
+                let mult = if(k > 0u32 and { ((nd >> 22u32) & 1u32) != 0u32 }) { 2i32 } else { 1i32 };
+                if((t as usize) < TREE_TISSUE_COUNT) {
+                    let prev = *Vec::index(&tis, t as usize);
+                    *Vec::index_mut(&mut tis, t as usize) = prev + mult;
+                };
+                segs = segs + mult;
+            };
+        };
+    };
+    (tis, segs)
+}
+
+fn serialize_clade_640(c: &CladeRecord) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::filled(CLADE_BLOB_BYTES_V7, 0u8);
+    put_i32_le(&mut buf, 0usize, c.id);
+    put_i32_le(&mut buf, 4usize, c.parent_id);
+    put_i32_le(&mut buf, 8usize, c.depth);
+    put_f32_le(&mut buf, 12usize, c.born_min);
+    put_f32_le(&mut buf, 16usize, c.extinct_min);
+    put_i32_le(&mut buf, 20usize, c.extinct_cause);
+    put_i32_le(&mut buf, 24usize, c.live_pop);
+    put_i32_le(&mut buf, 28usize, c.peak_pop);
+    put_i32_le(&mut buf, 32usize, c.max_gen);
+    put_f32_le(&mut buf, 36usize, c.sample_wx);
+    put_f32_le(&mut buf, 40usize, c.sample_wy);
+    put_cstr_fixed(&mut buf, 44usize, 36usize, String::as_str(&c.sci_name));
+    put_cstr_fixed(&mut buf, 80usize, 20usize, String::as_str(&c.mut_badge));
+
+    for(0usize..8usize) { i =>
+        let w = if(i < Vec::len(&c.anc_body)) { *Vec::index(&c.anc_body, i) } else { 0u32 };
+        put_u32_le(&mut buf, 100usize + i * 4usize, w);
+    };
+    put_f32_le(&mut buf, 132usize, c.anc_diet);
+    put_f32_le(&mut buf, 136usize, c.anc_mass);
+    put_f32_le(&mut buf, 140usize, c.anc_arm);
+    put_f32_le(&mut buf, 144usize, c.anc_jaw);
+    put_f32_le(&mut buf, 148usize, c.anc_tox);
+    put_f32_le(&mut buf, 152usize, c.anc_r);
+    put_f32_le(&mut buf, 156usize, c.anc_g);
+    put_f32_le(&mut buf, 160usize, c.anc_b);
+    for(0usize..TREE_TISSUE_COUNT) { i =>
+        let t = if(i < Vec::len(&c.anc_tissues)) { *Vec::index(&c.anc_tissues, i) } else { 0i32 };
+        put_i32_le(&mut buf, 164usize + i * 4usize, t);
+    };
+    put_i32_le(&mut buf, 192usize, c.anc_segs);
+    put_i32_le(&mut buf, 196usize, c.anc_gen);
+
+    for(0usize..8usize) { i =>
+        let w = if(i < Vec::len(&c.cur_body)) { *Vec::index(&c.cur_body, i) } else { 0u32 };
+        put_u32_le(&mut buf, 200usize + i * 4usize, w);
+    };
+    put_f32_le(&mut buf, 232usize, c.cur_diet);
+    put_f32_le(&mut buf, 236usize, c.cur_mass);
+    put_f32_le(&mut buf, 240usize, c.cur_arm);
+    put_f32_le(&mut buf, 244usize, c.cur_jaw);
+    put_f32_le(&mut buf, 248usize, c.cur_tox);
+    put_f32_le(&mut buf, 252usize, c.cur_r);
+    put_f32_le(&mut buf, 256usize, c.cur_g);
+    put_f32_le(&mut buf, 260usize, c.cur_b);
+    for(0usize..TREE_TISSUE_COUNT) { i =>
+        let t = if(i < Vec::len(&c.cur_tissues)) { *Vec::index(&c.cur_tissues, i) } else { 0i32 };
+        put_i32_le(&mut buf, 264usize + i * 4usize, t);
+    };
+    put_i32_le(&mut buf, 292usize, c.cur_segs);
+    put_f32_le(&mut buf, 296usize, c.div_from_parent);
+    put_i32_le(&mut buf, 300usize, c.spec_tag);
+
+    for(0usize..TREE_HIST_SAMPLES) { i =>
+        let h = if(i < Vec::len(&c.pop_hist)) { *Vec::index(&c.pop_hist, i) } else { 0u16 };
+        put_u16_le(&mut buf, 304usize + i * 2usize, h);
+    };
+    for(0usize..TREE_RANGE_CELLS) { i =>
+        let r = if(i < Vec::len(&c.range_map)) { *Vec::index(&c.range_map, i) } else { 0u8 };
+        *Vec::index_mut(&mut buf, 400usize + i) = r;
+    };
+    buf
+}
+
+fn deserialize_clade_blob(raw: &[u8]) -> Option<CladeRecord> {
+    let n = raw.len();
+    if(n != CLADE_BLOB_BYTES_V7 and { n != CLADE_BLOB_BYTES_LEGACY }) {
+        return(None, @deserialize_clade_blob);
+    };
+    let is_legacy6 = n == CLADE_BLOB_BYTES_LEGACY;
+    let anc_tis_n = if(is_legacy6) { 6usize } else { 7usize };
+    let anc_segs_off = 164usize + anc_tis_n * 4usize; // 188 or 192
+    let anc_gen_off = anc_segs_off + 4usize;          // 192 or 196
+    let cur_body_off = anc_gen_off + 4usize;          // 196 or 200
+    let cur_diet_off = cur_body_off + 32usize;        // 228 or 232
+    let cur_tis_off = cur_diet_off + 32usize;         // 260 or 264
+    let cur_segs_off = cur_tis_off + anc_tis_n * 4usize; // 284 or 292
+    let div_off = cur_segs_off + 4usize;              // 288 or 296
+    let tag_off = div_off + 4usize;                   // 292 or 300
+    let hist_off = tag_off + 4usize;                  // 296 or 304
+    let range_off = hist_off + TREE_HIST_SAMPLES * 2usize; // 392 or 400
+
+    let mut anc_body: Vec<u32> = Vec::with_capacity(8usize);
+    for(0usize..8usize) { i => Vec::push(&mut anc_body, get_u32_le(raw, 100usize + i * 4usize)); };
+
+    let mut cur_body: Vec<u32> = Vec::with_capacity(8usize);
+    for(0usize..8usize) { i => Vec::push(&mut cur_body, get_u32_le(raw, cur_body_off + i * 4usize)); };
+
+    let mut pop_hist: Vec<u16> = Vec::with_capacity(TREE_HIST_SAMPLES);
+    for(0usize..TREE_HIST_SAMPLES) { i =>
+        Vec::push(&mut pop_hist, get_u16_le(raw, hist_off + i * 2usize));
+    };
+
+    let mut range_map: Vec<u8> = Vec::with_capacity(TREE_RANGE_CELLS);
+    for(0usize..TREE_RANGE_CELLS) { i =>
+        Vec::push(&mut range_map, raw[range_off + i]);
+    };
+
+    let (anc_tissues, anc_segs) = analyze_body_local(&anc_body);
+    let (cur_tissues, cur_segs) = analyze_body_local(&cur_body);
+
+    Some(CladeRecord {
+        id: get_i32_le(raw, 0usize),
+        parent_id: get_i32_le(raw, 4usize),
+        depth: get_i32_le(raw, 8usize),
+        born_min: get_f32_le(raw, 12usize),
+        extinct_min: get_f32_le(raw, 16usize),
+        extinct_cause: get_i32_le(raw, 20usize),
+        live_pop: get_i32_le(raw, 24usize),
+        peak_pop: get_i32_le(raw, 28usize),
+        max_gen: get_i32_le(raw, 32usize),
+        sample_wx: get_f32_le(raw, 36usize),
+        sample_wy: get_f32_le(raw, 40usize),
+        sci_name: get_cstr_fixed(raw, 44usize, 36usize),
+        mut_badge: get_cstr_fixed(raw, 80usize, 20usize),
+        anc_body: anc_body,
+        anc_diet: get_f32_le(raw, 132usize),
+        anc_mass: get_f32_le(raw, 136usize),
+        anc_arm: get_f32_le(raw, 140usize),
+        anc_jaw: get_f32_le(raw, 144usize),
+        anc_tox: get_f32_le(raw, 148usize),
+        anc_r: get_f32_le(raw, 152usize),
+        anc_g: get_f32_le(raw, 156usize),
+        anc_b: get_f32_le(raw, 160usize),
+        anc_tissues: anc_tissues,
+        anc_segs: anc_segs,
+        anc_gen: get_i32_le(raw, anc_gen_off),
+        cur_body: cur_body,
+        cur_diet: get_f32_le(raw, cur_diet_off),
+        cur_mass: get_f32_le(raw, cur_diet_off + 4usize),
+        cur_arm: get_f32_le(raw, cur_diet_off + 8usize),
+        cur_jaw: get_f32_le(raw, cur_diet_off + 12usize),
+        cur_tox: get_f32_le(raw, cur_diet_off + 16usize),
+        cur_r: get_f32_le(raw, cur_diet_off + 20usize),
+        cur_g: get_f32_le(raw, cur_diet_off + 24usize),
+        cur_b: get_f32_le(raw, cur_diet_off + 28usize),
+        cur_tissues: cur_tissues,
+        cur_segs: cur_segs,
+        div_from_parent: get_f32_le(raw, div_off),
+        spec_tag: get_i32_le(raw, tag_off),
+        pop_hist: pop_hist,
+        range_map: range_map
+    })
+}
+
+pub fn db_save_clades_flat(
+    db: &PelagicDb,
+    clades: &[CladeRecord],
+    hist_times: &[f32]
+) -> i32 {
+    if(db.db_ptr == 0usize or { db.run_id <= 0i64 }) {
+        return(-1i32, @db_save_clades_flat);
+    };
+    let count = clades.len();
+    if(exec_sql(db.db_ptr, "BEGIN IMMEDIATE;") != 0i32) {
+        return(-3i32, @db_save_clades_flat);
+    };
+    if(exec_delete_by_run(db.db_ptr, "DELETE FROM clades WHERE run_id=?;", db.run_id) != 0i32) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-4i32, @db_save_clades_flat);
+    };
+
+    if(count > 0usize) {
+        let st = prepare_stmt(
+            db.db_ptr,
+            "INSERT OR REPLACE INTO clades( run_id, clade_id, data, extinct_cause, mutation_note, pop_hist_blob, range_blob ) VALUES(?,?,?,?,?,?,?);"
+        );
+        if(st == 0usize) {
+            discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+            return(-5i32, @db_save_clades_flat);
+        };
+        for(0usize..count) { i =>
+            let c = &clades[i];
+            let blob = serialize_clade_640(c);
+            let ph_ptr = cstr_ptr(&blob) + 304usize;
+            let rg_ptr = cstr_ptr(&blob) + 400usize;
+            let step_rc = unsafe {
+                discard(sqlite3_reset(st));
+                discard(sqlite3_clear_bindings(st));
+                discard(sqlite3_bind_int64(st, 1i32, db.run_id));
+                discard(sqlite3_bind_int(st, 2i32, c.id));
+                discard(sqlite3_bind_blob(st, 3i32, cstr_ptr(&blob), CLADE_BLOB_BYTES_V7 as i32, SQLITE_STATIC));
+                discard(sqlite3_bind_int(st, 4i32, c.extinct_cause));
+                discard(bind_text_str(st, 5i32, String::as_str(&c.mut_badge)));
+                discard(sqlite3_bind_blob(st, 6i32, ph_ptr, (TREE_HIST_SAMPLES * 2usize) as i32, SQLITE_STATIC));
+                discard(sqlite3_bind_blob(st, 7i32, rg_ptr, TREE_RANGE_CELLS as i32, SQLITE_STATIC));
+                sqlite3_step(st)
+            };
+            if(step_rc != SQLITE_DONE) {
+                unsafe { discard(sqlite3_finalize(st)); };
+                discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+                return(-6i32, @db_save_clades_flat);
+            };
+        };
+        unsafe { discard(sqlite3_finalize(st)); };
+    };
+
+    // Persist synchronized history timeline metadata into tree_meta
+    let hcnt = if(hist_times.len() > TREE_HIST_SAMPLES) { TREE_HIST_SAMPLES } else { hist_times.len() };
+    let mut hbuf: Vec<u8> = Vec::filled(hcnt * 4usize, 0u8);
+    for(0usize..hcnt) { i =>
+        put_f32_le(&mut hbuf, i * 4usize, hist_times[i]);
+    };
+    let mst = prepare_stmt(
+        db.db_ptr,
+        "INSERT OR REPLACE INTO tree_meta(run_id, hist_count, hist_times_blob) VALUES(?,?,?);"
+    );
+    if(mst == 0usize) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-8i32, @db_save_clades_flat);
+    };
+    let mrc = unsafe {
+        discard(sqlite3_bind_int64(mst, 1i32, db.run_id));
+        discard(sqlite3_bind_int(mst, 2i32, hcnt as i32));
+        if(hcnt > 0usize) {
+            discard(sqlite3_bind_blob(mst, 3i32, cstr_ptr(&hbuf), (hcnt * 4usize) as i32, SQLITE_STATIC));
+        } else {
+            discard(sqlite3_bind_null(mst, 3i32));
+        };
+        let r = sqlite3_step(mst);
+        discard(sqlite3_finalize(mst));
+        r
+    };
+    if(mrc != SQLITE_DONE) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-9i32, @db_save_clades_flat);
+    };
+
+    if(exec_sql(db.db_ptr, "COMMIT;") != 0i32) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-7i32, @db_save_clades_flat);
+    };
+    count as i32
+}
+
+pub fn db_load_clades_flat(db: &PelagicDb, max_clades: i32) -> TreeLoadResult {
+    let mut clades: Vec<CladeRecord> = Vec::new();
+    let mut hist_times: Vec<f32> = Vec::new();
+    let mut eras: Vec<TreeEraRecord> = Vec::new();
+
+    if(db.db_ptr == 0usize or { db.run_id <= 0i64 } or { max_clades <= 0i32 }) {
+        return(TreeLoadResult { clades: clades, hist_times: hist_times, eras: eras }, @db_load_clades_flat);
+    };
+
+    // 1. Load clades for current run
+    let st = prepare_stmt(
+        db.db_ptr,
+        "SELECT data, extinct_cause, mutation_note, pop_hist_blob, range_blob  FROM clades WHERE run_id=? ORDER BY clade_id ASC LIMIT ?;"
+    );
+    if(st != 0usize) {
+        unsafe {
+            discard(sqlite3_bind_int64(st, 1i32, db.run_id));
+            discard(sqlite3_bind_int(st, 2i32, max_clades));
+        };
+        while({ (Vec::len(&clades) as i32) < max_clades and { unsafe { sqlite3_step(st) } == SQLITE_ROW } }) {
+            let blob_ptr = unsafe { sqlite3_column_blob(st, 0i32) };
+            let blob_bytes = unsafe { sqlite3_column_bytes(st, 0i32) };
+            if(blob_ptr != 0usize and { blob_bytes > 0i32 }) {
+                let raw = unsafe { read_bytes(blob_ptr, blob_bytes as usize) };
+                match(deserialize_clade_blob(Vec::as_slice(&raw))) {
+                    Some(mut rec) =>
+                        rec.extinct_cause = unsafe { sqlite3_column_int(st, 1i32) };
+                        let mn = col_to_string(st, 2i32, 19usize);
+                        if(String::len(&mn) > 0usize) {
+                            rec.mut_badge = mn;
+                        };
+                        let ph_ptr = unsafe { sqlite3_column_blob(st, 3i32) };
+                        let ph_bytes = unsafe { sqlite3_column_bytes(st, 3i32) };
+                        if(ph_ptr != 0usize and { ph_bytes == (TREE_HIST_SAMPLES * 2usize) as i32 }) {
+                            let ph_raw = unsafe { read_bytes(ph_ptr, ph_bytes as usize) };
+                            let ph_sl = Vec::as_slice(&ph_raw);
+                            for(0usize..TREE_HIST_SAMPLES) { k =>
+                                *Vec::index_mut(&mut rec.pop_hist, k) = get_u16_le(ph_sl, k * 2usize);
+                            };
+                        };
+                        let rg_ptr = unsafe { sqlite3_column_blob(st, 4i32) };
+                        let rg_bytes = unsafe { sqlite3_column_bytes(st, 4i32) };
+                        if(rg_ptr != 0usize and { rg_bytes == TREE_RANGE_CELLS as i32 }) {
+                            let rg_raw = unsafe { read_bytes(rg_ptr, rg_bytes as usize) };
+                            for(0usize..TREE_RANGE_CELLS) { k =>
+                                *Vec::index_mut(&mut rec.range_map, k) = *Vec::index(&rg_raw, k);
+                            };
+                        };
+                        Vec::push(&mut clades, rec),
+                    None => ()
+                };
+            };
+        };
+        unsafe { discard(sqlite3_finalize(st)); };
+    };
+
+    // 2. Load synchronized population history timeline from tree_meta
+    let mst = prepare_stmt(
+        db.db_ptr,
+        "SELECT hist_count, hist_times_blob FROM tree_meta WHERE run_id=? LIMIT 1;"
+    );
+    if(mst != 0usize) {
+        unsafe {
+            discard(sqlite3_bind_int64(mst, 1i32, db.run_id));
+            if(sqlite3_step(mst) == SQLITE_ROW) {
+                let mut hcnt = sqlite3_column_int(mst, 0i32);
+                if(hcnt > (TREE_HIST_SAMPLES as i32)) { hcnt = TREE_HIST_SAMPLES as i32; };
+                let blob = sqlite3_column_blob(mst, 1i32);
+                let bytes = sqlite3_column_bytes(mst, 1i32);
+                if(hcnt > 0i32 and { blob != 0usize } and { bytes >= hcnt * 4i32 }) {
+                    let hraw = read_bytes(blob, (hcnt as usize) * 4usize);
+                    let hsl = Vec::as_slice(&hraw);
+                    for(0usize..(hcnt as usize)) { i =>
+                        Vec::push(&mut hist_times, get_f32_le(hsl, i * 4usize));
+                    };
+                };
+            };
+            discard(sqlite3_finalize(mst));
+        };
+    };
+
+    // 3. Load Era Milestone Horizon Lines from DB events for this run
+    let est = prepare_stmt(
+        db.db_ptr,
+        "SELECT sim_min, kind, title FROM ( SELECT id, sim_min, kind, title FROM events  WHERE run_id=? ORDER BY id DESC LIMIT ? ) ORDER BY id ASC;"
+    );
+    if(est != 0usize) {
+        unsafe {
+            discard(sqlite3_bind_int64(est, 1i32, db.run_id));
+            discard(sqlite3_bind_int(est, 2i32, TREE_MAX_ERAS));
+        };
+        while({ unsafe { sqlite3_step(est) } == SQLITE_ROW }) {
+            let smin = (unsafe { sqlite3_column_double(est, 0i32) }) as f32;
+            let kind = unsafe { sqlite3_column_int(est, 1i32) };
+            let title = col_to_string(est, 2i32, 63usize);
+            Vec::push(&mut eras, TreeEraRecord { sim_min: smin, kind: kind, title: title });
+        };
+        unsafe { discard(sqlite3_finalize(est)); };
+    };
+
+    TreeLoadResult { clades: clades, hist_times: hist_times, eras: eras }
+}
+
+// ============================================================================
+// Zoo / Specimens (128w Brains + life_state/evo_gene + Legacy 96w/112w Repack)
+// ============================================================================
+
+pub fn db_save_specimen_ext(
+    db: &mut PelagicDb,
+    name: &str,
+    gen: i32,
+    clade_id: i32,
+    diet: f32,
+    mass: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    body8: &[u32],
+    weights128: &[u32],
+    life_state: u32,
+    evo_gene: u32
+) -> i32 {
+    if(db.db_ptr == 0usize or { body8.len() < 8usize }) {
+        return(-1i32, @db_save_specimen_ext);
+    };
+    let sname = if(name.as_bytes().len() > 0usize) { name } else { "Specimen" };
+    let ls = if(life_state != 0u32) { life_state } else { DEFAULT_LIFE_STATE };
+    let eg = if(evo_gene != 0u32) { evo_gene } else { DEFAULT_EVO_GENE };
+
+    let mut body_copy: Vec<u32> = Vec::with_capacity(8usize);
+    for(0usize..8usize) { i => Vec::push(&mut body_copy, body8[i]); };
+
+    let has_w = weights128.len() >= 128usize;
+    let mut w_copy: Vec<u32> = Vec::new();
+    if(has_w) {
+        w_copy = Vec::with_capacity(128usize);
+        for(0usize..128usize) { i => Vec::push(&mut w_copy, weights128[i]); };
+    };
+
+    let st = prepare_stmt(
+        db.db_ptr,
+        "INSERT INTO specimens(created_at, name, gen, clade_id, diet, mass, r, g, b, body_blob, weights_blob, life_state, evo_gene) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?);"
+    );
+    if(st == 0usize) {
+        return(-2i32, @db_save_specimen_ext);
+    };
+
+    let rc = unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, now_unix_sec()));
+        discard(bind_text_str(st, 2i32, sname));
+        discard(sqlite3_bind_int(st, 3i32, gen));
+        discard(sqlite3_bind_int(st, 4i32, clade_id));
+        discard(sqlite3_bind_double(st, 5i32, diet as f64));
+        discard(sqlite3_bind_double(st, 6i32, mass as f64));
+        discard(sqlite3_bind_double(st, 7i32, r as f64));
+        discard(sqlite3_bind_double(st, 8i32, g as f64));
+        discard(sqlite3_bind_double(st, 9i32, b as f64));
+        discard(sqlite3_bind_blob(st, 10i32, vec_u32_ptr(&body_copy), 32i32, SQLITE_STATIC));
+        if(has_w) {
+            discard(sqlite3_bind_blob(st, 11i32, vec_u32_ptr(&w_copy), 512i32, SQLITE_STATIC));
+        } else {
+            discard(sqlite3_bind_null(st, 11i32));
+        };
+        discard(sqlite3_bind_int64(st, 12i32, ls as i64));
+        discard(sqlite3_bind_int64(st, 13i32, eg as i64));
+        let r = sqlite3_step(st);
+        discard(sqlite3_finalize(st));
+        r
+    };
+    if(rc != SQLITE_DONE) {
+        return(-3i32, @db_save_specimen_ext);
+    };
+
+    let new_id = unsafe { sqlite3_last_insert_rowid(db.db_ptr) };
+    db_refresh_caches(db);
+    new_id as i32
+}
+
+pub fn db_save_specimen(
+    db: &mut PelagicDb,
+    name: &str,
+    gen: i32,
+    clade_id: i32,
+    diet: f32,
+    mass: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    body8: &[u32],
+    weights128: &[u32]
+) -> i32 {
+    db_save_specimen_ext(
+        db, name, gen, clade_id, diet, mass, r, g, b, body8, weights128,
+        DEFAULT_LIFE_STATE, DEFAULT_EVO_GENE
+    )
+}
+
+pub fn db_save_selected_to_zoo_ext(
+    db: &mut PelagicDb,
+    clade_sci_name: &str,
+    gen: i32,
+    clade_id: i32,
+    diet: f32,
+    mass: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    body8: &[u32],
+    weights128: &[u32],
+    life_state: u32,
+    evo_gene: u32
+) -> i32 {
+    let mut nm = String::new();
+    if(clade_sci_name.as_bytes().len() > 0usize) {
+        String::push_str(&mut nm, clade_sci_name);
+        String::push_str(&mut nm, " G");
+        push_i64_dec(&mut nm, gen as i64);
+    } else {
+        String::push_str(&mut nm, "Specimen C");
+        push_i64_dec(&mut nm, clade_id as i64);
+        String::push_str(&mut nm, " G");
+        push_i64_dec(&mut nm, gen as i64);
+    };
+    db_save_specimen_ext(
+        db, String::as_str(&nm), gen, clade_id, diet, mass, r, g, b, body8, weights128,
+        life_state, evo_gene
+    )
+}
+
+pub fn db_list_specimens(db: &PelagicDb, max_count: i32) -> Vec<Specimen> {
+    let mut out: Vec<Specimen> = Vec::new();
+    if(db.db_ptr == 0usize or { max_count <= 0i32 }) {
+        return(out, @db_list_specimens);
+    };
+    let st = prepare_stmt(
+        db.db_ptr,
+        "SELECT id, name, gen, clade_id, diet, mass, r, g, b, body_blob, weights_blob, COALESCE(life_state, 436211711), COALESCE(evo_gene, 1246925856)  FROM specimens ORDER BY id DESC LIMIT ?;"
+    );
+    if(st == 0usize) {
+        return(out, @db_list_specimens);
+    };
+    unsafe { discard(sqlite3_bind_int(st, 1i32, max_count)); };
+
+    while({ (Vec::len(&out) as i32) < max_count and { unsafe { sqlite3_step(st) } == SQLITE_ROW } }) {
+        let id = unsafe { sqlite3_column_int64(st, 0i32) };
+        let name = col_to_string(st, 1i32, 47usize);
+        let gen = unsafe { sqlite3_column_int(st, 2i32) };
+        let clade_id = unsafe { sqlite3_column_int(st, 3i32) };
+        let diet = (unsafe { sqlite3_column_double(st, 4i32) }) as f32;
+        let mass = (unsafe { sqlite3_column_double(st, 5i32) }) as f32;
+        let r = (unsafe { sqlite3_column_double(st, 6i32) }) as f32;
+        let g = (unsafe { sqlite3_column_double(st, 7i32) }) as f32;
+        let b = (unsafe { sqlite3_column_double(st, 8i32) }) as f32;
+
+        let mut body: Vec<u32> = Vec::filled(8usize, 0u32);
+        let bblob = unsafe { sqlite3_column_blob(st, 9i32) };
+        let bbytes = unsafe { sqlite3_column_bytes(st, 9i32) };
+        if(bblob != 0usize and { bbytes > 0i32 }) {
+            let n = if(bbytes > 32i32) { 32usize } else { bbytes as usize };
+            unsafe { ptr_copy_nonoverlapping(bblob, vec_u32_ptr(&body), n); };
+        };
+
+        let mut weights: Vec<u32> = Vec::filled(128usize, 0u32);
+        let mut has_weights = false;
+        let wblob = unsafe { sqlite3_column_blob(st, 10i32) };
+        let wbytes = unsafe { sqlite3_column_bytes(st, 10i32) };
+        if(wblob != 0usize and { wbytes == 512i32 }) {
+            unsafe { ptr_copy_nonoverlapping(wblob, vec_u32_ptr(&weights), 512usize); };
+            has_weights = true;
+        } else if(wblob != 0usize and { wbytes == 448i32 }) {
+            // Legacy 112-word (448 B, 7 words/neuron) Zoo blob -> repack into 8-word/neuron stride (w7 = 0)
+            let raw112: Vec<u32> = Vec::filled(112usize, 0u32);
+            unsafe { ptr_copy_nonoverlapping(wblob, vec_u32_ptr(&raw112), 448usize); };
+            for(0usize..4usize) { sub =>
+                for(0usize..4usize) { k =>
+                    for(0usize..7usize) { w =>
+                        *Vec::index_mut(&mut weights, sub * 32usize + k * 8usize + w) =
+                            *Vec::index(&raw112, sub * 28usize + k * 7usize + w);
+                    };
+                };
+            };
+            has_weights = true;
+        } else if(wblob != 0usize and { wbytes == 384i32 }) {
+            // Legacy 96-word (384 B, 6 words/neuron) Zoo blob -> repack into 8-word/neuron stride (w6, w7 = 0)
+            let raw96: Vec<u32> = Vec::filled(96usize, 0u32);
+            unsafe { ptr_copy_nonoverlapping(wblob, vec_u32_ptr(&raw96), 384usize); };
+            for(0usize..4usize) { sub =>
+                for(0usize..4usize) { k =>
+                    for(0usize..6usize) { w =>
+                        *Vec::index_mut(&mut weights, sub * 32usize + k * 8usize + w) =
+                            *Vec::index(&raw96, sub * 24usize + k * 6usize + w);
+                    };
+                };
+            };
+            has_weights = true;
+        } else {
+            ()
+        };
+
+        let ls_raw = (unsafe { sqlite3_column_int64(st, 11i32) }) as u32;
+        let eg_raw = (unsafe { sqlite3_column_int64(st, 12i32) }) as u32;
+        let ls = if(ls_raw != 0u32) { ls_raw } else { DEFAULT_LIFE_STATE };
+        let eg = if(eg_raw != 0u32) { eg_raw } else { DEFAULT_EVO_GENE };
+
+        Vec::push(&mut out, Specimen {
+            id: id,
+            name: name,
+            gen: gen,
+            clade_id: clade_id,
+            diet: diet,
+            mass: mass,
+            r: r,
+            g: g,
+            b: b,
+            body: body,
+            weights: weights,
+            has_weights: has_weights,
+            life_state: ls,
+            evo_gene: eg
+        });
+    };
+    unsafe { discard(sqlite3_finalize(st)); };
+    out
+}
+
+pub fn db_delete_specimen(db: &mut PelagicDb, spec_id: i64) -> i32 {
+    if(db.db_ptr == 0usize or { spec_id <= 0i64 }) {
+        return(-1i32, @db_delete_specimen);
+    };
+    let st = prepare_stmt(db.db_ptr, "DELETE FROM specimens WHERE id=?;");
+    if(st == 0usize) {
+        return(-2i32, @db_delete_specimen);
+    };
+    let rc = unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, spec_id));
+        let r = sqlite3_step(st);
+        discard(sqlite3_finalize(st));
+        r
+    };
+    if(rc != SQLITE_DONE) {
+        return(-3i32, @db_delete_specimen);
+    };
+    db_refresh_caches(db);
+    0i32
+}
+
+pub fn db_delete_zoo_by_idx(db: &mut PelagicDb, zoo_idx: i32) -> i32 {
+    if(zoo_idx < 0i32 or { (zoo_idx as usize) >= Vec::len(&db.specimens) }) {
+        -1i32
+    } else {
+        let sid = Vec::index(&db.specimens, zoo_idx as usize).id;
+        db_delete_specimen(db, sid)
+    }
+}
+
+pub fn db_get_zoo_weights(db: &PelagicDb, zoo_idx: i32, out_128: &mut Vec<u32>) -> i32 {
+    if(zoo_idx < 0i32 or { (zoo_idx as usize) >= Vec::len(&db.specimens) }) {
+        0i32
+    } else {
+        let sp = Vec::index(&db.specimens, zoo_idx as usize);
+        if(not(sp.has_weights) or { Vec::len(&sp.weights) < 128usize }) {
+            0i32
+        } else {
+            Vec::clear(out_128);
+            Vec::reserve(out_128, 128usize);
+            for(0usize..128usize) { i => Vec::push(out_128, *Vec::index(&sp.weights, i)); };
+            1i32
+        }
+    }
+}
+
+// Downloads ONLY the 128 u32 INT8 weights (512 bytes) of a single organism across GPU strided lanes!
+pub fn db_extract_org_weights(d_weights: u64, gid: u32, out_128: &mut Vec<u32>) -> i32 {
+    if(d_weights == 0u64) {
+        return(-1i32, @db_extract_org_weights);
+    };
+    if(Vec::len(out_128) < 128usize) {
+        Vec::resize(out_128, 128usize, 0u32);
+    };
+    let bid = gid >> 6u32;
+    let slot = gid & 63u32;
+    let basin_base = (bid as u64) * 256u64 * 32u64;
+    let quad = [0u32; 4];
+    let qptr = unsafe { ptr_address(ptr_const(fixed_ptr(&quad))) };
+    for(0u32..32u32) { wi =>
+        let off_words = basin_base + (wi as u64) * 256u64 + ((slot * 4u32) as u64);
+        let crc = unsafe { cuMemcpyDtoH_v2(qptr, d_weights + off_words * 4u64, 16usize) };
+        if(crc != CUDA_SUCCESS) {
+            return(-2i32, @db_extract_org_weights);
+        };
+        let u = wi as usize;
+        *Vec::index_mut(out_128, 0usize * 32usize + u) = quad[0];
+        *Vec::index_mut(out_128, 1usize * 32usize + u) = quad[1];
+        *Vec::index_mut(out_128, 2usize * 32usize + u) = quad[2];
+        *Vec::index_mut(out_128, 3usize * 32usize + u) = quad[3];
+    };
+    0i32
+}
+
+// Uploads the 128 u32 INT8 weights (512 bytes) of a single organism across GPU strided lanes!
+pub fn db_upload_org_weights(d_weights: u64, gid: u32, in_128: &[u32]) -> i32 {
+    if(d_weights == 0u64 or { in_128.len() < 128usize }) {
+        return(-1i32, @db_upload_org_weights);
+    };
+    let bid = gid >> 6u32;
+    let slot = gid & 63u32;
+    let basin_base = (bid as u64) * 256u64 * 32u64;
+    let mut quad: Vec<u32> = Vec::filled(4usize, 0u32);
+    let qptr = vec_u32_ptr(&quad);
+    for(0u32..32u32) { wi =>
+        let u = wi as usize;
+        *Vec::index_mut(&mut quad, 0usize) = in_128[0usize * 32usize + u];
+        *Vec::index_mut(&mut quad, 1usize) = in_128[1usize * 32usize + u];
+        *Vec::index_mut(&mut quad, 2usize) = in_128[2usize * 32usize + u];
+        *Vec::index_mut(&mut quad, 3usize) = in_128[3usize * 32usize + u];
+        let off_words = basin_base + (wi as u64) * 256u64 + ((slot * 4u32) as u64);
+        let crc = unsafe { cuMemcpyHtoD_v2(d_weights + off_words * 4u64, qptr, 16usize) };
+        if(crc != CUDA_SUCCESS) {
+            return(-2i32, @db_upload_org_weights);
+        };
+    };
+    0i32
+}
+
+fn pack_i8x4_host(b0: i32, b1: i32, b2: i32, b3: i32) -> u32 {
+    ((b0 & 255i32) as u32)
+        | (((b1 & 255i32) as u32) << 8u32)
+        | (((b2 & 255i32) as u32) << 16u32)
+        | (((b3 & 255i32) as u32) << 24u32)
+}
+
+fn pack_body_node_host(
+    par: u32, tis: u32, ang_q: u32, len_q: u32, rad_q: u32, sym: u32, jch: u32
+) -> u32 {
+    (par & 7u32)
+        | ((tis & 7u32) << 3u32)
+        | ((ang_q & 63u32) << 6u32)
+        | ((len_q & 31u32) << 12u32)
+        | ((rad_q & 31u32) << 17u32)
+        | ((sym & 1u32) << 22u32)
+        | ((jch & 1u32) << 23u32)
+}
+
+fn build_apex_predator_weights(out_128: &mut Vec<u32>) {
+    Vec::clear(out_128);
+    Vec::resize(out_128, 128usize, 0u32);
+    // Sub 0 (Motors: k=0 Thrust, k=1 Turn, k=2 Sprint/Burst, k=3 Jaw Snap)
+    // w[0..3]=recurrent pn0..pn3, w[4..7]=sensory pi0..pi3
+    // Thrust (k=0): strong pursuit on visual prey (i0..i2) + blood scent (i7) + adult cruise bias (i9)
+    *Vec::index_mut(out_128, 0usize * 32usize + 0usize * 8usize + 0usize) = pack_i8x4_host(28i32, 0i32, 18i32, 0i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 0usize * 8usize + 4usize) = pack_i8x4_host(42i32, 46i32, 26i32, 0i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 0usize * 8usize + 5usize) = pack_i8x4_host(-10i32, 0i32, -14i32, 58i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 0usize * 8usize + 6usize) = pack_i8x4_host(0i32, 44i32, 0i32, 0i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 0usize * 8usize + 7usize) = pack_i8x4_host(8i32, -16i32, 0i32, -24i32);
+
+    // Turn (k=1): sharp visual steering toward prey (i3 = vis_s)
+    *Vec::index_mut(out_128, 0usize * 32usize + 1usize * 8usize + 0usize) = pack_i8x4_host(0i32, 14i32, 0i32, 0i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 1usize * 8usize + 4usize) = pack_i8x4_host(0i32, 0i32, 0i32, 88i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 1usize * 8usize + 5usize) = pack_i8x4_host(0i32, -16i32, 0i32, 0i32);
+
+    // Sprint / Burst (k=2): surge on prey sight & blood scent
+    *Vec::index_mut(out_128, 0usize * 32usize + 2usize * 8usize + 4usize) = pack_i8x4_host(38i32, 44i32, 24i32, 0i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 2usize * 8usize + 5usize) = pack_i8x4_host(0i32, 0i32, 18i32, 52i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 2usize * 8usize + 7usize) = pack_i8x4_host(0i32, -18i32, 0i32, -32i32);
+
+    // Jaw Open/Snap (k=3): oscillatory bite cycle coupled with sub3 k0 when prey/blood detected
+    *Vec::index_mut(out_128, 0usize * 32usize + 3usize * 8usize + 0usize) = pack_i8x4_host(12i32, 0i32, 16i32, -24i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 3usize * 8usize + 3usize) = pack_i8x4_host(-72i32, 0i32, 0i32, 0i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 3usize * 8usize + 4usize) = pack_i8x4_host(56i32, 62i32, 34i32, 0i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 3usize * 8usize + 5usize) = pack_i8x4_host(0i32, 0i32, 0i32, 64i32);
+    *Vec::index_mut(out_128, 0usize * 32usize + 3usize * 8usize + 7usize) = pack_i8x4_host(0i32, -12i32, 0i32, -48i32);
+
+    // Sub 3 k=0 (Oscillator partner for Jaw Snap)
+    *Vec::index_mut(out_128, 3usize * 32usize + 0usize * 8usize + 0usize) = pack_i8x4_host(0i32, 0i32, 0i32, 76i32);
+    *Vec::index_mut(out_128, 3usize * 32usize + 0usize * 8usize + 3usize) = pack_i8x4_host(18i32, 0i32, 0i32, 0i32);
+
+    // Sub 1: k=0 Repro N4, k=1 Heal N5, k=2 Grow N6, k=3 Pheromone N7
+    *Vec::index_mut(out_128, 1usize * 32usize + 0usize * 8usize + 5usize) = pack_i8x4_host(0i32, 0i32, 68i32, 0i32);
+    *Vec::index_mut(out_128, 1usize * 32usize + 0usize * 8usize + 6usize) = pack_i8x4_host(-24i32, 48i32, 0i32, 0i32);
+    *Vec::index_mut(out_128, 1usize * 32usize + 1usize * 8usize + 5usize) = pack_i8x4_host(0i32, 0i32, 32i32, 0i32);
+    *Vec::index_mut(out_128, 1usize * 32usize + 1usize * 8usize + 6usize) = pack_i8x4_host(74i32, 0i32, 0i32, 0i32);
+    *Vec::index_mut(out_128, 1usize * 32usize + 2usize * 8usize + 5usize) = pack_i8x4_host(0i32, 0i32, 56i32, 0i32);
+    *Vec::index_mut(out_128, 1usize * 32usize + 2usize * 8usize + 6usize) = pack_i8x4_host(0i32, -32i32, 0i32, 0i32);
+    *Vec::index_mut(out_128, 1usize * 32usize + 3usize * 8usize + 5usize) = pack_i8x4_host(0i32, 0i32, 0i32, 42i32);
+
+    // Sub 2: k=0 Stomach Acid N8 (digest meat chunks efficiently when stomach has food)
+    *Vec::index_mut(out_128, 2usize * 32usize + 0usize * 8usize + 7usize) = pack_i8x4_host(0i32, 66i32, 48i32, 0i32);
+}
+
+pub fn db_pack_zoo_custom(
+    db: &PelagicDb, zoo_idx: i32, out_16: &mut Vec<u32>, spawn_cnt: u32
+) -> i32 {
+    if(zoo_idx < 0i32 or { (zoo_idx as usize) >= Vec::len(&db.specimens) }) {
+        return(-1i32, @db_pack_zoo_custom);
+    };
+    let sp = Vec::index(&db.specimens, zoo_idx as usize);
+    if(Vec::len(out_16) < 16usize) {
+        Vec::resize(out_16, 16usize, 0u32);
+    };
+    for(0usize..8usize) { i =>
+        let b = if(i < Vec::len(&sp.body)) { *Vec::index(&sp.body, i) } else { 0u32 };
+        *Vec::index_mut(out_16, i) = b & 16777215u32;
+    };
+    *Vec::index_mut(out_16, 8usize) = f32::to_bits(sp.diet);
+    *Vec::index_mut(out_16, 9usize) = f32::to_bits(sp.r);
+    *Vec::index_mut(out_16, 10usize) = f32::to_bits(sp.g);
+    *Vec::index_mut(out_16, 11usize) = f32::to_bits(sp.b);
+    *Vec::index_mut(out_16, 12usize) = if(spawn_cnt > 0u32) { spawn_cnt } else { 4u32 };
+    *Vec::index_mut(out_16, 13usize) = if(sp.life_state != 0u32) { sp.life_state } else { DEFAULT_LIFE_STATE };
+    *Vec::index_mut(out_16, 14usize) = if(sp.evo_gene != 0u32) { sp.evo_gene } else { DEFAULT_EVO_GENE };
+    *Vec::index_mut(out_16, 15usize) = (zoo_idx + 1i32) as u32;
+    0i32
+}
+
+pub fn db_pack_custom_blueprint(
+    body8: &[u32], diet: f32, r: f32, g: f32, b: f32, spawn_cnt: u32, out_16: &mut Vec<u32>
+) {
+    if(body8.len() >= 8usize) {
+        if(Vec::len(out_16) < 16usize) {
+            Vec::resize(out_16, 16usize, 0u32);
+        };
+        for(0usize..8usize) { i =>
+            *Vec::index_mut(out_16, i) = body8[i] & 16777215u32;
+        };
+        *Vec::index_mut(out_16, 8usize) = f32::to_bits(diet);
+        *Vec::index_mut(out_16, 9usize) = f32::to_bits(r);
+        *Vec::index_mut(out_16, 10usize) = f32::to_bits(g);
+        *Vec::index_mut(out_16, 11usize) = f32::to_bits(b);
+        *Vec::index_mut(out_16, 12usize) = if(spawn_cnt > 0u32) { spawn_cnt } else { 6u32 };
+        *Vec::index_mut(out_16, 13usize) = 0u32;
+        *Vec::index_mut(out_16, 14usize) = 0u32;
+        *Vec::index_mut(out_16, 15usize) = 0u32;
+    };
+}
+
+pub fn db_pack_apex_invader(
+    db: &PelagicDb, out_16: &mut Vec<u32>, out_weights128: &mut Vec<u32>, spawn_cnt: u32
+) -> i32 {
+    let mut cnt = if(spawn_cnt > 0u32) { spawn_cnt } else { 6u32 };
+    if(cnt > 6u32) { cnt = 6u32; };
+
+    // Pick highest-diet Zoo specimen (preferring one with real 128w brain weights!)
+    let mut best_idx = -1i32;
+    let mut best_diet = -1.0f32;
+    let mut best_has_w = -1i32;
+    let mut best_mass = -1.0f32;
+    let n = Vec::len(&db.specimens);
+    for(0usize..n) { i =>
+        let sp = Vec::index(&db.specimens, i);
+        let sp_hw = if(sp.has_weights) { 1i32 } else { 0i32 };
+        let mut better = false;
+        if(sp.diet > best_diet + 0.02f32) {
+            better = true;
+        } else if(sp.diet >= best_diet - 0.02f32) {
+            if(sp_hw > best_has_w) {
+                better = true;
+            } else if(sp_hw == best_has_w and { sp.mass > best_mass }) {
+                better = true;
+            } else {
+                ()
+            };
+        } else {
+            ()
+        };
+        if(better) {
+            best_idx = i as i32;
+            best_diet = sp.diet;
+            best_has_w = sp_hw;
+            best_mass = sp.mass;
+        };
+    };
+
+    if(best_idx >= 0i32) {
+        discard(db_pack_zoo_custom(db, best_idx, out_16, cnt));
+        let sp = Vec::index(&db.specimens, best_idx as usize);
+        if(sp.has_weights and { Vec::len(&sp.weights) >= 128usize }) {
+            Vec::clear(out_weights128);
+            Vec::reserve(out_weights128, 128usize);
+            for(0usize..128usize) { k => Vec::push(out_weights128, *Vec::index(&sp.weights, k)); };
+        } else {
+            build_apex_predator_weights(out_weights128);
+        };
+        return(1i32, @db_pack_apex_invader);
+    };
+
+    // Fallback when Zoo is empty: fierce built-in 8-node crimson Apex Carnivore blueprint!
+    // Tissues: 0=Muscle, 1=Jaw/Digest, 2=Armor, 3=Sensor, 4=Storage, 5=Venom
+    if(Vec::len(out_16) < 16usize) {
+        Vec::resize(out_16, 16usize, 0u32);
+    };
+    *Vec::index_mut(out_16, 0usize) = pack_body_node_host(0u32, 0u32, 32u32, 18u32, 16u32, 0u32, 0u32); // Root Muscle Torso
+    *Vec::index_mut(out_16, 1usize) = pack_body_node_host(0u32, 1u32, 36u32, 20u32, 14u32, 1u32, 0u32); // Forward Paired Mandibles
+    *Vec::index_mut(out_16, 2usize) = pack_body_node_host(0u32, 3u32, 38u32, 10u32,  9u32, 1u32, 0u32); // Forward Predator Eyes
+    *Vec::index_mut(out_16, 3usize) = pack_body_node_host(0u32, 2u32, 32u32, 14u32, 13u32, 0u32, 0u32); // Armored Dorsal Carapace
+    *Vec::index_mut(out_16, 4usize) = pack_body_node_host(0u32, 0u32, 50u32, 20u32,  9u32, 1u32, 0u32); // Swept Pectoral Pursuit Fins
+    *Vec::index_mut(out_16, 5usize) = pack_body_node_host(0u32, 0u32,  0u32, 24u32, 11u32, 0u32, 1u32); // Powerful Caudal Tail Fin
+    *Vec::index_mut(out_16, 6usize) = pack_body_node_host(1u32, 5u32, 34u32, 11u32,  8u32, 1u32, 0u32); // Venom Fang Glands
+    *Vec::index_mut(out_16, 7usize) = pack_body_node_host(0u32, 4u32,  4u32, 12u32, 10u32, 0u32, 0u32); // Hunting Stamina Storage Sac
+
+    *Vec::index_mut(out_16, 8usize)  = f32::to_bits(0.92f32);
+    *Vec::index_mut(out_16, 9usize)  = f32::to_bits(0.96f32);
+    *Vec::index_mut(out_16, 10usize) = f32::to_bits(0.20f32);
+    *Vec::index_mut(out_16, 11usize) = f32::to_bits(0.16f32);
+    *Vec::index_mut(out_16, 12usize) = cnt;
+    *Vec::index_mut(out_16, 13usize) = (60u32 << 24u32) | 4095u32; // Adult, 0 wear, ~1.90x longevity
+    *Vec::index_mut(out_16, 14usize) = DEFAULT_EVO_GENE;
+    *Vec::index_mut(out_16, 15usize) = 0u32;
+
+    build_apex_predator_weights(out_weights128);
+    0i32
+}
+
+// ============================================================================
+// Milestone Event Log & Cached Lists Refresh (Runs, Specimens, Events)
+// ============================================================================
+
+pub fn db_log_event(
+    db: &mut PelagicDb, sim_min: f32, kind: i32, title: &str, snap_id: i64
+) -> i32 {
+    if(db.db_ptr == 0usize or { db.run_id <= 0i64 }) {
+        return(-1i32, @db_log_event);
+    };
+    let sid = if(snap_id > 0i64) { snap_id } else { db.cur_snap_id };
+    let st = prepare_stmt(
+        db.db_ptr,
+        "INSERT INTO events(run_id, snap_id, sim_min, kind, title) VALUES(?,?,?,?,?);"
+    );
+    if(st == 0usize) {
+        return(-2i32, @db_log_event);
+    };
+    let rc = unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, db.run_id));
+        discard(sqlite3_bind_int64(st, 2i32, sid));
+        discard(sqlite3_bind_double(st, 3i32, sim_min as f64));
+        discard(sqlite3_bind_int(st, 4i32, kind));
+        discard(bind_text_str(st, 5i32, title));
+        let r = sqlite3_step(st);
+        discard(sqlite3_finalize(st));
+        r
+    };
+    if(rc != SQLITE_DONE) {
+        return(-3i32, @db_log_event);
+    };
+    db_refresh_caches(db);
+    0i32
+}
+
+pub fn db_refresh_caches(db: &mut PelagicDb) {
+    Vec::clear(&mut db.runs);
+    Vec::clear(&mut db.specimens);
+    Vec::clear(&mut db.events);
+    if(db.db_ptr == 0usize) {
+        return((), @db_refresh_caches);
+    };
+
+    // 1. Refresh runs cache (joins runs with snapshots & census aggregates)
+    let st = prepare_stmt(
+        db.db_ptr,
+        "SELECT  r.id, r.created_at, COALESCE(r.world_cfg, 132618), COALESCE(r.sim_flags, 105), COALESCE(r.name, ''), COALESCE((SELECT COUNT(*) FROM snapshots s WHERE s.run_id = r.id AND s.fmt_ver = ?), 0), MAX( COALESCE((SELECT MAX(s.max_gen) FROM snapshots s WHERE s.run_id = r.id AND s.fmt_ver = ?), 0), COALESCE((SELECT MAX(c.max_gen) FROM census c WHERE c.run_id = r.id), 0) ), COALESCE( (SELECT c.pop FROM census c WHERE c.run_id = r.id ORDER BY c.id DESC LIMIT 1), (SELECT s.pop FROM snapshots s WHERE s.run_id = r.id AND s.fmt_ver = ? ORDER BY s.id DESC LIMIT 1), 0 ), COALESCE((SELECT MAX(c.sim_min) FROM census c WHERE c.run_id = r.id), 0.0) FROM runs r  WHERE r.fmt_ver = ?  ORDER BY r.id DESC  LIMIT ?;"
+    );
+    if(st != 0usize) {
+        unsafe {
+            discard(sqlite3_bind_int(st, 1i32, PELAGIC_FMT_VER));
+            discard(sqlite3_bind_int(st, 2i32, PELAGIC_FMT_VER));
+            discard(sqlite3_bind_int(st, 3i32, PELAGIC_FMT_VER));
+            discard(sqlite3_bind_int(st, 4i32, PELAGIC_FMT_VER));
+            discard(sqlite3_bind_int(st, 5i32, DB_MAX_RUNS));
+        };
+        while({ (Vec::len(&db.runs) as i32) < DB_MAX_RUNS and { unsafe { sqlite3_step(st) } == SQLITE_ROW } }) {
+            let ri = RunInfo {
+                id: unsafe { sqlite3_column_int64(st, 0i32) },
+                created_at: unsafe { sqlite3_column_int64(st, 1i32) },
+                world_cfg: (unsafe { sqlite3_column_int64(st, 2i32) }) as u32,
+                sim_flags: (unsafe { sqlite3_column_int64(st, 3i32) }) as u32,
+                name: col_to_string(st, 4i32, 47usize),
+                snap_count: unsafe { sqlite3_column_int(st, 5i32) },
+                max_gen: unsafe { sqlite3_column_int(st, 6i32) },
+                last_pop: unsafe { sqlite3_column_int(st, 7i32) },
+                max_sim_min: (unsafe { sqlite3_column_double(st, 8i32) }) as f32
+            };
+            Vec::push(&mut db.runs, ri);
+        };
+        unsafe { discard(sqlite3_finalize(st)); };
+    };
+
+    // 2. Refresh specimen zoo cache
+    db.specimens = db_list_specimens(db, DB_MAX_SPECIMENS);
+
+    // 3. Refresh milestone events cache for current run
+    if(db.run_id > 0i64) {
+        let est = prepare_stmt(
+            db.db_ptr,
+            "SELECT id, run_id, snap_id, sim_min, kind, title  FROM events WHERE run_id=? ORDER BY id DESC LIMIT ?;"
+        );
+        if(est != 0usize) {
+            unsafe {
+                discard(sqlite3_bind_int64(est, 1i32, db.run_id));
+                discard(sqlite3_bind_int(est, 2i32, DB_MAX_EVENTS));
+            };
+            while({ (Vec::len(&db.events) as i32) < DB_MAX_EVENTS and { unsafe { sqlite3_step(est) } == SQLITE_ROW } }) {
+                let ev = EventRow {
+                    id: unsafe { sqlite3_column_int64(est, 0i32) },
+                    run_id: unsafe { sqlite3_column_int64(est, 1i32) },
+                    snap_id: unsafe { sqlite3_column_int64(est, 2i32) },
+                    sim_min: (unsafe { sqlite3_column_double(est, 3i32) }) as f32,
+                    kind: unsafe { sqlite3_column_int(est, 4i32) },
+                    title: col_to_string(est, 5i32, 71usize)
+                };
+                Vec::push(&mut db.events, ev);
+            };
+            unsafe { discard(sqlite3_finalize(est)); };
+        };
+    };
+}
+
+// ============================================================================
+// Run Manager & Snapshot Forking
+// ============================================================================
+
+pub fn db_switch_run(db: &mut PelagicDb, run_id: i64) -> i32 {
+    if(db.db_ptr == 0usize or { run_id <= 0i64 }) {
+        return(-1i32, @db_switch_run);
+    };
+    let st = prepare_stmt(
+        db.db_ptr,
+        "SELECT COALESCE(world_cfg, 132618), COALESCE(sim_flags, 105)  FROM runs WHERE id=? AND fmt_ver=? LIMIT 1;"
+    );
+    if(st == 0usize) {
+        return(-2i32, @db_switch_run);
+    };
+    unsafe {
+        discard(sqlite3_bind_int64(st, 1i32, run_id));
+        discard(sqlite3_bind_int(st, 2i32, PELAGIC_FMT_VER));
+    };
+    if(unsafe { sqlite3_step(st) } != SQLITE_ROW) {
+        unsafe { discard(sqlite3_finalize(st)); };
+        return(-3i32, @db_switch_run);
+    };
+    let wcfg = (unsafe { sqlite3_column_int64(st, 0i32) }) as u32;
+    let sflags = (unsafe { sqlite3_column_int64(st, 1i32) }) as u32;
+    unsafe { discard(sqlite3_finalize(st)); };
+
+    let mut latest_snap = 0i64;
+    let mut scount = 0i32;
+    let sst = prepare_stmt(
+        db.db_ptr,
+        "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM snapshots WHERE run_id=? AND fmt_ver=?;"
+    );
+    if(sst != 0usize) {
+        unsafe {
+            discard(sqlite3_bind_int64(sst, 1i32, run_id));
+            discard(sqlite3_bind_int(sst, 2i32, PELAGIC_FMT_VER));
+            if(sqlite3_step(sst) == SQLITE_ROW) {
+                latest_snap = sqlite3_column_int64(sst, 0i32);
+                scount = sqlite3_column_int(sst, 1i32);
+            };
+            discard(sqlite3_finalize(sst));
+        };
+    };
+
+    db.run_id = run_id;
+    db.world_cfg = wcfg;
+    db.sim_flags = sflags;
+    db.cur_snap_id = latest_snap;
+    db.snap_count = scount;
+    db_refresh_caches(db);
+    0i32
+}
+
+pub fn db_delete_run(db: &mut PelagicDb, run_id: i64) -> i32 {
+    if(db.db_ptr == 0usize or { run_id <= 0i64 }) {
+        return(-1i32, @db_delete_run);
+    };
+    if(run_id == db.run_id) {
+        return(-2i32, @db_delete_run);
+    };
+    if(exec_sql(db.db_ptr, "BEGIN IMMEDIATE;") != 0i32) {
+        return(-3i32, @db_delete_run);
+    };
+    let ok = exec_delete_by_run(db.db_ptr, "DELETE FROM snapshots WHERE run_id=?;", run_id) == 0i32
+        and { exec_delete_by_run(db.db_ptr, "DELETE FROM census WHERE run_id=?;", run_id) == 0i32 }
+        and { exec_delete_by_run(db.db_ptr, "DELETE FROM clades WHERE run_id=?;", run_id) == 0i32 }
+        and { exec_delete_by_run(db.db_ptr, "DELETE FROM tree_meta WHERE run_id=?;", run_id) == 0i32 }
+        and { exec_delete_by_run(db.db_ptr, "DELETE FROM events WHERE run_id=?;", run_id) == 0i32 }
+        and { exec_delete_by_run(db.db_ptr, "DELETE FROM runs WHERE id=?;", run_id) == 0i32 };
+    if(not(ok)) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-4i32, @db_delete_run);
+    };
+    if(exec_sql(db.db_ptr, "COMMIT;") != 0i32) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-5i32, @db_delete_run);
+    };
+    discard(exec_sql_quiet(db.db_ptr, "PRAGMA incremental_vacuum(0);"));
+    db_refresh_caches(db);
+    0i32
+}
+
+pub fn db_fork_current_snapshot(db: &mut PelagicDb, seed: u64) -> i32 {
+    if(db.db_ptr == 0usize or { db.run_id <= 0i64 }) {
+        return(-1i32, @db_fork_current_snapshot);
+    };
+    let old_run_id = db.run_id;
+    let mut src_snap_id = db.cur_snap_id;
+    if(src_snap_id <= 0i64) {
+        let st = prepare_stmt(
+            db.db_ptr,
+            "SELECT id FROM snapshots WHERE run_id=? AND fmt_ver=? ORDER BY id DESC LIMIT 1;"
+        );
+        if(st != 0usize) {
+            unsafe {
+                discard(sqlite3_bind_int64(st, 1i32, old_run_id));
+                discard(sqlite3_bind_int(st, 2i32, PELAGIC_FMT_VER));
+                if(sqlite3_step(st) == SQLITE_ROW) {
+                    src_snap_id = sqlite3_column_int64(st, 0i32);
+                };
+                discard(sqlite3_finalize(st));
+            };
+        };
+    };
+
+    let now_ts = now_unix_sec();
+    let mut fork_name = String::from_str("Fork #");
+    push_i64_dec(&mut fork_name, old_run_id);
+
+    if(exec_sql(db.db_ptr, "BEGIN IMMEDIATE;") != 0i32) {
+        return(-2i32, @db_fork_current_snapshot);
+    };
+
+    let rst = prepare_stmt(
+        db.db_ptr,
+        "INSERT INTO runs(created_at, seed, world_cfg, sim_flags, name, fmt_ver) VALUES(?,?,?,?,?,?);"
+    );
+    if(rst == 0usize) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-3i32, @db_fork_current_snapshot);
+    };
+    let rrc = unsafe {
+        discard(sqlite3_bind_int64(rst, 1i32, now_ts));
+        discard(sqlite3_bind_int64(rst, 2i32, seed as i64));
+        discard(sqlite3_bind_int64(rst, 3i32, db.world_cfg as i64));
+        discard(sqlite3_bind_int64(rst, 4i32, db.sim_flags as i64));
+        discard(bind_text_str(rst, 5i32, String::as_str(&fork_name)));
+        discard(sqlite3_bind_int(rst, 6i32, PELAGIC_FMT_VER));
+        let r = sqlite3_step(rst);
+        discard(sqlite3_finalize(rst));
+        r
+    };
+    if(rrc != SQLITE_DONE) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-4i32, @db_fork_current_snapshot);
+    };
+    let new_run_id = unsafe { sqlite3_last_insert_rowid(db.db_ptr) };
+
+    let mut new_snap_id = 0i64;
+    let mut new_snap_count = 0i32;
+    if(src_snap_id > 0i64) {
+        let sst = prepare_stmt(
+            db.db_ptr,
+            "INSERT INTO snapshots( run_id, tick, pop, max_gen, plasticity, upkeep_scale, bookmarked, created_at, fluid_zstd, org_zstd, brain_zstd, weights_zstd, body_zstd, env_zstd, stats_zstd, fmt_ver ) SELECT  ?, tick, pop, max_gen, plasticity, upkeep_scale, 1, ?, fluid_zstd, org_zstd, brain_zstd, weights_zstd, body_zstd, env_zstd, stats_zstd, ?  FROM snapshots WHERE id=? AND fmt_ver=?;"
+        );
+        if(sst == 0usize) {
+            discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+            return(-5i32, @db_fork_current_snapshot);
+        };
+        let src = unsafe {
+            discard(sqlite3_bind_int64(sst, 1i32, new_run_id));
+            discard(sqlite3_bind_int64(sst, 2i32, now_ts));
+            discard(sqlite3_bind_int(sst, 3i32, PELAGIC_FMT_VER));
+            discard(sqlite3_bind_int64(sst, 4i32, src_snap_id));
+            discard(sqlite3_bind_int(sst, 5i32, PELAGIC_FMT_VER));
+            let r = sqlite3_step(sst);
+            discard(sqlite3_finalize(sst));
+            r
+        };
+        if(src != SQLITE_DONE) {
+            discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+            return(-6i32, @db_fork_current_snapshot);
+        };
+        if(unsafe { sqlite3_changes(db.db_ptr) } > 0i32) {
+            new_snap_id = unsafe { sqlite3_last_insert_rowid(db.db_ptr) };
+            new_snap_count = 1i32;
+        };
+    };
+
+    let cst = prepare_stmt(
+        db.db_ptr,
+        "INSERT INTO clades(run_id, clade_id, data, extinct_cause, mutation_note, pop_hist_blob, range_blob)  SELECT ?, clade_id, data, extinct_cause, mutation_note, pop_hist_blob, range_blob  FROM clades WHERE run_id=?;"
+    );
+    if(cst == 0usize) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-7i32, @db_fork_current_snapshot);
+    };
+    let crc = unsafe {
+        discard(sqlite3_bind_int64(cst, 1i32, new_run_id));
+        discard(sqlite3_bind_int64(cst, 2i32, old_run_id));
+        let r = sqlite3_step(cst);
+        discard(sqlite3_finalize(cst));
+        r
+    };
+    if(crc != SQLITE_DONE) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-8i32, @db_fork_current_snapshot);
+    };
+
+    let mst = prepare_stmt(
+        db.db_ptr,
+        "INSERT OR REPLACE INTO tree_meta(run_id, hist_count, hist_times_blob)  SELECT ?, hist_count, hist_times_blob FROM tree_meta WHERE run_id=?;"
+    );
+    if(mst == 0usize) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-10i32, @db_fork_current_snapshot);
+    };
+    let mrc = unsafe {
+        discard(sqlite3_bind_int64(mst, 1i32, new_run_id));
+        discard(sqlite3_bind_int64(mst, 2i32, old_run_id));
+        let r = sqlite3_step(mst);
+        discard(sqlite3_finalize(mst));
+        r
+    };
+    if(mrc != SQLITE_DONE) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-11i32, @db_fork_current_snapshot);
+    };
+
+    if(exec_sql(db.db_ptr, "COMMIT;") != 0i32) {
+        discard(exec_sql(db.db_ptr, "ROLLBACK;"));
+        return(-9i32, @db_fork_current_snapshot);
+    };
+
+    db.run_id = new_run_id;
+    db.cur_snap_id = new_snap_id;
+    db.snap_count = new_snap_count;
+    db_refresh_caches(db);
+
+    let mut msg = String::from_str("[pelagic-db] Forked run #");
+    push_i64_dec(&mut msg, old_run_id);
+    String::push_str(&mut msg, " (snap #");
+    push_i64_dec(&mut msg, src_snap_id);
+    String::push_str(&mut msg, ") -> run #");
+    push_i64_dec(&mut msg, new_run_id);
+    String::push_str(&mut msg, " (snap #");
+    push_i64_dec(&mut msg, new_snap_id);
+    String::push_str(&mut msg, ")\n");
+    log_stderr(String::as_str(&msg));
+    0i32
+}

@@ -3,6 +3,17 @@
 version = 2
 
 [[package]]
+name = "covey_ui"
+version = "0.1.0"
+source = "path+../grandiose-lower/packages/covey/ui"
+
+[[package]]
+name = "gpu_present"
+version = "0.1.0"
+source = "path+../grandiose-lower/packages/gpu-present"
+
+[[package]]
 name = "pelagic"
 version = "0.2.0"
 source = "path+."
+dependencies = ["covey_ui", "gpu_present"]

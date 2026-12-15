@@ -1,0 +1,3926 @@
+// Pelagic Observatory — Pure-Glorious Tree of Life 3.0, Muller Flow, Spindle Tree,
+// Live Directed Food Web & 2x High-Res PNG Export (`covey_ui`)
+//
+// 1:1 port of `native/pelagic_ui_tree.c`:
+//   - View 0: Top-Down Family Tree (Origins-style) + Fork Badges + Fossil Tips + -38deg Labels
+//   - View 1: Bibites-Style Nested Population Waterfall (Muller Plot)
+//   - View 2: Top-Down Spindle Tree (Population-Width Evolutionary Bulges)
+//   - View 3: Live Directed Food Web (Trophic Tiers, Curved Predation Arrows & Grazing Web)
+//   - Right Sidebar: Clade Inspector 3.0, Ancestor-Chain Morph Scrubber, Limb-Diff Stage,
+//     7-Tissue Delta Pills, Trait Diffs, 20x12 Biogeography Heatmap & Action Bar
+//   - 1-Click 2x High-Res PNG Export (2760x1540) via pure-Glorious `covey_ui::write_png`
+
+use std::vec::{Vec};
+use std::text::{String, from_utf8};
+use covey_ui::layout::{Rect, Color, Vec2};
+use covey_ui::raster::{Canvas};
+
+use super::ctx::{
+    DrawCtx, FONT_SANS, FONT_BOLD, FONT_ITALIC, FONT_MONO, FONT_MONO_BOLD,
+    min_f32, max_f32, clamp_f32, rgba, rgb, pt_in, slider_t_from_x,
+    fmt_i32, fmt_f1,
+    push_clip, pop_clip, write_canvas_png,
+    fill_rrect, stroke_rrect, fill_rrect_grad,
+    line, line_dashed, circle, ring, bezier, bezier_grad,
+    poly_fill, poly_fill_grad, poly_stroke, circle_radial_grad,
+    measure_text, text_ascent,
+    draw_text_baseline, draw_text_centered, draw_text_right_baseline,
+    draw_text_rotated,
+    glass_border_default, draw_glass_panel_alpha, draw_pill_btn_sized
+};
+use super::state::{
+    UiState, compute_layout, set_tooltip_if_hovered,
+    TREE_MAX_CLADES, TREE_HIST_SAMPLES, TREE_RANGE_W, TREE_RANGE_H, TREE_RANGE_CELLS,
+    TREE_MAX_ERAS, TREE_TISSUE_COUNT,
+    EXTINCT_CAUSE_STARVED, EXTINCT_CAUSE_PREDATED, EXTINCT_CAUSE_OUTCOMPETE, EXTINCT_CAUSE_MASS_EXT,
+    UI_ACT_NONE, UI_ACT_CONSUMED, UI_ACT_TOGGLE_TREE,
+    UI_ACT_LOCATE_CLADE, UI_ACT_HIGHLIGHT_CLADE,
+    UI_ACT_TREE_RESURRECT, UI_ACT_TREE_SAVE_ZOO, UI_ACT_TREE_EXPORT_PNG
+};
+use sim_tree::{TreeWorld};
+use super::ffi_data::{
+    CladeInfo, FoodEdge,
+    terrain_eval, tree_clade_count, tree_living_count, tree_max_time,
+    tree_find_index_by_id, tree_top_living, tree_ancestor_chain,
+    tree_hist_all, get_clade, tree_era_count, get_era,
+    foodweb_edge_count, get_food_edge
+};
+use super::inspect::{draw_modular_body_animated, draw_modular_body_diff};
+use super::modals::{load_designer_from_clade};
+
+// ---------------------------------------------------------------- Constants
+
+const TREE_ZOOM_MIN: f32      = 0.6f32;
+const TREE_ZOOM_MAX: f32      = 4.5f32;
+const TREE_MAX_CHAIN: usize   = 8usize;
+const MULLER_MAX_SLICES: usize = 50usize; // TREE_HIST_SAMPLES (48) + 2
+const TERRAIN_CACHE_W: usize  = 60usize;
+const TERRAIN_CACHE_H: usize  = 36usize;
+const FW_MAX_NODES: usize     = 24usize;
+const FOODWEB_MAX_EDGES: usize = 48usize;
+
+const PI_F32: f32      = 3.14159265f32;
+const HALF_PI_64: f64  = 1.57079632679489661923;
+const LN2_64: f64      = 0.69314718055994530942;
+const INV_LN2_64: f64  = 1.44269504088896340736;
+
+// ---------------------------------------------------------------- Pure-Glorious Math Helpers
+
+#[inline(always)]
+fn fabs_f32(x: f32) -> f32 {
+    if(x < 0.0f32) { 0.0f32 - x } else { x }
+}
+
+#[inline(always)]
+fn clamp01_f32(v: f32) -> f32 {
+    clamp_f32(v, 0.0f32, 1.0f32)
+}
+
+#[inline(always)]
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+#[inline(always)]
+fn hypot_f32(dx: f32, dy: f32) -> f32 {
+    sqrt(dx * dx + dy * dy)
+}
+
+#[inline(always)]
+fn fmod_pos_f32(x: f32, period: f32) -> f32 {
+    if(period <= 0.0f32) {
+        0.0f32
+    } else {
+        let m = x - period * floor(x / period);
+        if(m < 0.0f32) { m + period } else { m }
+    }
+}
+
+fn sin_poly_64(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut p = 1.0 / 39916800.0;
+    p = -1.0 / 362880.0 + x2 * p;
+    p = 1.0 / 5040.0 + x2 * p;
+    p = -1.0 / 120.0 + x2 * p;
+    p = 1.0 / 6.0 + x2 * p;
+    x - x * x2 * p
+}
+
+fn cos_poly_64(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut p = -1.0 / 3628800.0;
+    p = 1.0 / 40320.0 + x2 * p;
+    p = -1.0 / 720.0 + x2 * p;
+    p = 1.0 / 24.0 + x2 * p;
+    p = -0.5 + x2 * p;
+    1.0 + x2 * p
+}
+
+fn sin_cos_f32(rad: f32) -> (f32, f32) {
+    let x = rad as f64;
+    let q_f = f64::floor(x / HALF_PI_64 + 0.5);
+    let r = x - q_f * HALF_PI_64;
+    let s = sin_poly_64(r);
+    let c = cos_poly_64(r);
+    let q_mod = (q_f - 4.0 * f64::floor(q_f * 0.25)) as i64;
+    if(q_mod == 0i64) { (s as f32, c as f32) }
+    else if(q_mod == 1i64) { (c as f32, (0.0 - s) as f32) }
+    else if(q_mod == 2i64) { ((0.0 - s) as f32, (0.0 - c) as f32) }
+    else { ((0.0 - c) as f32, s as f32) }
+}
+
+fn sin_f32(rad: f32) -> f32 {
+    let (s, _) = sin_cos_f32(rad);
+    s
+}
+
+fn cos_f32(rad: f32) -> f32 {
+    let (_, c) = sin_cos_f32(rad);
+    c
+}
+
+fn log2_f32(x: f32) -> f32 {
+    if(x <= 0.0f32) {
+        -30.0f32
+    } else {
+        let mut m = x as f64;
+        let mut e = 0.0;
+        let mut guard = 0i32;
+        while({ m >= 1.4142135623730951 and { guard < 128i32 } }) {
+            m = m * 0.5;
+            e = e + 1.0;
+            guard = guard + 1i32
+        };
+        guard = 0i32;
+        while({ m < 0.7071067811865475 and { guard < 128i32 } }) {
+            m = m * 2.0;
+            e = e - 1.0;
+            guard = guard + 1i32
+        };
+        let y = (m - 1.0) / (m + 1.0);
+        let y2 = y * y;
+        let ln_m = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0)))));
+        (e + ln_m * INV_LN2_64) as f32
+    }
+}
+
+fn exp2_f32(x: f32) -> f32 {
+    let xc = clamp_f32(x, -40.0f32, 40.0f32) as f64;
+    let n_f = f64::floor(xc + 0.5);
+    let f = xc - n_f;
+    let z = f * LN2_64;
+    let mut ez = 1.0 + z * (1.0 + z * (0.5 + z * (1.0 / 6.0 + z * (1.0 / 24.0 + z * (1.0 / 120.0 + z * (1.0 / 720.0 + z / 5040.0))))));
+    let mut n = n_f as i32;
+    while({ n > 0i32 }) {
+        ez = ez * 2.0;
+        n = n - 1i32
+    };
+    while({ n < 0i32 }) {
+        ez = ez * 0.5;
+        n = n + 1i32
+    };
+    ez as f32
+}
+
+fn pow_f32(base: f32, exp: f32) -> f32 {
+    if(base <= 0.0f32) {
+        0.0f32
+    } else {
+        exp2_f32(exp * log2_f32(base))
+    }
+}
+
+// ---------------------------------------------------------------- Formatting & Label Helpers
+
+fn fmt_f0(v: f32) -> String {
+    let r = if(v >= 0.0f32) { floor(v + 0.5f32) as i32 } else { (0.0f32 - floor(0.0f32 - v + 0.5f32)) as i32 };
+    fmt_i32(r)
+}
+
+fn fmt_signed_f0(v: f32) -> String {
+    let r = if(v >= 0.0f32) { floor(v + 0.5f32) as i32 } else { (0.0f32 - floor(0.0f32 - v + 0.5f32)) as i32 };
+    if(r >= 0i32) {
+        let mut s = String::from_str("+");
+        let n = fmt_i32(r);
+        String::push_str(&mut s, String::as_str(&n));
+        s
+    } else {
+        fmt_i32(r)
+    }
+}
+
+fn truncate_str(text: &str, max_bytes: usize) -> String {
+    let raw = text.as_bytes();
+    let n = raw.len();
+    let limit = if(n < max_bytes) { n } else { max_bytes };
+    // Walk whole UTF-8 codepoints up to `limit` bytes
+    let mut end = 0usize;
+    let mut cont = true;
+    while({ end < limit and { cont } }) {
+        let b = raw[end];
+        let seq_len = if(b < 128u8) { 1usize }
+            else if((b & 224u8) == 192u8) { 2usize }
+            else if((b & 240u8) == 224u8) { 3usize }
+            else if((b & 248u8) == 240u8) { 4usize }
+            else { 1usize };
+        if(end + seq_len > limit) {
+            cont = false;
+        } else {
+            end = end + seq_len;
+        };
+    };
+    let mut buf: Vec<u8> = Vec::with_capacity(end);
+    for(0usize..end) { i => Vec::push(&mut buf, raw[i]); };
+    match(from_utf8(Vec::as_slice(&buf))) {
+        Ok(s) => String::from_str(s),
+        Err(_) =>
+            let mut out = String::new();
+            for(0usize..end) {
+                i =>
+                    let b = *Vec::index(&buf, i);
+                    if(b >= 32u8 and { b <= 126u8 }) {
+                        String::push(&mut out, b as char);
+                    };
+            };
+            out
+    }
+}
+
+fn spec_tag_name(tag: i32) -> &'static str {
+    if(tag == 0i32) { "Primordial Founder" }
+    else if(tag == 1i32) { "Limb Radiated" }
+    else if(tag == 2i32) { "Armored Carapace" }
+    else if(tag == 3i32) { "Venomous Stinger" }
+    else if(tag == 4i32) { "Predatory Hunter" }
+    else if(tag == 5i32) { "Swift Swimmer" }
+    else if(tag == 6i32) { "Enhanced Sensor" }
+    else if(tag == 8i32) { "Brood Evolution" }
+    else { "Morphological Shift" }
+}
+
+fn extinct_cause_badge(cause: i32) -> &'static str {
+    if(cause == EXTINCT_CAUSE_STARVED) { "† Starved" }
+    else if(cause == EXTINCT_CAUSE_PREDATED) { "† Predated" }
+    else if(cause == EXTINCT_CAUSE_OUTCOMPETE) { "† Outcompeted" }
+    else if(cause == EXTINCT_CAUSE_MASS_EXT) { "† Mass Extinction" }
+    else { "† Extinct Fossil" }
+}
+
+fn clade_display_name(c: &CladeInfo) -> String {
+    if(String::as_str(&c.sci_name).as_bytes().len() > 0usize) {
+        String::from_str(String::as_str(&c.sci_name))
+    } else {
+        let mut s = String::from_str("Species #C");
+        let id_s = fmt_i32(c.id);
+        String::push_str(&mut s, String::as_str(&id_s));
+        s
+    }
+}
+
+fn format_tree_time(mins_in: f32, max_t: f32) -> String {
+    let mins = if(mins_in < 0.0f32) { 0.0f32 } else { mins_in };
+    let total_m = floor(mins + 0.5f32) as i32;
+    let mut s = String::new();
+    if(total_m >= 1440i32) {
+        let d = fmt_i32(total_m / 1440i32);
+        let h = fmt_i32((total_m % 1440i32) / 60i32);
+        String::push_str(&mut s, String::as_str(&d));
+        String::push_str(&mut s, "d ");
+        String::push_str(&mut s, String::as_str(&h));
+        String::push(&mut s, 'h');
+    } else if(total_m >= 60i32) {
+        let h = fmt_i32(total_m / 60i32);
+        let m = fmt_i32(total_m % 60i32);
+        String::push_str(&mut s, String::as_str(&h));
+        String::push_str(&mut s, "h ");
+        String::push_str(&mut s, String::as_str(&m));
+        String::push(&mut s, 'm');
+    } else if(max_t < 10.0f32) {
+        let m = fmt_f1(mins);
+        String::push_str(&mut s, String::as_str(&m));
+        String::push(&mut s, 'm');
+    } else {
+        let m = fmt_f0(mins);
+        String::push_str(&mut s, String::as_str(&m));
+        String::push(&mut s, 'm');
+    };
+    s
+}
+
+fn time_to_y(st: &UiState, t: f32, max_t: f32, y0: f32, y1: f32) -> f32 {
+    let mut u = if(max_t > 0.000001f32) { clamp01_f32(t / max_t) } else { 0.0f32 };
+    if(st.tree_time_scale == 1i32) {
+        u = pow_f32(u, 2.2f32);
+    };
+    y0 + u * (y1 - y0)
+}
+
+fn clade_color_rgb(c: &CladeInfo, color_mode: i32) -> (f32, f32, f32) {
+    let cm = ((color_mode % 5i32) + 5i32) % 5i32;
+    if(cm == 1i32) {
+        // Diet: emerald -> amber -> crimson
+        let d = clamp01_f32(c.cur_diet);
+        if(d < 0.5f32) {
+            let u = d * 2.0f32;
+            (lerp_f32(0.18f32, 1.00f32, u), lerp_f32(0.90f32, 0.78f32, u), lerp_f32(0.50f32, 0.22f32, u))
+        } else {
+            let u = (d - 0.5f32) * 2.0f32;
+            (lerp_f32(1.00f32, 0.98f32, u), lerp_f32(0.78f32, 0.28f32, u), lerp_f32(0.22f32, 0.34f32, u))
+        }
+    } else if(cm == 2i32) {
+        // Armor: slate-blue -> bright metallic silver-ice
+        let a = clamp01_f32(c.cur_arm * 1.45f32);
+        (lerp_f32(0.24f32, 0.78f32, a), lerp_f32(0.36f32, 0.90f32, a), lerp_f32(0.52f32, 1.00f32, a))
+    } else if(cm == 3i32) {
+        // Venom: deep teal -> electric violet
+        let v = clamp01_f32(c.cur_tox * 1.60f32);
+        (lerp_f32(0.14f32, 0.84f32, v), lerp_f32(0.48f32, 0.32f32, v), lerp_f32(0.56f32, 1.00f32, v))
+    } else if(cm == 4i32) {
+        // Complexity: soft sky -> gold -> magenta by (cur_segs - 2)/10
+        let k = clamp01_f32(((c.cur_segs as f32) - 2.0f32) / 10.0f32);
+        if(k < 0.5f32) {
+            let u = k * 2.0f32;
+            (lerp_f32(0.28f32, 1.00f32, u), lerp_f32(0.74f32, 0.80f32, u), lerp_f32(0.98f32, 0.28f32, u))
+        } else {
+            let u = (k - 0.5f32) * 2.0f32;
+            (lerp_f32(1.00f32, 0.96f32, u), lerp_f32(0.80f32, 0.32f32, u), lerp_f32(0.28f32, 0.84f32, u))
+        }
+    } else {
+        // 0 = Species: cur_rgb lifted slightly so dark lineages stay vivid
+        let r = clamp01_f32(c.cur_r);
+        let g = clamp01_f32(c.cur_g);
+        let b = clamp01_f32(c.cur_b);
+        let lum = 0.299f32 * r + 0.587f32 * g + 0.114f32 * b;
+        let lift = if(lum < 0.32f32) { (0.32f32 - lum) * 0.85f32 } else { 0.08f32 };
+        (
+            clamp01_f32(r * 0.90f32 + lift + 0.06f32),
+            clamp01_f32(g * 0.90f32 + lift + 0.06f32),
+            clamp01_f32(b * 0.90f32 + lift + 0.08f32)
+        )
+    }
+}
+
+fn tree_ensure_zoom(st: &mut UiState) -> f32 {
+    if(st.tree_zoom < 0.01f32) { st.tree_zoom = 1.0f32; };
+    if(st.tree_zoom < TREE_ZOOM_MIN) { st.tree_zoom = TREE_ZOOM_MIN; };
+    if(st.tree_zoom > TREE_ZOOM_MAX) { st.tree_zoom = TREE_ZOOM_MAX; };
+    st.tree_zoom
+}
+
+fn tree_clamp_pan(st: &mut UiState) {
+    let z = tree_ensure_zoom(st);
+    let max_px = max_f32(180.0f32, st.layout.tree_plot.width * 0.55f32 * z);
+    let max_py = max_f32(180.0f32, st.layout.tree_plot.height * 0.55f32 * z);
+    st.tree_pan_x = clamp_f32(st.tree_pan_x, 0.0f32 - max_px, max_px);
+    st.tree_pan_y = clamp_f32(st.tree_pan_y, 0.0f32 - max_py, max_py);
+}
+
+fn tree_apply_zoom(st: &mut UiState, new_z_in: f32) {
+    let old_z = tree_ensure_zoom(st);
+    let new_z = clamp_f32(new_z_in, TREE_ZOOM_MIN, TREE_ZOOM_MAX);
+    let ratio = new_z / old_z;
+    st.tree_zoom = new_z;
+    st.tree_pan_x = st.tree_pan_x * ratio;
+    st.tree_pan_y = st.tree_pan_y * ratio;
+    tree_clamp_pan(st);
+}
+
+// ---------------------------------------------------------------- Snapshot & Graph Helpers
+
+fn load_all_clades(tw: &TreeWorld) -> Vec<CladeInfo> {
+    let raw_cnt = tree_clade_count(tw);
+    let cnt = if(raw_cnt <= 0i32) {
+        0usize
+    } else if((raw_cnt as usize) > TREE_MAX_CLADES) {
+        TREE_MAX_CLADES
+    } else {
+        raw_cnt as usize
+    };
+    let mut out: Vec<CladeInfo> = Vec::with_capacity(cnt);
+    for(0usize..cnt) {
+        i =>
+            match(get_clade(tw, i as i32)) {
+                Some(c) => Vec::push(&mut out, c),
+                None => ()
+            }
+    };
+    out
+}
+
+fn load_all_edges(tw: &TreeWorld) -> Vec<FoodEdge> {
+    let raw_cnt = foodweb_edge_count(tw);
+    let cnt = if(raw_cnt <= 0i32) {
+        0usize
+    } else if((raw_cnt as usize) > FOODWEB_MAX_EDGES) {
+        FOODWEB_MAX_EDGES
+    } else {
+        raw_cnt as usize
+    };
+    let mut out: Vec<FoodEdge> = Vec::with_capacity(cnt);
+    for(0usize..cnt) {
+        i =>
+            match(get_food_edge(tw, i as i32)) {
+                Some(e) => Vec::push(&mut out, e),
+                None => ()
+            }
+    };
+    out
+}
+
+fn find_clade_idx(clades: &Vec<CladeInfo>, id: i32) -> i32 {
+    if(id <= 0i32) {
+        -1i32
+    } else {
+        let n = Vec::len(clades);
+        let mut i = 0usize;
+        let mut found = -1i32;
+        while({ i < n and { found < 0i32 } }) {
+            if(Vec::index(clades, i).id == id) {
+                found = i as i32;
+            };
+            i = i + 1usize
+        };
+        found
+    }
+}
+
+fn compute_max_t(st: &UiState, tw: &TreeWorld, clades: &Vec<CladeInfo>, hist_times: &Vec<f32>) -> f32 {
+    let mut max_t = tree_max_time(tw);
+    if(st.sim_min > max_t) { max_t = st.sim_min; };
+    let n = Vec::len(clades);
+    for(0usize..n) {
+        i =>
+            let c = Vec::index(clades, i);
+            if(c.born_min > max_t) { max_t = c.born_min; };
+            if(c.extinct_min > max_t) { max_t = c.extinct_min; };
+    };
+    let hcnt = Vec::len(hist_times);
+    if(hcnt > 0usize) {
+        let ht_last = *Vec::index(hist_times, hcnt - 1usize);
+        if(ht_last > max_t) { max_t = ht_last; };
+    };
+    if(max_t < 1.0f32) { 1.0f32 } else { max_t }
+}
+
+fn mark_with_ancestors(idx: usize, clades: &Vec<CladeInfo>, vis: &mut Vec<i32>) {
+    let cnt = Vec::len(clades);
+    let mut cur = idx as i32;
+    let mut guard = 0i32;
+    while({ guard < 64i32 and { cur >= 0i32 } and { (cur as usize) < cnt } }) {
+        let cu = cur as usize;
+        if(*Vec::index(vis, cu) != 0i32) {
+            guard = 64i32;
+        } else {
+            *Vec::index_mut(vis, cu) = 1i32;
+            let pid = Vec::index(clades, cu).parent_id;
+            if(pid <= 0i32) {
+                guard = 64i32;
+            } else {
+                let pidx = find_clade_idx(clades, pid);
+                if(pidx < 0i32 or { pidx == cur }) {
+                    guard = 64i32;
+                } else {
+                    cur = pidx;
+                    guard = guard + 1i32
+                }
+            }
+        }
+    }
+}
+
+fn compute_visibility(clades: &Vec<CladeInfo>, filter_mode: i32) -> (Vec<i32>, Bool) {
+    let cnt = Vec::len(clades);
+    let mut vis: Vec<i32> = Vec::filled(cnt, 0i32);
+    let mut empty_carnivores = false;
+    let fmode = ((filter_mode % 4i32) + 4i32) % 4i32;
+
+    if(cnt > 0usize) {
+        if(fmode == 2i32) {
+            for(0usize..cnt) { i => *Vec::index_mut(&mut vis, i) = 1i32; };
+        } else if(fmode == 1i32) {
+            let mut any = false;
+            for(0usize..cnt) {
+                i =>
+                    let c = Vec::index(clades, i);
+                    if(c.live_pop > 0i32 or { c.peak_pop >= 25i32 }) {
+                        mark_with_ancestors(i, clades, &mut vis);
+                        any = true;
+                    };
+            };
+            if(not(any)) {
+                for(0usize..cnt) { i => *Vec::index_mut(&mut vis, i) = 1i32; };
+            };
+        } else if(fmode == 3i32) {
+            let mut found_carn = false;
+            for(0usize..cnt) {
+                i =>
+                    let c = Vec::index(clades, i);
+                    if(c.cur_diet >= 0.55f32 or { c.anc_diet >= 0.55f32 } or { c.spec_tag == 4i32 }) {
+                        mark_with_ancestors(i, clades, &mut vis);
+                        found_carn = true;
+                    };
+            };
+            if(not(found_carn)) { empty_carnivores = true; };
+        } else {
+            let mut any = false;
+            for(0usize..cnt) {
+                i =>
+                    let c = Vec::index(clades, i);
+                    if(c.live_pop > 0i32) {
+                        mark_with_ancestors(i, clades, &mut vis);
+                        any = true;
+                    };
+            };
+            if(not(any)) {
+                for(0usize..cnt) { i => *Vec::index_mut(&mut vis, i) = 1i32; };
+            };
+        };
+    };
+    (vis, empty_carnivores)
+}
+
+fn sort_children_by_birth(clades: &Vec<CladeInfo>, children: &mut Vec<i32>) {
+    let n = Vec::len(children);
+    if(n <= 1usize) { () } else {
+        for(1usize..n) {
+            a =>
+                let key = *Vec::index(children, a);
+                let ck = Vec::index(clades, key as usize);
+                let mut b = (a as i32) - 1i32;
+                let mut cont = true;
+                while({ b >= 0i32 and { cont } }) {
+                    let bv = *Vec::index(children, b as usize);
+                    let cb = Vec::index(clades, bv as usize);
+                    let greater = (cb.born_min > ck.born_min)
+                        or { cb.born_min == ck.born_min and { cb.id > ck.id } };
+                    if(greater) {
+                        *Vec::index_mut(children, (b + 1i32) as usize) = bv;
+                        b = b - 1i32
+                    } else {
+                        cont = false
+                    }
+                };
+                *Vec::index_mut(children, (b + 1i32) as usize) = key;
+        };
+    }
+}
+
+fn collect_visible_roots(clades: &Vec<CladeInfo>, vis: &Vec<i32>) -> Vec<i32> {
+    let cnt = Vec::len(clades);
+    let mut roots: Vec<i32> = Vec::new();
+    for(0usize..cnt) {
+        i =>
+            if(*Vec::index(vis, i) != 0i32) {
+                let c = Vec::index(clades, i);
+                let pidx = if(c.parent_id > 0i32) { find_clade_idx(clades, c.parent_id) } else { -1i32 };
+                if(pidx < 0i32 or { *Vec::index(vis, pidx as usize) == 0i32 }) {
+                    Vec::push(&mut roots, i as i32);
+                };
+            };
+    };
+    sort_children_by_birth(clades, &mut roots);
+    roots
+}
+
+fn collect_unvisited_children(
+    idx: usize, clades: &Vec<CladeInfo>, vis: &Vec<i32>, visited: &Vec<i32>
+) -> Vec<i32> {
+    let cnt = Vec::len(clades);
+    let my_id = Vec::index(clades, idx).id;
+    let mut children: Vec<i32> = Vec::new();
+    for(0usize..cnt) {
+        j =>
+            if(*Vec::index(vis, j) != 0i32 and { *Vec::index(visited, j) == 0i32 }) {
+                if(Vec::index(clades, j).parent_id == my_id) {
+                    Vec::push(&mut children, j as i32);
+                };
+            };
+    };
+    sort_children_by_birth(clades, &mut children);
+    children
+}
+
+fn tree_dfs_layout_x(
+    idx: usize, clades: &Vec<CladeInfo>, vis: &Vec<i32>, visited: &mut Vec<i32>,
+    col_pos: &mut Vec<f32>, next_col: &mut i32
+) {
+    let cnt = Vec::len(clades);
+    if(idx >= cnt or { *Vec::index(visited, idx) != 0i32 }) { () } else {
+        *Vec::index_mut(visited, idx) = 1i32;
+        let children = collect_unvisited_children(idx, clades, vis, visited);
+        let child_cnt = Vec::len(&children);
+        let half = child_cnt / 2usize;
+        for(0usize..half) {
+            k => tree_dfs_layout_x((*Vec::index(&children, k)) as usize, clades, vis, visited, col_pos, next_col);
+        };
+        *Vec::index_mut(col_pos, idx) = (*next_col) as f32;
+        *next_col = *next_col + 1i32;
+        for(half..child_cnt) {
+            k => tree_dfs_layout_x((*Vec::index(&children, k)) as usize, clades, vis, visited, col_pos, next_col);
+        };
+    }
+}
+
+// ---------------------------------------------------------------- Muller Waterfall Layout & Picking
+
+struct MullerLayout {
+    cnt: usize,
+    h: usize,
+    t: Vec<f32>,
+    sy: Vec<f32>,
+    pop: Vec<f32>,
+    sub: Vec<f32>,
+    xl: Vec<f32>,
+    xr: Vec<f32>,
+    act: Vec<u8>,
+    dfs: Vec<i32>
+}
+
+#[inline(always)]
+fn ml_off(idx: usize, s: usize) -> usize {
+    idx * MULLER_MAX_SLICES + s
+}
+
+fn muller_compute_subtree(
+    idx: usize, clades: &Vec<CladeInfo>, vis: &Vec<i32>, visited: &mut Vec<i32>,
+    h: usize, pop: &Vec<f32>, sub: &mut Vec<f32>
+) {
+    let cnt = Vec::len(clades);
+    if(idx >= cnt or { *Vec::index(visited, idx) != 0i32 }) { () } else {
+        *Vec::index_mut(visited, idx) = 1i32;
+        for(0usize..h) {
+            s =>
+                let o = ml_off(idx, s);
+                *Vec::index_mut(sub, o) = *Vec::index(pop, o);
+        };
+        let children = collect_unvisited_children(idx, clades, vis, visited);
+        let child_cnt = Vec::len(&children);
+        for(0usize..child_cnt) {
+            k =>
+                let ch = (*Vec::index(&children, k)) as usize;
+                muller_compute_subtree(ch, clades, vis, visited, h, pop, sub);
+                for(0usize..h) {
+                    s =>
+                        let o = ml_off(idx, s);
+                        let co = ml_off(ch, s);
+                        let cur_v = *Vec::index(sub, o);
+                        let add_v = *Vec::index(sub, co);
+                        *Vec::index_mut(sub, o) = cur_v + add_v;
+                };
+        };
+    }
+}
+
+fn muller_record_dfs(
+    idx: usize, clades: &Vec<CladeInfo>, vis: &Vec<i32>, visited: &mut Vec<i32>,
+    dfs: &mut Vec<i32>
+) {
+    let cnt = Vec::len(clades);
+    if(idx >= cnt or { *Vec::index(visited, idx) != 0i32 }) { () } else {
+        *Vec::index_mut(visited, idx) = 1i32;
+        Vec::push(dfs, idx as i32);
+        let children = collect_unvisited_children(idx, clades, vis, visited);
+        let child_cnt = Vec::len(&children);
+        for(0usize..child_cnt) {
+            k => muller_record_dfs((*Vec::index(&children, k)) as usize, clades, vis, visited, dfs);
+        };
+    }
+}
+
+fn muller_alloc_slice(
+    idx: usize, clades: &Vec<CladeInfo>, vis: &Vec<i32>, visited: &mut Vec<i32>,
+    s: usize, lx: f32, rx: f32,
+    pop: &Vec<f32>, sub: &Vec<f32>, xl: &mut Vec<f32>, xr: &mut Vec<f32>, act: &mut Vec<u8>
+) {
+    let cnt = Vec::len(clades);
+    if(idx >= cnt or { *Vec::index(visited, idx) != 0i32 }) { () } else {
+        *Vec::index_mut(visited, idx) = 1i32;
+        let o = ml_off(idx, s);
+        *Vec::index_mut(xl, o) = lx;
+        *Vec::index_mut(xr, o) = rx;
+        let sub_v = *Vec::index(sub, o);
+        *Vec::index_mut(act, o) = if(sub_v > 0.001f32) { 1u8 } else { 0u8 };
+
+        let children = collect_unvisited_children(idx, clades, vis, visited);
+        let child_cnt = Vec::len(&children);
+        if(child_cnt > 0usize) {
+            let mid = 0.5f32 * (lx + rx);
+            if(sub_v <= 0.001f32) {
+                for(0usize..child_cnt) {
+                    k =>
+                        let ch = (*Vec::index(&children, k)) as usize;
+                        muller_alloc_slice(ch, clades, vis, visited, s, mid, mid, pop, sub, xl, xr, act);
+                };
+            } else {
+                let own_v = *Vec::index(pop, o);
+                let own_frac = clamp01_f32(own_v / sub_v);
+                let child_tot = sub_v - own_v;
+                let width = rx - lx;
+                let flank = 0.5f32 * own_frac * width;
+                let mut cur = lx + flank;
+                let inner_w = max_f32(0.0f32, width - 2.0f32 * flank);
+                for(0usize..child_cnt) {
+                    k =>
+                        let ch = (*Vec::index(&children, k)) as usize;
+                        let cw = if(child_tot > 0.001f32) {
+                            inner_w * (*Vec::index(sub, ml_off(ch, s)) / child_tot)
+                        } else {
+                            0.0f32
+                        };
+                        muller_alloc_slice(ch, clades, vis, visited, s, cur, cur + cw, pop, sub, xl, xr, act);
+                        cur = cur + cw;
+                };
+            };
+        };
+    }
+}
+
+fn compute_muller_layout(
+    st: &UiState, clades: &Vec<CladeInfo>, vis: &Vec<i32>, hist_times: &Vec<f32>,
+    max_t: f32, base_x0: f32, base_x1: f32, base_y0: f32, base_y1: f32,
+    plot_cx: f32, plot_cy: f32, z: f32
+) -> MullerLayout {
+    let cnt = Vec::len(clades);
+    let total_cells = cnt * MULLER_MAX_SLICES;
+    let mut t_vec: Vec<f32> = Vec::filled(MULLER_MAX_SLICES, 0.0f32);
+    let mut sy_vec: Vec<f32> = Vec::filled(MULLER_MAX_SLICES, 0.0f32);
+    let mut pop: Vec<f32> = Vec::filled(total_cells, 0.0f32);
+    let mut sub: Vec<f32> = Vec::filled(total_cells, 0.0f32);
+    let mut xl: Vec<f32> = Vec::filled(total_cells, 0.0f32);
+    let mut xr: Vec<f32> = Vec::filled(total_cells, 0.0f32);
+    let mut act: Vec<u8> = Vec::filled(total_cells, 0u8);
+
+    let raw_h = if(Vec::len(hist_times) > TREE_HIST_SAMPLES) { TREE_HIST_SAMPLES } else { Vec::len(hist_times) };
+    let mut h = 0usize;
+
+    if(raw_h >= 2usize) {
+        for(0usize..raw_h) {
+            s =>
+                *Vec::index_mut(&mut t_vec, s) = *Vec::index(hist_times, s);
+                for(0usize..cnt) {
+                    i =>
+                        let c = Vec::index(clades, i);
+                        let v = if(*Vec::index(vis, i) != 0i32 and { s < Vec::len(&c.pop_hist) }) {
+                            (*Vec::index(&c.pop_hist, s)) as f32
+                        } else {
+                            0.0f32
+                        };
+                        *Vec::index_mut(&mut pop, ml_off(i, s)) = v;
+                };
+        };
+        h = raw_h;
+        if(*Vec::index(&t_vec, h - 1usize) < max_t - 0.02f32 and { h < MULLER_MAX_SLICES }) {
+            *Vec::index_mut(&mut t_vec, h) = max_t;
+            for(0usize..cnt) {
+                i =>
+                    let c = Vec::index(clades, i);
+                    let v = if(*Vec::index(vis, i) != 0i32 and { c.live_pop > 0i32 }) { c.live_pop as f32 } else { 0.0f32 };
+                    *Vec::index_mut(&mut pop, ml_off(i, h)) = v;
+            };
+            h = h + 1usize;
+        };
+    } else {
+        // Frame-1 synthetic 3-slice fallback so Muller mode looks rich immediately
+        h = 3usize;
+        *Vec::index_mut(&mut t_vec, 0usize) = 0.0f32;
+        *Vec::index_mut(&mut t_vec, 1usize) = max_t * 0.5f32;
+        *Vec::index_mut(&mut t_vec, 2usize) = max_t;
+        for(0usize..cnt) {
+            i =>
+                let c = Vec::index(clades, i);
+                let v_flag = *Vec::index(vis, i) != 0i32;
+                let p = if(c.live_pop > 0i32) { c.live_pop as f32 }
+                else if(c.peak_pop > 0i32) { c.peak_pop as f32 }
+                else { 1.0f32 };
+                for(0usize..h) {
+                    s =>
+                        let tv = *Vec::index(&t_vec, s);
+                        let alive_at_t = v_flag
+                            and { c.born_min <= tv + 0.05f32 }
+                            and { c.live_pop > 0i32 or { c.extinct_min < 0.0f32 } or { c.extinct_min >= tv } };
+                        *Vec::index_mut(&mut pop, ml_off(i, s)) = if(alive_at_t) { p } else { 0.0f32 };
+                };
+        };
+    };
+
+    for(0usize..h) {
+        s =>
+            let by = time_to_y(st, *Vec::index(&t_vec, s), max_t, base_y0, base_y1);
+            *Vec::index_mut(&mut sy_vec, s) = plot_cy + (by - plot_cy) * z + st.tree_pan_y;
+    };
+
+    let roots = collect_visible_roots(clades, vis);
+    let root_cnt = Vec::len(&roots);
+
+    let mut visited: Vec<i32> = Vec::filled(cnt, 0i32);
+    for(0usize..root_cnt) {
+        r => muller_compute_subtree((*Vec::index(&roots, r)) as usize, clades, vis, &mut visited, h, &pop, &mut sub);
+    };
+    for(0usize..cnt) {
+        i =>
+            if(*Vec::index(vis, i) != 0i32 and { *Vec::index(&visited, i) == 0i32 }) {
+                muller_compute_subtree(i, clades, vis, &mut visited, h, &pop, &mut sub);
+            };
+    };
+
+    let mut dfs: Vec<i32> = Vec::with_capacity(cnt);
+    for(0usize..cnt) { i => *Vec::index_mut(&mut visited, i) = 0i32; };
+    for(0usize..root_cnt) {
+        r => muller_record_dfs((*Vec::index(&roots, r)) as usize, clades, vis, &mut visited, &mut dfs);
+    };
+    for(0usize..cnt) {
+        i =>
+            if(*Vec::index(vis, i) != 0i32 and { *Vec::index(&visited, i) == 0i32 }) {
+                muller_record_dfs(i, clades, vis, &mut visited, &mut dfs);
+            };
+    };
+
+    let bar_x0 = plot_cx + (base_x0 - plot_cx) * z + st.tree_pan_x;
+    let bar_x1 = plot_cx + (base_x1 - plot_cx) * z + st.tree_pan_x;
+    let bar_w  = max_f32(24.0f32, bar_x1 - bar_x0);
+    let bar_cx = 0.5f32 * (bar_x0 + bar_x1);
+
+    let mut tot_pop: Vec<f32> = Vec::filled(h, 0.0f32);
+    let mut global_max_tot = 1.0f32;
+    for(0usize..h) {
+        s =>
+            let mut sum = 0.0f32;
+            for(0usize..root_cnt) {
+                r =>
+                    let ri = (*Vec::index(&roots, r)) as usize;
+                    sum = sum + *Vec::index(&sub, ml_off(ri, s));
+            };
+            *Vec::index_mut(&mut tot_pop, s) = sum;
+            if(sum > global_max_tot) { global_max_tot = sum; };
+    };
+
+    for(0usize..h) {
+        s =>
+            for(0usize..cnt) { i => *Vec::index_mut(&mut visited, i) = 0i32; };
+            let tp = *Vec::index(&tot_pop, s);
+            let slice_w = if(st.tree_muller_norm != 0i32) { bar_w } else { bar_w * (tp / global_max_tot) };
+            let mut cur = bar_cx - slice_w * 0.5f32;
+            for(0usize..root_cnt) {
+                r =>
+                    let ri = (*Vec::index(&roots, r)) as usize;
+                    let rw = if(tp > 0.001f32) { slice_w * (*Vec::index(&sub, ml_off(ri, s)) / tp) } else { 0.0f32 };
+                    muller_alloc_slice(ri, clades, vis, &mut visited, s, cur, cur + rw, &pop, &sub, &mut xl, &mut xr, &mut act);
+                    cur = cur + rw;
+            };
+    };
+
+    MullerLayout {
+        cnt: cnt, h: h, t: t_vec, sy: sy_vec,
+        pop: pop, sub: sub, xl: xl, xr: xr, act: act, dfs: dfs
+    }
+}
+
+fn pick_clade_muller(ml: &MullerLayout, clades: &Vec<CladeInfo>, mx: f32, my: f32) -> (i32, i32) {
+    let dfs_n = Vec::len(&ml.dfs);
+    if(ml.h < 2usize or { dfs_n == 0usize }) {
+        (-1i32, -1i32)
+    } else if(my < *Vec::index(&ml.sy, 0usize) - 8.0f32 or { my > *Vec::index(&ml.sy, ml.h - 1usize) + 8.0f32 }) {
+        (-1i32, -1i32)
+    } else {
+        let mut s = 0usize;
+        let mut found_s = false;
+        let mut k = 0usize;
+        while({ k < ml.h - 1usize and { not(found_s) } }) {
+            let y0 = *Vec::index(&ml.sy, k);
+            let y1 = *Vec::index(&ml.sy, k + 1usize);
+            if(my >= y0 and { my <= y1 }) {
+                s = k;
+                found_s = true;
+            } else if(my > y1) {
+                s = k;
+            } else {
+                ()
+            };
+            k = k + 1usize
+        };
+        let y0 = *Vec::index(&ml.sy, s);
+        let y1 = *Vec::index(&ml.sy, s + 1usize);
+        let frac = if(fabs_f32(y1 - y0) > 0.0001f32) { clamp01_f32((my - y0) / (y1 - y0)) } else { 0.0f32 };
+        let out_slice = if(frac >= 0.5f32) { (s + 1usize) as i32 } else { s as i32 };
+
+        // Reverse DFS order: deepest nested daughter wins over enclosing parent!
+        let mut picked = -1i32;
+        let mut dk = dfs_n;
+        while({ dk > 0usize and { picked < 0i32 } }) {
+            dk = dk - 1usize;
+            let idx = (*Vec::index(&ml.dfs, dk)) as usize;
+            if(idx < ml.cnt) {
+                let o0 = ml_off(idx, s);
+                let o1 = ml_off(idx, s + 1usize);
+                if(*Vec::index(&ml.act, o0) != 0u8 or { *Vec::index(&ml.act, o1) != 0u8 }) {
+                    let mut x_l = lerp_f32(*Vec::index(&ml.xl, o0), *Vec::index(&ml.xl, o1), frac);
+                    let mut x_r = lerp_f32(*Vec::index(&ml.xr, o0), *Vec::index(&ml.xr, o1), frac);
+                    if(x_r - x_l < 1.5f32) {
+                        let mid = 0.5f32 * (x_l + x_r);
+                        x_l = mid - 1.5f32;
+                        x_r = mid + 1.5f32;
+                    };
+                    if(mx >= x_l and { mx <= x_r }) {
+                        picked = Vec::index(clades, idx).id;
+                    };
+                };
+            };
+        };
+        (picked, out_slice)
+    }
+}
+
+// ---------------------------------------------------------------- Top-Down / Spindle Layout
+
+struct TopDownLayout {
+    born_y: Vec<f32>,
+    node_x: Vec<f32>,
+    node_y: Vec<f32>,
+    node_vis: Vec<i32>,
+    half_w: Vec<f32>,
+    col_step: f32,
+    global_max_pop: f32,
+    max_spindle_hw: f32
+}
+
+fn compute_topdown_layout(
+    st: &UiState, clades: &Vec<CladeInfo>, vis: &Vec<i32>, hist_times: &Vec<f32>,
+    max_t: f32, base_x0: f32, base_x1: f32, base_y0: f32, base_y1: f32,
+    plot_cx: f32, plot_cy: f32, z: f32, is_spindle: Bool
+) -> TopDownLayout {
+    let cnt = Vec::len(clades);
+    let mut col_pos: Vec<f32> = Vec::filled(cnt, 0.0f32);
+    let mut visited: Vec<i32> = Vec::filled(cnt, 0i32);
+    let mut next_col = 0i32;
+
+    let roots = collect_visible_roots(clades, vis);
+    let root_cnt = Vec::len(&roots);
+    for(0usize..root_cnt) {
+        r => tree_dfs_layout_x((*Vec::index(&roots, r)) as usize, clades, vis, &mut visited, &mut col_pos, &mut next_col);
+    };
+    for(0usize..cnt) {
+        i =>
+            if(*Vec::index(vis, i) != 0i32 and { *Vec::index(&visited, i) == 0i32 }) {
+                tree_dfs_layout_x(i, clades, vis, &mut visited, &mut col_pos, &mut next_col);
+            };
+    };
+    if(next_col < 1i32) { next_col = 1i32; };
+
+    let base_pw = max_f32(80.0f32, base_x1 - base_x0);
+    let col_step = if(next_col > 1i32) { (base_pw * z) / ((next_col - 1i32) as f32) } else { base_pw * z };
+
+    let hist_cnt = if(Vec::len(hist_times) > TREE_HIST_SAMPLES) { TREE_HIST_SAMPLES } else { Vec::len(hist_times) };
+    let mut global_max_pop = 1.0f32;
+    for(0usize..cnt) {
+        i =>
+            if(*Vec::index(vis, i) != 0i32) {
+                let c = Vec::index(clades, i);
+                if((c.live_pop as f32) > global_max_pop) { global_max_pop = c.live_pop as f32; };
+                if((c.peak_pop as f32) > global_max_pop) { global_max_pop = c.peak_pop as f32; };
+                let ph_len = Vec::len(&c.pop_hist);
+                let s_lim = if(hist_cnt < ph_len) { hist_cnt } else { ph_len };
+                for(0usize..s_lim) {
+                    s =>
+                        let pv = (*Vec::index(&c.pop_hist, s)) as f32;
+                        if(pv > global_max_pop) { global_max_pop = pv; };
+                };
+            };
+    };
+    let max_spindle_hw = max_f32(3.5f32, min_f32(col_step * 0.40f32, 32.0f32 * z));
+
+    let mut born_y: Vec<f32> = Vec::filled(cnt, 0.0f32);
+    let mut node_x: Vec<f32> = Vec::filled(cnt, 0.0f32);
+    let mut node_y: Vec<f32> = Vec::filled(cnt, 0.0f32);
+    let mut node_vis: Vec<i32> = Vec::filled(cnt, 0i32);
+    let mut half_w: Vec<f32> = Vec::filled(cnt, 4.0f32);
+
+    for(0usize..cnt) {
+        i =>
+            if(*Vec::index(vis, i) != 0i32) {
+                let c = Vec::index(clades, i);
+                let born_t = clamp01_f32(c.born_min / max_t) * max_t;
+                let mut end_t = if(c.live_pop > 0i32 or { c.extinct_min < 0.0f32 }) { max_t } else { c.extinct_min };
+                if(end_t < born_t) { end_t = born_t; };
+                if(end_t > max_t) { end_t = max_t; };
+
+                let bex = if(next_col == 1i32) {
+                    base_x0 + base_pw * 0.5f32
+                } else {
+                    base_x0 + (*Vec::index(&col_pos, i) / ((next_col - 1i32) as f32)) * base_pw
+                };
+                let bsy = time_to_y(st, born_t, max_t, base_y0, base_y1);
+                let bey = time_to_y(st, end_t, max_t, base_y0, base_y1);
+
+                let ex = plot_cx + (bex - plot_cx) * z + st.tree_pan_x;
+                let mut sy = plot_cy + (bsy - plot_cy) * z + st.tree_pan_y;
+                let ey = plot_cy + (bey - plot_cy) * z + st.tree_pan_y;
+                if(sy > ey) { sy = ey; };
+
+                *Vec::index_mut(&mut born_y, i) = sy;
+                *Vec::index_mut(&mut node_x, i) = ex;
+                *Vec::index_mut(&mut node_y, i) = ey;
+                *Vec::index_mut(&mut node_vis, i) = 1i32;
+                let pk_v = if(c.peak_pop > 1i32) { c.peak_pop as f32 } else { 1.0f32 };
+                *Vec::index_mut(&mut half_w, i) = if(is_spindle) {
+                    max_f32(3.0f32, max_spindle_hw * sqrt(pk_v / global_max_pop))
+                } else {
+                    4.0f32
+                };
+            };
+    };
+
+    TopDownLayout {
+        born_y: born_y,
+        node_x: node_x,
+        node_y: node_y,
+        node_vis: node_vis,
+        half_w: half_w,
+        col_step: col_step,
+        global_max_pop: global_max_pop,
+        max_spindle_hw: max_spindle_hw
+    }
+}
+
+fn pick_clade_topdown(td: &TopDownLayout, clades: &Vec<CladeInfo>, mx: f32, my: f32) -> i32 {
+    let cnt = Vec::len(clades);
+    // Pass 1: closest tip node within 26px
+    let mut best_id = -1i32;
+    let mut best_d2 = 26.0f32 * 26.0f32;
+    for(0usize..cnt) {
+        i =>
+            if(*Vec::index(&td.node_vis, i) != 0i32) {
+                let dx = mx - *Vec::index(&td.node_x, i);
+                let dy = my - *Vec::index(&td.node_y, i);
+                let d2 = dx * dx + dy * dy;
+                if(d2 < best_d2) {
+                    best_d2 = d2;
+                    best_id = Vec::index(clades, i).id;
+                };
+            };
+    };
+    if(best_id > 0i32) {
+        best_id
+    } else {
+        // Pass 2: vertical lineage trunk, spindle ribbon, or bottom tip label
+        let mut best_dx = 16.0f32;
+        for(0usize..cnt) {
+            i =>
+                if(*Vec::index(&td.node_vis, i) != 0i32) {
+                    let ex = *Vec::index(&td.node_x, i);
+                    let sy = *Vec::index(&td.born_y, i);
+                    let ey = *Vec::index(&td.node_y, i);
+                    let tol_x = max_f32(12.0f32, *Vec::index(&td.half_w, i) + 5.0f32);
+                    let dx = fabs_f32(mx - ex);
+                    if(dx <= tol_x and { dx < best_dx } and { my >= sy - 6.0f32 } and { my <= ey + 38.0f32 }) {
+                        best_dx = dx;
+                        best_id = Vec::index(clades, i).id;
+                    };
+                };
+        };
+        best_id
+    }
+}
+
+// ---------------------------------------------------------------- Food Web Layout & Picking
+
+struct FoodWebLayout {
+    fw_nodes: Vec<i32>,
+    tier_cnt: [i32; 3],
+    band_y0: [f32; 3],
+    band_y1: [f32; 3],
+    node_x: Vec<f32>,
+    node_y: Vec<f32>,
+    node_vis: Vec<i32>,
+    node_r: Vec<f32>,
+    algae_x: f32,
+    algae_y: f32,
+    algae_r: f32,
+    rad_sc: f32,
+    active_pred_edges: i32
+}
+
+fn fw_sort_tier_center_out(clades: &Vec<CladeInfo>, arr: &mut Vec<i32>) {
+    let n = Vec::len(arr);
+    if(n <= 1usize) { () } else {
+        // Sort descending by live_pop * 1000 + peak_pop
+        for(1usize..n) {
+            a =>
+                let key = *Vec::index(arr, a);
+                let ck = Vec::index(clades, key as usize);
+                let kp = ck.live_pop * 1000i32 + ck.peak_pop;
+                let mut b = (a as i32) - 1i32;
+                let mut cont = true;
+                while({ b >= 0i32 and { cont } }) {
+                    let bv = *Vec::index(arr, b as usize);
+                    let cb = Vec::index(clades, bv as usize);
+                    let bp = cb.live_pop * 1000i32 + cb.peak_pop;
+                    if(bp >= kp) {
+                        cont = false;
+                    } else {
+                        *Vec::index_mut(arr, (b + 1i32) as usize) = bv;
+                        b = b - 1i32
+                    }
+                };
+                *Vec::index_mut(arr, (b + 1i32) as usize) = key;
+        };
+        // Reorder center-out
+        let mut tmp: Vec<i32> = Vec::filled(n, 0i32);
+        let mid = (n / 2usize) as i32;
+        for(0usize..n) {
+            k =>
+                let ki = k as i32;
+                let off = (ki + 1i32) / 2i32;
+                let mut pos = if((ki & 1i32) != 0i32) { mid - off } else { mid + off };
+                if(pos < 0i32) { pos = 0i32; };
+                if(pos >= (n as i32)) { pos = (n as i32) - 1i32; };
+                *Vec::index_mut(&mut tmp, pos as usize) = *Vec::index(arr, k);
+        };
+        for(0usize..n) {
+            k => *Vec::index_mut(arr, k) = *Vec::index(&tmp, k);
+        };
+    }
+}
+
+fn compute_foodweb_layout(
+    st: &UiState, tw: &TreeWorld, clades: &Vec<CladeInfo>, edges: &Vec<FoodEdge>,
+    plot_cx: f32, plot_cy: f32, z: f32
+) -> FoodWebLayout {
+    let cnt = Vec::len(clades);
+    let edge_cnt = Vec::len(edges);
+    let px0 = st.layout.tree_plot.x;
+    let py0 = st.layout.tree_plot.y;
+    let pw  = st.layout.tree_plot.width;
+    let ph  = st.layout.tree_plot.height;
+
+    let mut in_web: Vec<u8> = Vec::filled(cnt, 0u8);
+    let mut fw_nodes: Vec<i32> = Vec::with_capacity(FW_MAX_NODES);
+    let mut active_pred_edges = 0i32;
+
+    for(0usize..edge_cnt) {
+        k =>
+            let e = *Vec::index(edges, k);
+            if(e.bites_per_min > 0.1f32) {
+                let pi = find_clade_idx(clades, e.pred_clade_id);
+                let qi = find_clade_idx(clades, e.prey_clade_id);
+                if(pi >= 0i32 and { qi >= 0i32 }) {
+                    active_pred_edges = active_pred_edges + 1i32;
+                    let piu = pi as usize;
+                    let qiu = qi as usize;
+                    if(*Vec::index(&in_web, piu) == 0u8 and { Vec::len(&fw_nodes) < FW_MAX_NODES }) {
+                        *Vec::index_mut(&mut in_web, piu) = 1u8;
+                        Vec::push(&mut fw_nodes, pi);
+                    };
+                    if(*Vec::index(&in_web, qiu) == 0u8 and { Vec::len(&fw_nodes) < FW_MAX_NODES }) {
+                        *Vec::index_mut(&mut in_web, qiu) = 1u8;
+                        Vec::push(&mut fw_nodes, qi);
+                    };
+                };
+            };
+    };
+
+    let top_living = tree_top_living(tw, 16i32);
+    let top_n = Vec::len(&top_living);
+    for(0usize..top_n) {
+        k =>
+            if(Vec::len(&fw_nodes) < FW_MAX_NODES) {
+                let idx = *Vec::index(&top_living, k);
+                if(idx >= 0i32 and { (idx as usize) < cnt }) {
+                    let iu = idx as usize;
+                    if(*Vec::index(&in_web, iu) == 0u8) {
+                        *Vec::index_mut(&mut in_web, iu) = 1u8;
+                        Vec::push(&mut fw_nodes, idx);
+                    };
+                };
+            };
+    };
+
+    if(Vec::len(&fw_nodes) == 0usize and { cnt > 0usize }) {
+        let lim = if(cnt < 12usize) { cnt } else { 12usize };
+        for(0usize..lim) {
+            i =>
+                *Vec::index_mut(&mut in_web, i) = 1u8;
+                Vec::push(&mut fw_nodes, i as i32);
+        };
+    };
+
+    let fw_n = Vec::len(&fw_nodes);
+    let mut tier0: Vec<i32> = Vec::new();
+    let mut tier1: Vec<i32> = Vec::new();
+    let mut tier2: Vec<i32> = Vec::new();
+    for(0usize..fw_n) {
+        k =>
+            let idx = (*Vec::index(&fw_nodes, k)) as usize;
+            let c = Vec::index(clades, idx);
+            if(c.cur_diet < 0.35f32) { Vec::push(&mut tier0, idx as i32); }
+            else if(c.cur_diet > 0.65f32) { Vec::push(&mut tier2, idx as i32); }
+            else { Vec::push(&mut tier1, idx as i32); };
+    };
+    fw_sort_tier_center_out(clades, &mut tier0);
+    fw_sort_tier_center_out(clades, &mut tier1);
+    fw_sort_tier_center_out(clades, &mut tier2);
+
+    let tier_cnt: [i32; 3] = [Vec::len(&tier0) as i32, Vec::len(&tier1) as i32, Vec::len(&tier2) as i32];
+
+    let algae_bx = plot_cx;
+    let algae_by = py0 + ph - 54.0f32;
+    let top_y    = py0 + (if(active_pred_edges == 0i32) { 64.0f32 } else { 52.0f32 });
+    let bot_y    = algae_by - 58.0f32;
+    let span_y   = max_f32(160.0f32, bot_y - top_y);
+
+    let mut tw_band: [f32; 3] = [1.0f32; 3];
+    let mut tw_sum = 0.0f32;
+    for(0usize..3usize) {
+        t =>
+            let tc = tier_cnt[t];
+            tw_band[t] = if(tc == 0i32) { 0.50f32 } else if(tc > 7i32) { 1.85f32 } else { 1.00f32 };
+            tw_sum = tw_sum + tw_band[t];
+    };
+
+    let mut band_y0: [f32; 3] = [0.0f32; 3];
+    let mut band_y1: [f32; 3] = [0.0f32; 3];
+    let mut cur_y = top_y;
+    let mut ord = 2i32;
+    while({ ord >= 0i32 }) {
+        let ou = ord as usize;
+        let bh = span_y * (tw_band[ou] / tw_sum);
+        band_y0[ou] = cur_y;
+        band_y1[ou] = cur_y + bh;
+        cur_y = cur_y + bh;
+        ord = ord - 1i32
+    };
+
+    let mut base_x: Vec<f32> = Vec::filled(fw_n, plot_cx);
+    let mut base_y: Vec<f32> = Vec::filled(fw_n, plot_cy);
+    let mut base_r: Vec<f32> = Vec::filled(fw_n, 16.0f32);
+    let mut node_slot: Vec<i32> = Vec::filled(cnt, -1i32);
+    for(0usize..fw_n) {
+        k => *Vec::index_mut(&mut node_slot, (*Vec::index(&fw_nodes, k)) as usize) = k as i32;
+    };
+
+    let x_left  = px0 + 96.0f32;
+    let x_right = px0 + pw - 74.0f32;
+    let avail_x = max_f32(120.0f32, x_right - x_left);
+
+    for(0usize..3usize) {
+        t =>
+            let tvec = if(t == 0usize) { &tier0 } else if(t == 1usize) { &tier1 } else { &tier2 };
+            let n = Vec::len(tvec);
+            if(n > 0usize) {
+                let yc = 0.5f32 * (band_y0[t] + band_y1[t]);
+                let bh = band_y1[t] - band_y0[t];
+                let two_rows = n > 7usize;
+                let n0 = if(two_rows) { (n + 1usize) / 2usize } else { n };
+                let n1 = n - n0;
+                for(0usize..n) {
+                    k =>
+                        let idx = (*Vec::index(tvec, k)) as usize;
+                        let slot = *Vec::index(&node_slot, idx);
+                        if(slot >= 0i32) {
+                            let su = slot as usize;
+                            let c = Vec::index(clades, idx);
+                            let pop_v = if(c.live_pop > 0i32) { c.live_pop } else { 1i32 };
+                            let nr = clamp_f32(15.0f32 + log2_f32((pop_v as f32) + 1.0f32) * 1.80f32, 15.0f32, 24.5f32);
+                            let row = if(two_rows and { k >= n0 }) { 1usize } else { 0usize };
+                            let rk  = if(row == 1usize) { k - n0 } else { k };
+                            let rn  = if(row == 1usize) { n1 } else { n0 };
+                            let u   = if(rn <= 1usize) { 0.5f32 } else { (rk as f32) / ((rn - 1usize) as f32) };
+                            let margin = if(rn == 2usize) { 0.24f32 }
+                                else if(rn == 3usize) { 0.12f32 }
+                                else if(rn == 4usize) { 0.06f32 }
+                                else if(row == 1usize) { 0.06f32 }
+                                else { 0.0f32 };
+                            let bx = x_left + (margin + u * (1.0f32 - 2.0f32 * margin)) * avail_x;
+                            let row_off = if(two_rows) { (if(row == 0usize) { -0.23f32 } else { 0.23f32 }) * bh } else { 0.0f32 };
+                            let arch_h = min_f32(18.0f32, bh * 0.14f32);
+                            let by = yc + row_off - arch_h * sin_f32(u * PI_F32);
+                            *Vec::index_mut(&mut base_x, su) = bx;
+                            *Vec::index_mut(&mut base_y, su) = by;
+                            *Vec::index_mut(&mut base_r, su) = nr;
+                        };
+                };
+            };
+    };
+
+    // 4-pass gentle pairwise separation guarantee so ZERO nodes ever overlap
+    for(0usize..4usize) {
+        _iter =>
+            for(0usize..fw_n) {
+                a =>
+                    for((a + 1usize)..fw_n) {
+                        b =>
+                            let ax = *Vec::index(&base_x, a);
+                            let ay = *Vec::index(&base_y, a);
+                            let bx = *Vec::index(&base_x, b);
+                            let by = *Vec::index(&base_y, b);
+                            let mut dx = bx - ax;
+                            let mut dy = by - ay;
+                            let mut dist = hypot_f32(dx, dy);
+                            let min_d = *Vec::index(&base_r, a) + *Vec::index(&base_r, b) + 28.0f32;
+                            if(dist < min_d) {
+                                if(dist < 0.001f32) { dx = 1.0f32; dy = 0.0f32; dist = 1.0f32; };
+                                let push = (min_d - dist) * 0.52f32;
+                                let ux = dx / dist;
+                                let uy = dy / dist;
+                                *Vec::index_mut(&mut base_x, a) = ax - ux * push;
+                                *Vec::index_mut(&mut base_y, a) = ay - uy * push * 0.55f32;
+                                *Vec::index_mut(&mut base_x, b) = bx + ux * push;
+                                *Vec::index_mut(&mut base_y, b) = by + uy * push * 0.55f32;
+                            };
+                    };
+            };
+            for(0usize..fw_n) {
+                a =>
+                    let bx = clamp_f32(*Vec::index(&base_x, a), px0 + 58.0f32, px0 + pw - 58.0f32);
+                    let by = clamp_f32(*Vec::index(&base_y, a), py0 + 48.0f32, algae_by - 52.0f32);
+                    *Vec::index_mut(&mut base_x, a) = bx;
+                    *Vec::index_mut(&mut base_y, a) = by;
+            };
+    };
+
+    let rad_sc  = clamp_f32(sqrt(z), 0.78f32, 1.45f32);
+    let algae_x = plot_cx + (algae_bx - plot_cx) * z + st.tree_pan_x;
+    let algae_y = plot_cy + (algae_by - plot_cy) * z + st.tree_pan_y;
+    let algae_r = 24.0f32 * rad_sc;
+
+    let mut node_x: Vec<f32> = Vec::filled(cnt, 0.0f32);
+    let mut node_y: Vec<f32> = Vec::filled(cnt, 0.0f32);
+    let mut node_vis: Vec<i32> = Vec::filled(cnt, 0i32);
+    let mut node_r: Vec<f32> = Vec::filled(cnt, 0.0f32);
+
+    for(0usize..fw_n) {
+        k =>
+            let idx = (*Vec::index(&fw_nodes, k)) as usize;
+            *Vec::index_mut(&mut node_x, idx)   = plot_cx + (*Vec::index(&base_x, k) - plot_cx) * z + st.tree_pan_x;
+            *Vec::index_mut(&mut node_y, idx)   = plot_cy + (*Vec::index(&base_y, k) - plot_cy) * z + st.tree_pan_y;
+            *Vec::index_mut(&mut node_vis, idx) = 1i32;
+            *Vec::index_mut(&mut node_r, idx)   = (*Vec::index(&base_r, k)) * rad_sc;
+    };
+
+    FoodWebLayout {
+        fw_nodes: fw_nodes,
+        tier_cnt: tier_cnt,
+        band_y0: band_y0,
+        band_y1: band_y1,
+        node_x: node_x,
+        node_y: node_y,
+        node_vis: node_vis,
+        node_r: node_r,
+        algae_x: algae_x,
+        algae_y: algae_y,
+        algae_r: algae_r,
+        rad_sc: rad_sc,
+        active_pred_edges: active_pred_edges
+    }
+}
+
+fn pick_clade_foodweb(fw: &FoodWebLayout, clades: &Vec<CladeInfo>, mx: f32, my: f32) -> i32 {
+    let cnt = Vec::len(clades);
+    let mut best_id = -1i32;
+    let mut best_d2 = 1.0e18f32;
+    for(0usize..cnt) {
+        i =>
+            if(*Vec::index(&fw.node_vis, i) != 0i32) {
+                let nr = max_f32(22.0f32, *Vec::index(&fw.node_r, i) + 10.0f32);
+                let dx = mx - *Vec::index(&fw.node_x, i);
+                let dy = my - *Vec::index(&fw.node_y, i);
+                let d2 = dx * dx + dy * dy;
+                let hit_orb = d2 <= nr * nr;
+                let hit_lbl = fabs_f32(dx) <= max_f32(34.0f32, nr * 1.45f32)
+                    and { dy >= 0.0f32 } and { dy <= nr + 24.0f32 };
+                if((hit_orb or { hit_lbl }) and { d2 < best_d2 }) {
+                    best_d2 = d2;
+                    best_id = Vec::index(clades, i).id;
+                };
+            };
+    };
+    best_id
+}
+
+// ---------------------------------------------------------------- Shared Ancestor Chain Rects
+
+fn compute_chain_layout(st: &UiState, tw: &TreeWorld, sel_clade_id: i32) -> (Vec<Rect>, Vec<i32>) {
+    let raw_ids = tree_ancestor_chain(tw, sel_clade_id, TREE_MAX_CHAIN as i32);
+    let mut chain_ids: Vec<i32> = Vec::new();
+    if(Vec::len(&raw_ids) == 0usize) {
+        if(sel_clade_id > 0i32) { Vec::push(&mut chain_ids, sel_clade_id); };
+    } else {
+        let lim = if(Vec::len(&raw_ids) > TREE_MAX_CHAIN) { TREE_MAX_CHAIN } else { Vec::len(&raw_ids) };
+        for(0usize..lim) { k => Vec::push(&mut chain_ids, *Vec::index(&raw_ids, k)); };
+    };
+    let chain_len = Vec::len(&chain_ids);
+    let mut rects: Vec<Rect> = Vec::with_capacity(chain_len);
+    if(chain_len > 0usize) {
+        let sx = st.layout.tree_side.x + 12.0f32;
+        let sw = st.layout.tree_side.width - 24.0f32;
+        let chain_y = st.layout.tree_side.y + 49.0f32;
+        let chain_h = 44.0f32;
+        let cgap = if(chain_len >= 7usize) { 5.0f32 } else { 8.0f32 };
+        let cpad = 6.0f32;
+        let mut node_w = (sw - cpad * 2.0f32 - cgap * ((chain_len - 1usize) as f32)) / (chain_len as f32);
+        if(node_w > 60.0f32) { node_w = 60.0f32; };
+        let total_cw = node_w * (chain_len as f32) + cgap * ((chain_len - 1usize) as f32);
+        let cx_start = sx + (sw - total_cw) * 0.5f32;
+        for(0usize..chain_len) {
+            k =>
+                let rx = cx_start + (k as f32) * (node_w + cgap);
+                Vec::push(&mut rects, Rect::new(rx, chain_y + 4.0f32, node_w, chain_h - 8.0f32));
+        };
+    };
+    (rects, chain_ids)
+}
+
+// ---------------------------------------------------------------- Unified Hit-Testing for Clicks
+
+fn pick_clade_at_current(st: &mut UiState, tw: &TreeWorld, mx: f32, my: f32) -> i32 {
+    if(not(pt_in(st.layout.tree_plot, mx, my))) {
+        -1i32
+    } else {
+        let clades = load_all_clades(tw);
+        let cnt = Vec::len(&clades);
+        if(cnt == 0usize) {
+            -1i32
+        } else {
+            let z = tree_ensure_zoom(st);
+            let vmode = ((st.tree_view_mode % 4i32) + 4i32) % 4i32;
+            let plot_cx = st.layout.tree_plot.x + st.layout.tree_plot.width * 0.5f32;
+            let plot_cy = st.layout.tree_plot.y + st.layout.tree_plot.height * 0.5f32;
+
+            if(vmode == 3i32) {
+                let edges = load_all_edges(tw);
+                let fw = compute_foodweb_layout(st, tw, &clades, &edges, plot_cx, plot_cy, z);
+                pick_clade_foodweb(&fw, &clades, mx, my)
+            } else {
+                let hist_times = tree_hist_all(tw);
+                let max_t = compute_max_t(st, tw, &clades, &hist_times);
+                let (vis, _) = compute_visibility(&clades, st.tree_filter_mode);
+                let left_pad  = if(vmode == 1i32) { 62.0f32 } else { 78.0f32 };
+                let right_pad = if(vmode == 1i32) { 22.0f32 } else { 68.0f32 };
+                let base_x0 = st.layout.tree_plot.x + left_pad;
+                let base_x1 = st.layout.tree_plot.x + st.layout.tree_plot.width - right_pad;
+                let base_y0 = st.layout.tree_plot.y + 24.0f32;
+                let base_y1 = st.layout.tree_plot.y + st.layout.tree_plot.height - (if(vmode == 1i32) { 28.0f32 } else { 58.0f32 });
+
+                if(vmode == 1i32) {
+                    let ml = compute_muller_layout(st, &clades, &vis, &hist_times, max_t, base_x0, base_x1, base_y0, base_y1, plot_cx, plot_cy, z);
+                    let (pid, _) = pick_clade_muller(&ml, &clades, mx, my);
+                    pid
+                } else {
+                    let td = compute_topdown_layout(st, &clades, &vis, &hist_times, max_t, base_x0, base_x1, base_y0, base_y1, plot_cx, plot_cy, z, vmode == 2i32);
+                    pick_clade_topdown(&td, &clades, mx, my)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Sub-Renderer: Time Axis & Era Horizons
+
+fn draw_topdown_time_axis_and_eras(
+    ctx: &mut DrawCtx, st: &UiState, tw: &TreeWorld, max_t: f32,
+    base_y0: f32, base_y1: f32, plot_cy: f32, z: f32
+) {
+    let px0 = st.layout.tree_plot.x;
+    let py0 = st.layout.tree_plot.y;
+    let pw  = st.layout.tree_plot.width;
+    let ph  = st.layout.tree_plot.height;
+    let gutter_x = px0 + 52.0f32;
+
+    let n_ticks = if(z >= 2.0f32) { 8usize } else { 5usize };
+    for(0usize..(n_ticks + 1usize)) {
+        g =>
+            let frac = (g as f32) / (n_ticks as f32);
+            let t_val = max_t * frac;
+            let by = time_to_y(st, t_val, max_t, base_y0, base_y1);
+            let gy = plot_cy + (by - plot_cy) * z + st.tree_pan_y;
+            if(gy >= py0 - 12.0f32 and { gy <= py0 + ph + 12.0f32 }) {
+                let is_now = g == n_ticks;
+                let lw = if(is_now) { 1.1f32 } else { 0.75f32 };
+                let lcol = if(is_now) { rgba(0.34f32, 0.92f32, 0.80f32, 0.28f32) } else { rgba(0.45f32, 0.78f32, 1.00f32, 0.08f32) };
+                line(ctx, gutter_x, gy, px0 + pw - 8.0f32, gy, lw, lcol);
+
+                if(is_now) {
+                    draw_text_baseline(ctx, FONT_MONO, 8.8f32, px0 + 7.0f32, gy + 3.0f32, "NOW", rgba(0.38f32, 0.96f32, 0.80f32, 0.92f32));
+                } else {
+                    let tlbl = format_tree_time(t_val, max_t);
+                    draw_text_baseline(ctx, FONT_MONO, 8.8f32, px0 + 7.0f32, gy + 3.0f32, String::as_str(&tlbl), rgba(0.62f32, 0.80f32, 0.94f32, 0.78f32));
+                };
+            };
+    };
+
+    // Horizontal dashed Era Milestone Horizon Lines
+    let raw_eras = tree_era_count(tw);
+    let era_cnt = if(raw_eras <= 0i32) { 0usize } else if((raw_eras as usize) > TREE_MAX_ERAS) { TREE_MAX_ERAS } else { raw_eras as usize };
+    let mut last_pill_y = -1.0e9f32;
+
+    for(0usize..era_cnt) {
+        e =>
+            match(get_era(tw, e as i32)) {
+                Some(era) =>
+                    let by = time_to_y(st, era.sim_min, max_t, base_y0, base_y1);
+                    let ey = plot_cy + (by - plot_cy) * z + st.tree_pan_y;
+                    if(ey >= py0 + 8.0f32 and { ey <= py0 + ph - 12.0f32 }) {
+                        let (er, eg, eb) = if(era.kind == 1i32) { (1.00f32, 0.42f32, 0.42f32) }
+                            else if(era.kind == 2i32) { (1.00f32, 0.62f32, 0.28f32) }
+                            else if(era.kind == 3i32) { (0.30f32, 0.92f32, 0.84f32) }
+                            else if(era.kind == 4i32) { (1.00f32, 0.84f32, 0.34f32) }
+                            else { (0.34f32, 0.86f32, 1.00f32) };
+
+                        line_dashed(ctx, gutter_x, ey, px0 + pw - 8.0f32, ey, 0.95f32, 4.5f32, 4.0f32, 0.0f32, rgba(er, eg, eb, 0.34f32));
+
+                        let title_str = String::as_str(&era.title);
+                        if(title_str.as_bytes().len() > 0usize and { fabs_f32(ey - last_pill_y) >= 16.0f32 }) {
+                            last_pill_y = ey;
+                            let short_t = truncate_str(title_str, 24usize);
+                            let short_s = String::as_str(&short_t);
+                            let tw = measure_text(ctx, FONT_BOLD, 8.0f32, short_s);
+                            let bw = min_f32(148.0f32, tw + 10.0f32);
+                            let bx = gutter_x + 4.0f32;
+                            let bh = 13.0f32;
+                            let pr = Rect::new(bx, ey - bh * 0.5f32, bw, bh);
+                            fill_rrect(ctx, pr, 4.0f32, rgba(0.015f32, 0.04f32, 0.08f32, 0.84f32));
+                            stroke_rrect(ctx, pr, 4.0f32, 0.75f32, rgba(er, eg, eb, 0.56f32));
+                            let cg = push_clip(ctx, Rect::new(bx + 2.0f32, ey - bh * 0.5f32, max_f32(4.0f32, bw - 4.0f32), bh));
+                            draw_text_baseline(ctx, FONT_BOLD, 8.0f32, bx + 5.0f32, ey + 2.8f32, short_s, rgba(er, eg, eb, 0.94f32));
+                            pop_clip(ctx, cg);
+                        };
+                    } else { () },
+                None => ()
+            }
+    };
+
+    // Left vertical time-axis spine
+    line(ctx, gutter_x, py0 + 10.0f32, gutter_x, py0 + ph - 10.0f32, 0.9f32, rgba(0.36f32, 0.78f32, 1.00f32, 0.22f32));
+}
+
+fn draw_color_legend_strip(ctx: &mut DrawCtx, st: &UiState) {
+    let cm = ((st.tree_color_mode % 5i32) + 5i32) % 5i32;
+    if(cm == 0i32) { () } else {
+        let lo_lbl = if(cm == 1i32) { "Herbivore" }
+            else if(cm == 2i32) { "Soft" }
+            else if(cm == 3i32) { "Non-Toxic" }
+            else { "2 Segs" };
+        let hi_lbl = if(cm == 1i32) { "Carnivore" }
+            else if(cm == 2i32) { "Armored" }
+            else if(cm == 3i32) { "Venomous" }
+            else { "12+ Segs" };
+        let (c0, c1, c2, has_mid) = if(cm == 1i32) {
+            (rgba(0.18f32, 0.90f32, 0.50f32, 0.96f32), rgba(1.00f32, 0.78f32, 0.22f32, 0.96f32), rgba(0.98f32, 0.28f32, 0.34f32, 0.96f32), true)
+        } else if(cm == 2i32) {
+            (rgba(0.24f32, 0.36f32, 0.52f32, 0.96f32), rgba(0.51f32, 0.63f32, 0.76f32, 0.96f32), rgba(0.78f32, 0.90f32, 1.00f32, 0.96f32), false)
+        } else if(cm == 3i32) {
+            (rgba(0.14f32, 0.48f32, 0.56f32, 0.96f32), rgba(0.49f32, 0.40f32, 0.78f32, 0.96f32), rgba(0.84f32, 0.32f32, 1.00f32, 0.96f32), false)
+        } else {
+            (rgba(0.28f32, 0.74f32, 0.98f32, 0.96f32), rgba(1.00f32, 0.80f32, 0.28f32, 0.96f32), rgba(0.96f32, 0.32f32, 0.84f32, 0.96f32), true)
+        };
+
+        let lx = st.layout.tree_plot.x + 60.0f32;
+        let ly = st.layout.tree_plot.y + st.layout.tree_plot.height - 24.0f32;
+        let lw = 216.0f32;
+        let lh = 18.0f32;
+        let lr = Rect::new(lx, ly, lw, lh);
+        fill_rrect(ctx, lr, 5.0f32, rgba(0.012f32, 0.032f32, 0.068f32, 0.88f32));
+        stroke_rrect(ctx, lr, 5.0f32, 0.8f32, rgba(0.36f32, 0.82f32, 1.00f32, 0.28f32));
+
+        draw_text_baseline(ctx, FONT_BOLD, 8.6f32, lx + 7.0f32, ly + 12.2f32, lo_lbl, c0);
+        draw_text_right_baseline(ctx, FONT_BOLD, 8.6f32, lx + lw - 7.0f32, ly + 12.2f32, hi_lbl, c2);
+
+        let bx = lx + 64.0f32;
+        let bw = lw - 128.0f32;
+        let bar_r = Rect::new(bx, ly + 5.5f32, bw, 7.0f32);
+        if(has_mid) {
+            let half_w = bw * 0.5f32;
+            let cg = push_clip(ctx, bar_r);
+            fill_rrect_grad(ctx, Rect::new(bx, ly + 5.5f32, half_w + 1.0f32, 7.0f32), 3.5f32,
+                            bx, ly, c0, bx + half_w, ly, c1);
+            fill_rrect_grad(ctx, Rect::new(bx + half_w, ly + 5.5f32, half_w, 7.0f32), 3.5f32,
+                            bx + half_w, ly, c1, bx + bw, ly, c2);
+            pop_clip(ctx, cg);
+        } else {
+            fill_rrect_grad(ctx, bar_r, 3.5f32, bx, ly, c0, bx + bw, ly, c2);
+        };
+    }
+}
+
+// ---------------------------------------------------------------- Sub-Renderer: 20x12 Species-Range Heatmap
+
+fn draw_species_range_heatmap(
+    ctx: &mut DrawCtx, st: &mut UiState, r: Rect, cl: &CladeInfo, pulse: f32
+) {
+    if(r.width < 40.0f32 or { r.height < 32.0f32 }) { () } else {
+        fill_rrect(ctx, r, 8.0f32, rgba(0.010f32, 0.026f32, 0.058f32, 0.88f32));
+        stroke_rrect(ctx, r, 8.0f32, 0.9f32, rgba(0.30f32, 0.80f32, 1.00f32, 0.26f32));
+
+        let hdr_h = 16.0f32;
+        let is_alive = cl.live_pop > 0i32;
+        let hcol = if(is_alive) { rgba(0.34f32, 0.96f32, 0.78f32, 0.94f32) } else { rgba(0.96f32, 0.76f32, 0.42f32, 0.92f32) };
+        let htxt = if(is_alive) { "OCEAN RANGE (LIVE)" } else { "FOSSIL RANGE (LAST KNOWN)" };
+        draw_text_baseline(ctx, FONT_BOLD, 8.8f32, r.x + 8.0f32, r.y + 11.8f32, htxt, hcol);
+
+        let avail_w = r.width - 14.0f32;
+        let avail_h = r.height - hdr_h - 6.0f32;
+        if(avail_w >= 20.0f32 and { avail_h >= 12.0f32 }) {
+            let mut map_w = avail_w;
+            let mut map_h = map_w * ((TREE_RANGE_H as f32) / (TREE_RANGE_W as f32));
+            if(map_h > avail_h) {
+                map_h = avail_h;
+                map_w = map_h * ((TREE_RANGE_W as f32) / (TREE_RANGE_H as f32));
+            };
+            let mx0 = r.x + (r.width - map_w) * 0.5f32;
+            let my0 = r.y + hdr_h + (avail_h - map_h) * 0.5f32;
+            let map_r = Rect::new(mx0, my0, map_w, map_h);
+
+            let cg = push_clip(ctx, map_r);
+            fill_rrect(ctx, map_r, 4.0f32, rgba(0.018f32, 0.056f32, 0.115f32, 1.0f32));
+
+            // Ocean + island silhouette via terrain_eval with horizontal run merging
+            let wcfg = st.world_cfg;
+            let mut bcols = wcfg & 255u32;
+            let mut brows = (wcfg >> 8u32) & 255u32;
+            if(bcols == 0u32) { bcols = 16u32; };
+            if(brows == 0u32) { brows = 12u32; };
+            let ww = (bcols * 32u32) as f32;
+            let wh = (brows * 32u32) as f32;
+            let tw = map_w / (TERRAIN_CACHE_W as f32);
+            let th = map_h / (TERRAIN_CACHE_H as f32);
+
+            if(wcfg != 0u32) {
+                for(0usize..TERRAIN_CACHE_H) {
+                    py =>
+                        let wy = ((py as f32) + 0.5f32) * (wh / (TERRAIN_CACHE_H as f32));
+                        let mut run_cls = 0u8;
+                        let mut run_start = 0usize;
+                        for(0usize..(TERRAIN_CACHE_W + 1usize)) {
+                            px =>
+                                let cls = if(px < TERRAIN_CACHE_W) {
+                                    let wx = ((px as f32) + 0.5f32) * (ww / (TERRAIN_CACHE_W as f32));
+                                    let el = terrain_eval(wx, wy, wcfg);
+                                    if(el > 0.08f32) { 3u8 }
+                                    else if(el > 0.0f32) { 2u8 }
+                                    else if(el > -0.26f32) { 1u8 }
+                                    else { 0u8 }
+                                } else {
+                                    0u8
+                                };
+                                if(cls != run_cls) {
+                                    if(run_cls != 0u8) {
+                                        let tc = if(run_cls == 1u8) { rgba(0.04f32, 0.14f32, 0.22f32, 0.78f32) }
+                                            else if(run_cls == 2u8) { rgba(0.34f32, 0.36f32, 0.30f32, 0.85f32) }
+                                            else { rgba(0.14f32, 0.24f32, 0.22f32, 0.92f32) };
+                                        let rx = mx0 + (run_start as f32) * tw;
+                                        let rw = ((px - run_start) as f32) * tw + 0.4f32;
+                                        fill_rrect(ctx, Rect::new(rx, my0 + (py as f32) * th, rw, th + 0.4f32), 0.0f32, tc);
+                                    };
+                                    run_cls = cls;
+                                    run_start = px;
+                                };
+                        };
+                };
+            };
+
+            // Overlay 20x12 Species-Range heat cells
+            let rm_len = Vec::len(&cl.range_map);
+            let cells = if(rm_len < TREE_RANGE_CELLS) { rm_len } else { TREE_RANGE_CELLS };
+            let mut max_v = 0u8;
+            let mut occupied = 0i32;
+            for(0usize..cells) {
+                i =>
+                    let v = *Vec::index(&cl.range_map, i);
+                    if(v > max_v) { max_v = v; };
+                    if(v > 0u8) { occupied = occupied + 1i32; };
+            };
+
+            let (sr0, sg0, sb0) = clade_color_rgb(cl, st.tree_color_mode);
+            let (sr, sg, sb) = if(is_alive) {
+                (sr0, sg0, sb0)
+            } else {
+                (lerp_f32(sr0, 1.00f32, 0.55f32), lerp_f32(sg0, 0.74f32, 0.55f32), lerp_f32(sb0, 0.32f32, 0.55f32))
+            };
+
+            let cw = map_w / (TREE_RANGE_W as f32);
+            let ch = map_h / (TREE_RANGE_H as f32);
+            if(max_v > 0u8) {
+                let inv_max = 1.0f32 / (max_v as f32);
+                for(0usize..TREE_RANGE_H) {
+                    ry =>
+                        for(0usize..TREE_RANGE_W) {
+                            rx =>
+                                let ci = ry * TREE_RANGE_W + rx;
+                                if(ci < cells) {
+                                    let v = *Vec::index(&cl.range_map, ci);
+                                    if(v > 0u8) {
+                                        let norm = sqrt((v as f32) * inv_max);
+                                        let cx = mx0 + ((rx as f32) + 0.5f32) * cw;
+                                        let cy = my0 + ((ry as f32) + 0.5f32) * ch;
+                                        fill_rrect(
+                                            ctx,
+                                            Rect::new(
+                                                mx0 + (rx as f32) * cw + 0.5f32,
+                                                my0 + (ry as f32) * ch + 0.5f32,
+                                                max_f32(1.5f32, cw - 1.0f32),
+                                                max_f32(1.5f32, ch - 1.0f32)
+                                            ),
+                                            0.0f32,
+                                            rgba(sr, sg, sb, 0.22f32 + 0.62f32 * norm)
+                                        );
+                                        if(norm > 0.55f32) {
+                                            circle(ctx, cx, cy, min_f32(cw, ch) * 0.28f32, rgba(1.0f32, 0.98f32, 0.84f32, 0.35f32 + 0.45f32 * norm));
+                                        };
+                                    };
+                                };
+                        };
+                };
+            };
+
+            // Pulsing representative beacon on live species
+            if(is_alive and { wcfg != 0u32 }) {
+                let u = clamp01_f32(cl.sample_wx / ww);
+                let v = clamp01_f32(cl.sample_wy / wh);
+                let bx = mx0 + u * map_w;
+                let by = my0 + v * map_h;
+                circle(ctx, bx, by, 3.0f32 + pulse * 2.0f32, rgba(0.26f32, 1.00f32, 0.72f32, 0.28f32 + 0.30f32 * pulse));
+                circle(ctx, bx, by, 2.0f32, rgba(0.96f32, 1.00f32, 0.92f32, 0.96f32));
+            };
+            pop_clip(ctx, cg);
+
+            stroke_rrect(ctx, map_r, 4.0f32, 0.8f32, rgba(0.38f32, 0.84f32, 1.00f32, 0.30f32));
+
+            let pct = (occupied * 100i32 + (TREE_RANGE_CELLS as i32) / 2i32) / (TREE_RANGE_CELLS as i32);
+            let mut cov = fmt_i32(pct);
+            String::push_str(&mut cov, "% sea");
+            draw_text_right_baseline(ctx, FONT_MONO, 8.4f32, r.x + r.width - 8.0f32, r.y + 11.8f32, String::as_str(&cov), rgba(0.68f32, 0.84f32, 0.95f32, 0.82f32));
+
+            set_tooltip_if_hovered(st, r, if(is_alive) {
+                "Live 20x12 ocean biogeography range heatmap (click Locate Ocean to jump to a live member)"
+            } else {
+                "Frozen 20x12 fossil range heatmap recorded before extinction"
+            });
+        };
+    }
+}
+
+// ---------------------------------------------------------------- View 1: Bibites-Style Muller Waterfall
+
+fn draw_muller_waterfall(
+    ctx: &mut DrawCtx, st: &mut UiState, clades: &Vec<CladeInfo>, vis: &Vec<i32>,
+    hist_times: &Vec<f32>, max_t: f32,
+    base_x0: f32, base_x1: f32, base_y0: f32, base_y1: f32,
+    plot_cx: f32, plot_cy: f32, z: f32, pulse: f32
+) {
+    let ml = compute_muller_layout(st, clades, vis, hist_times, max_t, base_x0, base_x1, base_y0, base_y1, plot_cx, plot_cy, z);
+    let h = ml.h;
+    let dfs_n = Vec::len(&ml.dfs);
+
+    let (hov_id, hov_slice) = if(pt_in(st.layout.tree_plot, st.mouse_x, st.mouse_y) and { st.tree_dragging == 0i32 }) {
+        pick_clade_muller(&ml, clades, st.mouse_x, st.mouse_y)
+    } else {
+        (-1i32, -1i32)
+    };
+
+    // Render ribbons in DFS pre-order (parents first, daughter ribbons layered inside!)
+    for(0usize..dfs_n) {
+        k =>
+            let idx = (*Vec::index(&ml.dfs, k)) as usize;
+            let c = Vec::index(clades, idx);
+
+            let mut first_s = -1i32;
+            let mut last_s = -1i32;
+            for(0usize..h) {
+                s =>
+                    if(*Vec::index(&ml.act, ml_off(idx, s)) != 0u8) {
+                        if(first_s < 0i32) { first_s = s as i32; };
+                        last_s = s as i32;
+                    };
+            };
+
+            if(first_s >= 0i32) {
+                let s_start = if(first_s > 0i32) { (first_s - 1i32) as usize } else { first_s as usize };
+                let s_end   = if((last_s as usize) + 1usize < h) { (last_s as usize) + 1usize } else { last_s as usize };
+                let last_su = last_s as usize;
+
+                let (r_c, g_c, b_c) = clade_color_rgb(c, st.tree_color_mode);
+                let is_sel   = c.id == st.tree_sel_clade_id;
+                let is_cmp   = st.tree_cmp_clade_id > 0i32 and { c.id == st.tree_cmp_clade_id };
+                let is_hl    = st.highlight_clade_id > 0i32 and { c.id == st.highlight_clade_id };
+                let is_hov   = c.id == hov_id;
+                let is_alive = c.live_pop > 0i32;
+
+                let mut pts: Vec<Vec2> = Vec::with_capacity((s_end - s_start + 1usize) * 2usize);
+                for(s_start..(s_end + 1usize)) {
+                    s => Vec::push(&mut pts, Vec2::new(*Vec::index(&ml.xr, ml_off(idx, s)), *Vec::index(&ml.sy, s)));
+                };
+                let mut rs = s_end + 1usize;
+                while({ rs > s_start }) {
+                    rs = rs - 1usize;
+                    Vec::push(&mut pts, Vec2::new(*Vec::index(&ml.xl, ml_off(idx, rs)), *Vec::index(&ml.sy, rs)));
+                };
+
+                let base_a = if(is_sel) { 0.94f32 } else if(is_hov) { 0.90f32 } else if(is_alive) { 0.82f32 } else { 0.56f32 };
+                let dim    = if(is_alive) { 1.0f32 } else { 0.72f32 };
+                let c_top  = rgba(r_c * 0.78f32 * dim, g_c * 0.78f32 * dim, b_c * 0.82f32 * dim, base_a * 0.88f32);
+                let c_bot  = rgba(r_c * dim, g_c * dim, b_c * dim, base_a);
+
+                poly_fill_grad(ctx, &pts, 0.0f32, *Vec::index(&ml.sy, s_start), c_top, 0.0f32, *Vec::index(&ml.sy, s_end), c_bot);
+                poly_stroke(ctx, &pts, 0.95f32, rgba(0.01f32, 0.025f32, 0.055f32, 0.76f32));
+
+                if(is_sel or { is_cmp } or { is_hl } or { is_hov }) {
+                    let (rim_w, rim_c) = if(is_sel) {
+                        (2.2f32, rgba(1.00f32, 0.88f32, 0.32f32, 0.98f32))
+                    } else if(is_hl) {
+                        (2.0f32, rgba(0.22f32, 1.00f32, 0.68f32, 0.72f32 + 0.28f32 * pulse))
+                    } else if(is_cmp) {
+                        (1.9f32, rgba(0.34f32, 0.94f32, 1.00f32, 0.94f32))
+                    } else {
+                        (1.4f32, rgba(0.92f32, 0.98f32, 1.00f32, 0.78f32))
+                    };
+                    poly_stroke(ctx, &pts, rim_w, rim_c);
+                };
+
+                if(idx < Vec::len(&st.tree_node_x)) {
+                    let o_last = ml_off(idx, last_su);
+                    *Vec::index_mut(&mut st.tree_node_x, idx) = 0.5f32 * (*Vec::index(&ml.xl, o_last) + *Vec::index(&ml.xr, o_last));
+                    *Vec::index_mut(&mut st.tree_node_y, idx) = *Vec::index(&ml.sy, last_su);
+                    *Vec::index_mut(&mut st.tree_node_vis, idx) = 1i32;
+                };
+            };
+    };
+
+    // Inline species labels + miniature body icons inside wide ribbons
+    let plot_y0 = st.layout.tree_plot.y;
+    let plot_y1 = plot_y0 + st.layout.tree_plot.height;
+    for(0usize..dfs_n) {
+        k =>
+            let idx = (*Vec::index(&ml.dfs, k)) as usize;
+            let c = Vec::index(clades, idx);
+
+            let mut best_s = -1i32;
+            let mut best_w = 0.0f32;
+            let mut best_cx = 0.0f32;
+            for(0usize..h) {
+                s =>
+                    let o = ml_off(idx, s);
+                    if(*Vec::index(&ml.act, o) != 0u8) {
+                        let xl_v = *Vec::index(&ml.xl, o);
+                        let xr_v = *Vec::index(&ml.xr, o);
+                        let sub_w = xr_v - xl_v;
+                        let sub_v = *Vec::index(&ml.sub, o);
+                        let pop_v = *Vec::index(&ml.pop, o);
+                        let own_frac = if(sub_v > 0.001f32) { clamp01_f32(pop_v / sub_v) } else { 0.0f32 };
+                        let has_child_here = (sub_v - pop_v) > 0.5f32;
+                        let usable_w = if(has_child_here) { sub_w * own_frac * 0.5f32 } else { sub_w };
+                        let usable_cx = if(has_child_here) { xl_v + usable_w * 0.5f32 } else { 0.5f32 * (xl_v + xr_v) };
+                        if(usable_w > best_w) {
+                            best_w = usable_w;
+                            best_s = s as i32;
+                            best_cx = usable_cx;
+                        };
+                    };
+            };
+            // Prefer bottom NOW slice when living and comfortably wide
+            if(c.live_pop > 0i32 and { h > 0usize }) {
+                let s = h - 1usize;
+                let o = ml_off(idx, s);
+                if(*Vec::index(&ml.act, o) != 0u8) {
+                    let xl_v = *Vec::index(&ml.xl, o);
+                    let xr_v = *Vec::index(&ml.xr, o);
+                    let sub_w = xr_v - xl_v;
+                    let sub_v = *Vec::index(&ml.sub, o);
+                    let pop_v = *Vec::index(&ml.pop, o);
+                    let own_frac = if(sub_v > 0.001f32) { clamp01_f32(pop_v / sub_v) } else { 0.0f32 };
+                    let has_child_here = (sub_v - pop_v) > 0.5f32;
+                    let usable_w = if(has_child_here) { sub_w * own_frac * 0.5f32 } else { sub_w };
+                    if(usable_w >= 54.0f32) {
+                        best_w = usable_w;
+                        best_s = s as i32;
+                        best_cx = if(has_child_here) { xl_v + usable_w * 0.5f32 } else { 0.5f32 * (xl_v + xr_v) };
+                    };
+                };
+            };
+
+            if(best_s >= 0i32 and { best_w >= 48.0f32 }) {
+                let bsu = best_s as usize;
+                let mut ly = if(bsu + 1usize == h) { *Vec::index(&ml.sy, bsu) - 18.0f32 } else { *Vec::index(&ml.sy, bsu) };
+                if(ly >= plot_y0 + 18.0f32 and { ly <= plot_y1 - 14.0f32 }) {
+                    let lbl = if(best_w >= 96.0f32) {
+                        clade_display_name(c)
+                    } else {
+                        let mut s = String::from_str("C");
+                        let ids = fmt_i32(c.id);
+                        String::push_str(&mut s, String::as_str(&ids));
+                        if(c.live_pop <= 0i32) { String::push_str(&mut s, "†"); };
+                        s
+                    };
+                    if(best_w >= 64.0f32) {
+                        let bcol = rgba(c.cur_r, c.cur_g, c.cur_b, if(c.live_pop > 0i32) { 0.96f32 } else { 0.65f32 });
+                        draw_modular_body_animated(ctx, &c.cur_body, best_cx, ly - 10.0f32, min_f32(20.0f32, best_w * 0.24f32), bcol, c.cur_diet, 0.0f32);
+                        ly = ly + 10.0f32;
+                    };
+                    let fid = if(best_w >= 96.0f32) { FONT_ITALIC } else { FONT_BOLD };
+                    let lbl_s = String::as_str(&lbl);
+                    let tw = measure_text(ctx, fid, 9.2f32, lbl_s);
+                    let pill_w = min_f32(best_w - 6.0f32, tw + 10.0f32);
+                    let px = best_cx - pill_w * 0.5f32;
+                    fill_rrect(ctx, Rect::new(px, ly - 7.5f32, pill_w, 14.0f32), 4.0f32, rgba(0.01f32, 0.025f32, 0.055f32, 0.72f32));
+                    let cg = push_clip(ctx, Rect::new(px + 2.0f32, ly - 7.5f32, max_f32(4.0f32, pill_w - 4.0f32), 14.0f32));
+                    draw_text_centered(ctx, fid, 9.2f32, px + pill_w * 0.5f32, ly - 0.5f32, lbl_s, rgba(0.95f32, 0.98f32, 1.00f32, 0.96f32));
+                    pop_clip(ctx, cg);
+                };
+            };
+    };
+
+    // Rich hover tooltip on Muller ribbon
+    if(hov_id > 0i32) {
+        let hidx = find_clade_idx(clades, hov_id);
+        if(hidx >= 0i32) {
+            let hc = Vec::index(clades, hidx as usize);
+            let hname = clade_display_name(hc);
+            let slice_pop = if(hov_slice >= 0i32 and { (hov_slice as usize) < h }) {
+                floor(*Vec::index(&ml.pop, ml_off(hidx as usize, hov_slice as usize)) + 0.5f32) as i32
+            } else {
+                hc.live_pop
+            };
+            let mut tip = String::from_str(String::as_str(&hname));
+            String::push_str(&mut tip, " (#C");
+            let s_id = fmt_i32(hc.id);
+            String::push_str(&mut tip, String::as_str(&s_id));
+            if(hc.live_pop > 0i32) {
+                String::push_str(&mut tip, ") · Pop@t: ");
+                let s_sp = fmt_i32(slice_pop);
+                let s_lp = fmt_i32(hc.live_pop);
+                let s_pk = fmt_i32(hc.peak_pop);
+                String::push_str(&mut tip, String::as_str(&s_sp));
+                String::push_str(&mut tip, " · Live ");
+                String::push_str(&mut tip, String::as_str(&s_lp));
+                String::push_str(&mut tip, " (Peak ");
+                String::push_str(&mut tip, String::as_str(&s_pk));
+                String::push_str(&mut tip, ") · LMB: Select · RMB: Compare");
+            } else {
+                String::push_str(&mut tip, " †) · Pop@t: ");
+                let s_sp = fmt_i32(slice_pop);
+                let s_pk = fmt_i32(hc.peak_pop);
+                String::push_str(&mut tip, String::as_str(&s_sp));
+                String::push_str(&mut tip, " · Peak ");
+                String::push_str(&mut tip, String::as_str(&s_pk));
+                String::push_str(&mut tip, " · ");
+                String::push_str(&mut tip, extinct_cause_badge(hc.extinct_cause));
+                String::push_str(&mut tip, " · RMB: Compare");
+            };
+            let tr = st.layout.tree_plot;
+            set_tooltip_if_hovered(st, tr, String::as_str(&tip));
+        };
+    };
+}
+
+// ---------------------------------------------------------------- View 0 & View 2: Top-Down Tree & Spindle Tree
+
+fn draw_topdown_tree_or_spindle(
+    ctx: &mut DrawCtx, st: &mut UiState, clades: &Vec<CladeInfo>, vis: &Vec<i32>,
+    in_sel_lineage: &Vec<i32>, hist_times: &Vec<f32>, max_t: f32,
+    base_x0: f32, base_x1: f32, base_y0: f32, base_y1: f32,
+    plot_cx: f32, plot_cy: f32, z: f32, pulse: f32, is_spindle: Bool
+) {
+    let cnt = Vec::len(clades);
+    let td = compute_topdown_layout(st, clades, vis, hist_times, max_t, base_x0, base_x1, base_y0, base_y1, plot_cx, plot_cy, z, is_spindle);
+    let td_col_step = td.col_step;
+    let td_max_hw   = td.max_spindle_hw;
+    let td_gmax     = td.global_max_pop;
+
+    // Sync node positions into UiState
+    let max_st = Vec::len(&st.tree_node_x);
+    for(0usize..cnt) {
+        i =>
+            if(i < max_st and { *Vec::index(&td.node_vis, i) != 0i32 }) {
+                *Vec::index_mut(&mut st.tree_node_x, i) = *Vec::index(&td.node_x, i);
+                *Vec::index_mut(&mut st.tree_node_y, i) = *Vec::index(&td.node_y, i);
+                *Vec::index_mut(&mut st.tree_node_vis, i) = 1i32;
+            };
+    };
+
+    let mouse_in_plot = pt_in(st.layout.tree_plot, st.mouse_x, st.mouse_y) and { st.tree_dragging == 0i32 };
+    let hist_cnt = if(Vec::len(hist_times) > TREE_HIST_SAMPLES) { TREE_HIST_SAMPLES } else { Vec::len(hist_times) };
+
+    // Pass 1: Vertical cubic Bezier forks + trunks (or Spindle polygons in View 2)
+    for(0usize..cnt) {
+        i =>
+            if(*Vec::index(vis, i) != 0i32) {
+                let c = Vec::index(clades, i);
+                let ex = *Vec::index(&td.node_x, i);
+                let sy = *Vec::index(&td.born_y, i);
+                let ey = *Vec::index(&td.node_y, i);
+                let mut fork_end_y = sy;
+
+                let (cr_c, cg_c, cb_c) = clade_color_rgb(c, st.tree_color_mode);
+                let is_sel   = c.id == st.tree_sel_clade_id;
+                let is_cmp   = st.tree_cmp_clade_id > 0i32 and { c.id == st.tree_cmp_clade_id };
+                let is_hl    = st.highlight_clade_id > 0i32 and { c.id == st.highlight_clade_id };
+                let is_chain = *Vec::index(in_sel_lineage, i) != 0i32;
+                let is_alive = c.live_pop > 0i32;
+                let is_hov   = mouse_in_plot
+                    and { fabs_f32(st.mouse_x - ex) <= max_f32(12.0f32, *Vec::index(&td.half_w, i) + 4.0f32) }
+                    and { st.mouse_y >= sy - 8.0f32 } and { st.mouse_y <= ey + 28.0f32 };
+
+                let b_alpha = if(is_sel) { 1.0f32 }
+                    else if(is_hl) { 0.96f32 }
+                    else if(is_cmp) { 0.94f32 }
+                    else if(is_chain) { 0.90f32 }
+                    else if(is_alive) { 0.84f32 }
+                    else { 0.42f32 };
+                let thick = if(is_alive) {
+                    min_f32(5.6f32, 1.5f32 + log2_f32((c.live_pop as f32) + 1.0f32) * 0.42f32)
+                } else {
+                    1.45f32
+                };
+
+                // Smooth top-down cubic Bezier fork from parent's X at born_y
+                if(c.parent_id > 0i32) {
+                    let pidx = find_clade_idx(clades, c.parent_id);
+                    if(pidx >= 0i32 and { *Vec::index(vis, pidx as usize) != 0i32 }) {
+                        let px_par = *Vec::index(&td.node_x, pidx as usize);
+                        let span_y = max_f32(0.0f32, ey - sy);
+                        fork_end_y = sy + min_f32(26.0f32 * z, span_y * 0.42f32);
+                        let c1y = sy + (fork_end_y - sy) * 0.72f32;
+                        let c2y = sy + (fork_end_y - sy) * 0.28f32;
+                        let p0 = Vec2::new(px_par, sy);
+                        let p1 = Vec2::new(px_par, c1y);
+                        let p2 = Vec2::new(ex, c2y);
+                        let p3 = Vec2::new(ex, fork_end_y);
+
+                        if(is_sel or { is_chain }) {
+                            let glow_w = thick + (if(is_sel) { 4.2f32 } else { 2.4f32 });
+                            bezier(ctx, p0, p1, p2, p3, glow_w,
+                                   rgba(1.0f32, 0.84f32, 0.30f32, if(is_sel) { 0.25f32 } else { 0.14f32 }));
+                        };
+                        bezier(ctx, p0, p1, p2, p3, if(is_sel) { thick + 1.1f32 } else { min_f32(thick, 2.6f32) },
+                               rgba(cr_c, cg_c, cb_c, b_alpha));
+
+                        // Speciation fork node dot on parent trunk
+                        circle(ctx, px_par, sy, if(is_chain) { 3.5f32 } else { 2.7f32 }, rgba(1.0f32, 0.88f32, 0.44f32, b_alpha));
+
+                        // Fork mutation innovation pill badge
+                        let badge_s = String::as_str(&c.mut_badge);
+                        if(badge_s.as_bytes().len() > 0usize and { is_sel or { is_hov } or { is_cmp } or { td_col_step >= 48.0f32 } }) {
+                            let tw = measure_text(ctx, FONT_MONO_BOLD, 7.8f32, badge_s);
+                            let bw = tw + 8.0f32;
+                            let bh = 12.5f32;
+                            let mid_x = 0.5f32 * (px_par + ex);
+                            let bx = if(ex >= px_par) { mid_x + 3.0f32 } else { mid_x - bw - 3.0f32 };
+                            let by = sy - bh * 0.5f32 - 1.0f32;
+                            let br = Rect::new(bx, by, bw, bh);
+                            fill_rrect(ctx, br, 3.8f32, rgba(0.014f32, 0.036f32, 0.074f32, 0.88f32));
+                            stroke_rrect(ctx, br, 3.8f32, 0.75f32, rgba(cr_c, cg_c, cb_c, if(is_sel) { 0.95f32 } else { 0.65f32 }));
+                            draw_text_baseline(
+                                ctx, FONT_MONO_BOLD, 7.8f32, bx + 4.0f32, by + 9.2f32, badge_s,
+                                rgba(cr_c * 0.4f32 + 0.6f32, cg_c * 0.4f32 + 0.6f32, cb_c * 0.4f32 + 0.6f32, 0.96f32)
+                            );
+                        };
+                    };
+                };
+
+                // Main vertical descent: Spindle Polygon (View 2) or Crisp Line Trunk (View 0)
+                if(is_spindle) {
+                    let mut pts_y: Vec<f32> = Vec::with_capacity(MULLER_MAX_SLICES + 2usize);
+                    let mut pts_hw: Vec<f32> = Vec::with_capacity(MULLER_MAX_SLICES + 2usize);
+                    Vec::push(&mut pts_y, fork_end_y);
+                    Vec::push(&mut pts_hw, 0.8f32);
+
+                    if(hist_cnt >= 2usize) {
+                        let born_t = c.born_min;
+                        let end_t  = if(is_alive or { c.extinct_min < 0.0f32 }) { max_t } else { c.extinct_min };
+                        let ph_len = Vec::len(&c.pop_hist);
+                        let s_lim  = if(hist_cnt < ph_len) { hist_cnt } else { ph_len };
+                        for(0usize..s_lim) {
+                            s =>
+                                let ht = *Vec::index(hist_times, s);
+                                if(ht > born_t and { ht < end_t }) {
+                                    let by = time_to_y(st, ht, max_t, base_y0, base_y1);
+                                    let py = plot_cy + (by - plot_cy) * z + st.tree_pan_y;
+                                    if(py > fork_end_y + 1.0f32 and { py < ey - 1.0f32 }) {
+                                        let pop_v = (*Vec::index(&c.pop_hist, s)) as f32;
+                                        let hw = if(pop_v > 0.0f32) {
+                                            max_f32(1.4f32, td_max_hw * sqrt(pop_v / td_gmax))
+                                        } else {
+                                            0.9f32
+                                        };
+                                        Vec::push(&mut pts_y, py);
+                                        Vec::push(&mut pts_hw, hw);
+                                    };
+                                };
+                        };
+                    } else {
+                        let mid_y = 0.5f32 * (fork_end_y + ey);
+                        let pk = if(c.peak_pop > 0i32) { c.peak_pop as f32 } else if(c.live_pop > 0i32) { c.live_pop as f32 } else { 1.0f32 };
+                        Vec::push(&mut pts_y, mid_y);
+                        Vec::push(&mut pts_hw, max_f32(2.2f32, td_max_hw * sqrt(pk / td_gmax)));
+                    };
+
+                    Vec::push(&mut pts_y, ey);
+                    Vec::push(&mut pts_hw, if(is_alive) {
+                        max_f32(2.0f32, td_max_hw * sqrt((c.live_pop as f32) / td_gmax))
+                    } else {
+                        0.6f32
+                    });
+
+                    let np = Vec::len(&pts_y);
+                    let mut poly: Vec<Vec2> = Vec::with_capacity(np * 2usize);
+                    for(0usize..np) {
+                        p => Vec::push(&mut poly, Vec2::new(ex + *Vec::index(&pts_hw, p), *Vec::index(&pts_y, p)));
+                    };
+                    let mut rp = np;
+                    while({ rp > 0usize }) {
+                        rp = rp - 1usize;
+                        Vec::push(&mut poly, Vec2::new(ex - *Vec::index(&pts_hw, rp), *Vec::index(&pts_y, rp)));
+                    };
+
+                    let fill_a = if(is_alive) { if(is_sel) { 0.68f32 } else { 0.46f32 } } else { 0.24f32 };
+                    poly_fill(ctx, &poly, rgba(cr_c, cg_c, cb_c, fill_a));
+
+                    let (sw, scol) = if(is_sel) {
+                        (1.8f32, rgba(1.00f32, 0.86f32, 0.30f32, 0.98f32))
+                    } else if(is_hl) {
+                        (1.8f32, rgba(0.20f32, 1.00f32, 0.66f32, 0.72f32 + 0.28f32 * pulse))
+                    } else if(is_cmp) {
+                        (1.6f32, rgba(0.34f32, 0.94f32, 1.00f32, 0.94f32))
+                    } else {
+                        (1.0f32, rgba(cr_c, cg_c, cb_c, b_alpha))
+                    };
+                    poly_stroke(ctx, &poly, sw, scol);
+
+                    // Subtle central spine axis inside spindle
+                    line(ctx, ex, fork_end_y, ex, ey, 0.7f32, rgba(0.95f32, 0.99f32, 1.00f32, if(is_alive) { 0.26f32 } else { 0.14f32 }));
+                } else {
+                    if(is_hl) {
+                        line(ctx, ex, fork_end_y, ex, ey, thick + 6.0f32, rgba(0.14f32, 0.98f32, 0.62f32, 0.14f32 + 0.18f32 * pulse));
+                    };
+                    if(is_sel or { is_chain }) {
+                        let glow_w = thick + (if(is_sel) { 4.8f32 } else { 2.6f32 });
+                        line(ctx, ex, fork_end_y, ex, ey, glow_w,
+                             rgba(1.0f32, 0.84f32, 0.30f32, if(is_sel) { 0.26f32 } else { 0.13f32 }));
+                    };
+                    if(is_cmp) {
+                        line(ctx, ex, fork_end_y, ex, ey, thick + 4.2f32, rgba(0.30f32, 0.92f32, 1.00f32, 0.28f32));
+                    };
+                    line(ctx, ex, fork_end_y, ex, ey, if(is_sel) { thick + 1.1f32 } else { thick }, rgba(cr_c, cg_c, cb_c, b_alpha));
+                };
+            };
+    };
+
+    // Pass 2: Living bottom tips (animated mini icons + non-overlapping labels) & extinct fossil tips (†)
+    let icon_sz = min_f32(28.0f32, max_f32(12.0f32, td_col_step * 0.56f32));
+    let mut living_col_idx = 0i32;
+    let plot_x0 = st.layout.tree_plot.x;
+    let plot_x1 = plot_x0 + st.layout.tree_plot.width;
+
+    for(0usize..cnt) {
+        i =>
+            if(*Vec::index(vis, i) != 0i32) {
+                let c = Vec::index(clades, i);
+                let ex = *Vec::index(&td.node_x, i);
+                let ey = *Vec::index(&td.node_y, i);
+                if(ex >= plot_x0 - 40.0f32 and { ex <= plot_x1 + 40.0f32 }) {
+                    let is_sel   = c.id == st.tree_sel_clade_id;
+                    let is_cmp   = st.tree_cmp_clade_id > 0i32 and { c.id == st.tree_cmp_clade_id };
+                    let is_hl    = st.highlight_clade_id > 0i32 and { c.id == st.highlight_clade_id };
+                    let is_alive = c.live_pop > 0i32;
+                    let is_hov   = mouse_in_plot
+                        and { fabs_f32(st.mouse_x - ex) <= max_f32(13.0f32, icon_sz * 0.62f32) }
+                        and { fabs_f32(st.mouse_y - ey) <= max_f32(16.0f32, icon_sz * 0.72f32 + 10.0f32) };
+
+                    let sname = clade_display_name(c);
+                    let sname_s = String::as_str(&sname);
+
+                    if(is_hov) {
+                        let mut tip = String::from_str(sname_s);
+                        String::push_str(&mut tip, " (#C");
+                        let s_id = fmt_i32(c.id);
+                        String::push_str(&mut tip, String::as_str(&s_id));
+                        if(is_alive) {
+                            String::push_str(&mut tip, ") · Live ");
+                            let s_lp = fmt_i32(c.live_pop);
+                            let s_pk = fmt_i32(c.peak_pop);
+                            String::push_str(&mut tip, String::as_str(&s_lp));
+                            String::push_str(&mut tip, " (Peak ");
+                            String::push_str(&mut tip, String::as_str(&s_pk));
+                            String::push_str(&mut tip, ") · ");
+                            String::push_str(&mut tip, spec_tag_name(c.spec_tag));
+                            String::push_str(&mut tip, " · LMB: Select · RMB: Compare");
+                        } else {
+                            String::push_str(&mut tip, " †) · Extinct ");
+                            let s_em = fmt_f1(c.extinct_min);
+                            let s_pk = fmt_i32(c.peak_pop);
+                            String::push_str(&mut tip, String::as_str(&s_em));
+                            String::push_str(&mut tip, "m (Peak ");
+                            String::push_str(&mut tip, String::as_str(&s_pk));
+                            String::push_str(&mut tip, ") · ");
+                            String::push_str(&mut tip, extinct_cause_badge(c.extinct_cause));
+                            String::push_str(&mut tip, " · RMB: Compare");
+                        };
+                        set_tooltip_if_hovered(st, Rect::new(ex - 22.0f32, ey - 20.0f32, 44.0f32, 52.0f32), String::as_str(&tip));
+                    };
+
+                    if(is_hl) {
+                        let hrad = icon_sz * 0.72f32 + 4.5f32 + pulse * 3.0f32;
+                        circle(ctx, ex, ey, hrad, rgba(0.14f32, 0.98f32, 0.62f32, 0.14f32 + 0.18f32 * pulse));
+                        ring(ctx, ex, ey, hrad, 1.7f32, rgba(0.22f32, 1.00f32, 0.68f32, 0.72f32 + 0.28f32 * pulse));
+                    };
+                    if(is_sel) {
+                        let srad = icon_sz * 0.68f32 + 3.5f32;
+                        circle(ctx, ex, ey, srad, rgba(1.0f32, 0.84f32, 0.28f32, 0.24f32));
+                        ring(ctx, ex, ey, srad, 1.6f32, rgba(1.0f32, 0.88f32, 0.34f32, 0.98f32));
+                    } else if(is_cmp) {
+                        let crad = icon_sz * 0.66f32 + 3.0f32;
+                        circle(ctx, ex, ey, crad, rgba(0.28f32, 0.90f32, 1.00f32, 0.22f32));
+                        ring(ctx, ex, ey, crad, 1.5f32, rgba(0.34f32, 0.96f32, 1.00f32, 0.94f32));
+                    } else if(is_hov) {
+                        let hrad = icon_sz * 0.64f32 + 2.5f32;
+                        circle(ctx, ex, ey, hrad, rgba(0.42f32, 0.90f32, 1.00f32, 0.18f32));
+                        ring(ctx, ex, ey, hrad, 1.1f32, rgba(0.56f32, 0.94f32, 1.00f32, 0.80f32));
+                    } else {
+                        ()
+                    };
+
+                    if(is_alive) {
+                        let bcol = rgba(c.cur_r, c.cur_g, c.cur_b, if(is_sel) { 1.0f32 } else { 0.95f32 });
+                        draw_modular_body_animated(ctx, &c.cur_body, ex, ey, icon_sz, bcol, c.cur_diet, 0.0f32);
+
+                        let ly = ey + icon_sz * 0.56f32 + 11.0f32;
+                        let mut pop_buf = String::from_str("C");
+                        let s_id = fmt_i32(c.id);
+                        let s_lp = fmt_i32(c.live_pop);
+                        String::push_str(&mut pop_buf, String::as_str(&s_id));
+                        String::push_str(&mut pop_buf, "·");
+                        String::push_str(&mut pop_buf, String::as_str(&s_lp));
+                        let pop_s = String::as_str(&pop_buf);
+
+                        let lbl_col = if(is_hl) { rgba(0.36f32, 1.00f32, 0.74f32, 0.98f32) }
+                            else if(is_sel) { rgba(1.00f32, 0.92f32, 0.52f32, 0.98f32) }
+                            else if(is_cmp) { rgba(0.42f32, 0.96f32, 1.00f32, 0.98f32) }
+                            else { rgba(0.86f32, 0.95f32, 1.00f32, 0.94f32) };
+
+                        if(td_col_step >= 78.0f32) {
+                            let fsz = if(is_sel) { 10.0f32 } else { 9.2f32 };
+                            let sw_t = measure_text(ctx, FONT_ITALIC, fsz, sname_s);
+                            let min_lx = plot_x0 + 56.0f32;
+                            let max_lx = max_f32(min_lx, plot_x1 - sw_t - 8.0f32);
+                            let sx_lbl = clamp_f32(ex - sw_t * 0.5f32, min_lx, max_lx);
+                            draw_text_baseline(ctx, FONT_ITALIC, fsz, sx_lbl, ly, sname_s, lbl_col);
+
+                            let pw_t = measure_text(ctx, FONT_MONO, 8.6f32, pop_s);
+                            let max_px = max_f32(min_lx, plot_x1 - pw_t - 8.0f32);
+                            let px_lbl = clamp_f32(ex - pw_t * 0.5f32, min_lx, max_px);
+                            draw_text_baseline(ctx, FONT_MONO, 8.6f32, px_lbl, ly + 10.5f32, pop_s,
+                                               rgba(0.64f32, 0.82f32, 0.94f32, if(is_sel) { 0.96f32 } else { 0.82f32 }));
+                        } else if(td_col_step >= 42.0f32) {
+                            let stag = if((living_col_idx & 1i32) != 0i32) { 10.5f32 } else { 0.0f32 };
+                            let fid = if(is_sel) { FONT_MONO_BOLD } else { FONT_MONO };
+                            let pw_t = measure_text(ctx, fid, 8.5f32, pop_s);
+                            let ccol = if(is_sel or { is_hl } or { is_cmp }) { lbl_col } else { rgba(0.80f32, 0.92f32, 1.00f32, 0.90f32) };
+                            draw_text_baseline(ctx, fid, 8.5f32, ex - pw_t * 0.5f32, ly + stag, pop_s, ccol);
+                        } else {
+                            // Dense tree: crisp -38 deg (-0.66 rad) rotated micro-labels!
+                            let mut micro = String::from_str("C");
+                            String::push_str(&mut micro, String::as_str(&s_id));
+                            let fid = if(is_sel) { FONT_MONO_BOLD } else { FONT_MONO };
+                            let fsz = if(is_sel) { 8.8f32 } else { 7.8f32 };
+                            let asc = text_ascent(ctx, fid, fsz);
+                            let ang = -0.66f32;
+                            let (sa, ca) = sin_cos_f32(ang);
+                            let lx_off = -14.0f32;
+                            let ly_off = 4.0f32 - asc;
+                            let rx = ex + lx_off * ca - ly_off * sa;
+                            let ry = (ly - 1.0f32) + lx_off * sa + ly_off * ca;
+                            let mcol = if(is_sel or { is_hl } or { is_cmp }) { lbl_col } else { rgba(0.72f32, 0.86f32, 0.96f32, 0.82f32) };
+                            draw_text_rotated(ctx, fid, fsz, rx, ry, ang, String::as_str(&micro), mcol);
+                        };
+                        living_col_idx = living_col_idx + 1i32;
+                    } else {
+                        // Extinct Fossil Tip: horizontal cross-tick + muted silhouette + † badge
+                        line(ctx, ex - 6.5f32, ey, ex + 6.5f32, ey, if(is_sel) { 1.8f32 } else { 1.2f32 },
+                             rgba(0.92f32, 0.70f32, 0.38f32, if(is_sel) { 0.96f32 } else { 0.62f32 }));
+
+                        if(is_sel or { is_hov } or { is_cmp } or { td_col_step >= 30.0f32 }) {
+                            let fa = if(is_sel or { is_hov }) { 0.88f32 } else { 0.38f32 };
+                            draw_modular_body_animated(ctx, &c.cur_body, ex, ey - 10.0f32, min_f32(15.0f32, icon_sz * 0.72f32),
+                                                       rgba(c.cur_r, c.cur_g, c.cur_b, fa), c.cur_diet, 0.0f32);
+                        };
+
+                        let flbl = if(is_sel or { is_hov } or { td_col_step >= 40.0f32 }) {
+                            let mut s = String::from_str("†C");
+                            let s_id = fmt_i32(c.id);
+                            String::push_str(&mut s, String::as_str(&s_id));
+                            s
+                        } else {
+                            String::from_str("†")
+                        };
+                        let flbl_s = String::as_str(&flbl);
+                        let fsz = if(is_sel) { 9.4f32 } else { 8.4f32 };
+                        let fw_t = measure_text(ctx, FONT_MONO_BOLD, fsz, flbl_s);
+                        draw_text_baseline(ctx, FONT_MONO_BOLD, fsz, ex - fw_t * 0.5f32, ey + 11.0f32, flbl_s,
+                                           rgba(0.92f32, 0.76f32, 0.48f32, if(is_sel or { is_hov }) { 0.98f32 } else { 0.70f32 }));
+                    };
+                };
+            };
+    };
+}
+
+// ---------------------------------------------------------------- View 3: Directed Food Web ("Who Eats Whom")
+
+struct FwEdgePill {
+    x: f32,
+    y: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    txt: String
+}
+
+fn fw_eval_cubic(
+    x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, t: f32
+) -> (f32, f32) {
+    let u = 1.0f32 - t;
+    let tt = t * t;
+    let uu = u * u;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    (
+        uuu * x0 + 3.0f32 * uu * t * x1 + 3.0f32 * u * tt * x2 + ttt * x3,
+        uuu * y0 + 3.0f32 * uu * t * y1 + 3.0f32 * u * tt * y2 + ttt * y3
+    )
+}
+
+fn fw_draw_arrowhead(
+    ctx: &mut DrawCtx, tip_x: f32, tip_y: f32, dir_x: f32, dir_y: f32,
+    len: f32, half_w: f32, col: Color
+) {
+    let d = hypot_f32(dir_x, dir_y);
+    if(d >= 0.0001f32) {
+        let ux = dir_x / d;
+        let uy = dir_y / d;
+        let nx = 0.0f32 - uy;
+        let ny = ux;
+        let bx = tip_x - ux * len;
+        let by = tip_y - uy * len;
+        let mut pts: Vec<Vec2> = Vec::with_capacity(4usize);
+        Vec::push(&mut pts, Vec2::new(tip_x, tip_y));
+        Vec::push(&mut pts, Vec2::new(bx + nx * half_w, by + ny * half_w));
+        Vec::push(&mut pts, Vec2::new(bx + ux * (len * 0.22f32), by + uy * (len * 0.22f32)));
+        Vec::push(&mut pts, Vec2::new(bx - nx * half_w, by - ny * half_w));
+        poly_fill(ctx, &pts, col);
+    };
+}
+
+fn draw_food_web_view(
+    ctx: &mut DrawCtx, st: &mut UiState, tw: &TreeWorld, clades: &Vec<CladeInfo>,
+    plot_cx: f32, plot_cy: f32, z: f32, pulse: f32
+) {
+    let cnt = Vec::len(clades);
+    let edges = load_all_edges(tw);
+    let edge_cnt = Vec::len(&edges);
+    let fw = compute_foodweb_layout(st, tw, clades, &edges, plot_cx, plot_cy, z);
+    let fw_n = Vec::len(&fw.fw_nodes);
+    let fw_algae_x = fw.algae_x;
+    let fw_algae_y = fw.algae_y;
+    let fw_algae_r = fw.algae_r;
+    let fw_rad_sc  = fw.rad_sc;
+    let fw_active_edges = fw.active_pred_edges;
+
+    // Sync node positions into UiState
+    let max_st = Vec::len(&st.tree_node_x);
+    for(0usize..cnt) {
+        i =>
+            if(i < max_st and { *Vec::index(&fw.node_vis, i) != 0i32 }) {
+                *Vec::index_mut(&mut st.tree_node_x, i) = *Vec::index(&fw.node_x, i);
+                *Vec::index_mut(&mut st.tree_node_y, i) = *Vec::index(&fw.node_y, i);
+                *Vec::index_mut(&mut st.tree_node_vis, i) = 1i32;
+            };
+    };
+
+    let px0 = st.layout.tree_plot.x;
+    let py0 = st.layout.tree_plot.y;
+    let pw  = st.layout.tree_plot.width;
+    let ph  = st.layout.tree_plot.height;
+
+    // 1. Subtle horizontal dashed trophic zone dividers & left tier labels
+    for(0usize..3usize) {
+        t =>
+            let sy0 = plot_cy + (fw.band_y0[t] - plot_cy) * z + st.tree_pan_y;
+            let sy1 = plot_cy + (fw.band_y1[t] - plot_cy) * z + st.tree_pan_y;
+            let sym = 0.5f32 * (sy0 + sy1);
+            if(t < 2usize and { sy0 > py0 + 18.0f32 } and { sy0 < py0 + ph - 18.0f32 }) {
+                line_dashed(ctx, px0 + 12.0f32, sy0, px0 + pw - 12.0f32, sy0, 0.8f32, 3.5f32, 5.5f32, 0.0f32, rgba(0.42f32, 0.78f32, 1.00f32, 0.11f32));
+            };
+            if(sym > py0 + 24.0f32 and { sym < py0 + ph - 24.0f32 }) {
+                let tlbl = if(t == 0usize) { "GRAZERS" } else if(t == 1usize) { "OMNIVORES" } else { "APEX & CARNIVORES" };
+                let ta = if(fw.tier_cnt[t] > 0i32) { 0.52f32 } else { 0.24f32 };
+                let tcol = if(t == 0usize) { rgba(0.24f32, 0.94f32, 0.56f32, ta) }
+                    else if(t == 1usize) { rgba(1.00f32, 0.78f32, 0.26f32, ta) }
+                    else { rgba(1.00f32, 0.38f32, 0.44f32, ta) };
+                draw_text_baseline(ctx, FONT_BOLD, 8.2f32, px0 + 12.0f32, sy0 + 13.0f32, tlbl, tcol);
+            };
+    };
+
+    // 2. Hovered node & spotlight focus
+    let mouse_in_plot = pt_in(st.layout.tree_plot, st.mouse_x, st.mouse_y) and { st.tree_dragging == 0i32 };
+    let hov_id = if(mouse_in_plot) { pick_clade_foodweb(&fw, clades, st.mouse_x, st.mouse_y) } else { -1i32 };
+    let hov_algae = mouse_in_plot and { hov_id <= 0i32 }
+        and { hypot_f32(st.mouse_x - fw.algae_x, st.mouse_y - fw.algae_y) <= fw.algae_r + 12.0f32 };
+
+    let mut focus_id = -1i32;
+    let mut spotlight_active = false;
+    if(hov_id > 0i32) {
+        focus_id = hov_id;
+        spotlight_active = true;
+    } else if(st.tree_sel_clade_id > 0i32) {
+        let sidx = find_clade_idx(clades, st.tree_sel_clade_id);
+        if(sidx >= 0i32 and { *Vec::index(&fw.node_vis, sidx as usize) != 0i32 }) {
+            focus_id = st.tree_sel_clade_id;
+            for(0usize..edge_cnt) {
+                k =>
+                    let e = *Vec::index(&edges, k);
+                    if(e.bites_per_min > 0.1f32 and { e.pred_clade_id == focus_id or { e.prey_clade_id == focus_id } }) {
+                        spotlight_active = true;
+                    };
+            };
+        };
+    } else {
+        ()
+    };
+
+    let mut focus_peer: Vec<u8> = Vec::filled(cnt, 0u8);
+    if(focus_id > 0i32) {
+        let fidx = find_clade_idx(clades, focus_id);
+        if(fidx >= 0i32) { *Vec::index_mut(&mut focus_peer, fidx as usize) = 1u8; };
+        for(0usize..edge_cnt) {
+            k =>
+                let e = *Vec::index(&edges, k);
+                if(e.bites_per_min > 0.1f32 and { e.pred_clade_id == focus_id or { e.prey_clade_id == focus_id } }) {
+                    let pi = find_clade_idx(clades, e.pred_clade_id);
+                    let qi = find_clade_idx(clades, e.prey_clade_id);
+                    if(pi >= 0i32) { *Vec::index_mut(&mut focus_peer, pi as usize) = 1u8; };
+                    if(qi >= 0i32) { *Vec::index_mut(&mut focus_peer, qi as usize) = 1u8; };
+                };
+        };
+    };
+
+    // 3. Soft emerald grazing arcs from Plant-Lean / Omnivore species down to Phytoplankton base
+    for(0usize..fw_n) {
+        k =>
+            let idx = (*Vec::index(&fw.fw_nodes, k)) as usize;
+            let c = Vec::index(clades, idx);
+            if(c.live_pop > 0i32 and { c.cur_diet < 0.65f32 }) {
+                let pa = clamp01_f32((0.65f32 - c.cur_diet) / 0.65f32);
+                let nx = *Vec::index(&fw.node_x, idx);
+                let ny = *Vec::index(&fw.node_y, idx);
+                let nr = *Vec::index(&fw.node_r, idx);
+
+                let dx = fw_algae_x - nx;
+                let dy = fw_algae_y - ny;
+                let dist = hypot_f32(dx, dy);
+                if(dist >= nr + fw_algae_r + 6.0f32) {
+                    let ux = dx / dist;
+                    let uy = dy / dist;
+                    let x0 = nx + ux * (nr + 3.0f32);
+                    let y0 = ny + uy * (nr + 3.0f32);
+                    let x3 = fw_algae_x - ux * (fw_algae_r + 4.0f32);
+                    let y3 = fw_algae_y - uy * (fw_algae_r + 4.0f32);
+
+                    let bow = (nx - fw_algae_x) * 0.18f32;
+                    let c1x = lerp_f32(x0, x3, 0.35f32) + bow;
+                    let c1y = lerp_f32(y0, y3, 0.25f32) + 14.0f32 * z;
+                    let c2x = lerp_f32(x0, x3, 0.68f32) + bow * 0.65f32;
+                    let c2y = lerp_f32(y0, y3, 0.78f32);
+
+                    let is_foc = (focus_id > 0i32 and { c.id == focus_id }) or { hov_algae };
+                    let ga = if(is_foc) { 0.48f32 + 0.36f32 * pa }
+                        else if(spotlight_active) { 0.06f32 + 0.06f32 * pa }
+                        else { 0.14f32 + 0.26f32 * pa };
+                    let glw = 0.95f32 + pa * 1.45f32 + min_f32(1.4f32, log2_f32((c.live_pop as f32) + 1.0f32) * 0.18f32);
+
+                    let p0 = Vec2::new(x0, y0);
+                    let p1 = Vec2::new(c1x, c1y);
+                    let p2 = Vec2::new(c2x, c2y);
+                    let p3 = Vec2::new(x3, y3);
+
+                    if(is_foc) {
+                        bezier(ctx, p0, p1, p2, p3, glw + 4.0f32, rgba(0.18f32, 0.96f32, 0.56f32, 0.14f32 * pa));
+                    };
+                    bezier(ctx, p0, p1, p2, p3, glw, rgba(0.22f32, 0.94f32, 0.56f32, ga));
+
+                    // Animated emerald plankton shimmer rising from algae -> grazer
+                    if(is_foc or { not(spotlight_active) and { c.cur_diet < 0.35f32 } }) {
+                        let ndots = if(is_foc) { 2usize } else { 1usize };
+                        for(0usize..ndots) {
+                            d =>
+                                let phase = fmod_pos_f32(st.anim_time_s * 0.38f32 + (k as f32) * 0.17f32 + (d as f32) * 0.5f32, 1.0f32);
+                                let tt = 1.0f32 - phase;
+                                let (px, py) = fw_eval_cubic(x0, y0, c1x, c1y, c2x, c2y, x3, y3, tt);
+                                circle(ctx, px, py, if(is_foc) { 2.5f32 } else { 1.9f32 },
+                                       rgba(0.42f32, 1.00f32, 0.68f32, if(is_foc) { 0.90f32 } else { 0.48f32 }));
+                        };
+                    };
+                };
+            };
+    };
+
+    // 4. Directed curved cubic Bezier predation arrows (Pass 0: background, Pass 1: spotlighted)
+    let mut pills: Vec<FwEdgePill> = Vec::new();
+    for(0usize..2usize) {
+        pass =>
+            for(0usize..edge_cnt) {
+                k =>
+                    let e = *Vec::index(&edges, k);
+                    if(e.bites_per_min > 0.1f32) {
+                        let pi = find_clade_idx(clades, e.pred_clade_id);
+                        let qi = find_clade_idx(clades, e.prey_clade_id);
+                        if(pi >= 0i32 and { qi >= 0i32 }) {
+                            let piu = pi as usize;
+                            let qiu = qi as usize;
+                            if(*Vec::index(&fw.node_vis, piu) != 0i32 and { *Vec::index(&fw.node_vis, qiu) != 0i32 }) {
+                                let is_out = focus_id > 0i32 and { e.pred_clade_id == focus_id };
+                                let is_in  = focus_id > 0i32 and { e.prey_clade_id == focus_id };
+                                let is_rel = is_out or { is_in };
+                                let run_this = (pass == 0usize and { not(is_rel) }) or { pass == 1usize and { is_rel } };
+                                if(run_this) {
+                                    let x_pred = *Vec::index(&fw.node_x, piu);
+                                    let y_pred = *Vec::index(&fw.node_y, piu);
+                                    let r_pred = *Vec::index(&fw.node_r, piu);
+                                    let x_prey = *Vec::index(&fw.node_x, qiu);
+                                    let y_prey = *Vec::index(&fw.node_y, qiu);
+                                    let r_prey = *Vec::index(&fw.node_r, qiu);
+
+                                    let (ok_curve, x0, y0, c1x, c1y, c2x, c2y, x3, y3) = if(pi == qi) {
+                                        let lr = r_pred + 26.0f32 * fw_rad_sc;
+                                        let a0 = -2.25f32;
+                                        let a3 = -0.78f32;
+                                        (
+                                            true,
+                                            x_pred + cos_f32(a0) * (r_pred + 3.0f32),
+                                            y_pred + sin_f32(a0) * (r_pred + 3.0f32),
+                                            x_pred + cos_f32(a0 - 0.35f32) * (r_pred + lr),
+                                            y_pred + sin_f32(a0 - 0.35f32) * (r_pred + lr),
+                                            x_pred + cos_f32(a3 + 0.35f32) * (r_pred + lr),
+                                            y_pred + sin_f32(a3 + 0.35f32) * (r_pred + lr),
+                                            x_pred + cos_f32(a3) * (r_pred + 6.5f32),
+                                            y_pred + sin_f32(a3) * (r_pred + 6.5f32)
+                                        )
+                                    } else {
+                                        let dx = x_prey - x_pred;
+                                        let dy = y_prey - y_pred;
+                                        let dist = hypot_f32(dx, dy);
+                                        if(dist < 1.0f32) {
+                                            (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                                        } else {
+                                            let ux = dx / dist;
+                                            let uy = dy / dist;
+                                            let nx = 0.0f32 - uy;
+                                            let ny = ux;
+                                            let bow = min_f32(72.0f32 * z, max_f32(22.0f32, dist * 0.22f32));
+                                            let rc1x = lerp_f32(x_pred, x_prey, 0.32f32) + nx * bow;
+                                            let rc1y = lerp_f32(y_pred, y_prey, 0.32f32) + ny * bow;
+                                            let rc2x = lerp_f32(x_pred, x_prey, 0.68f32) + nx * bow;
+                                            let rc2y = lerp_f32(y_pred, y_prey, 0.68f32) + ny * bow;
+                                            let t0x = rc1x - x_pred;
+                                            let t0y = rc1y - y_pred;
+                                            let t0d = max_f32(0.0001f32, hypot_f32(t0x, t0y));
+                                            let t3x = x_prey - rc2x;
+                                            let t3y = y_prey - rc2y;
+                                            let t3d = max_f32(0.0001f32, hypot_f32(t3x, t3y));
+                                            (
+                                                true,
+                                                x_pred + (t0x / t0d) * (r_pred + 3.5f32),
+                                                y_pred + (t0y / t0d) * (r_pred + 3.5f32),
+                                                rc1x, rc1y, rc2x, rc2y,
+                                                x_prey - (t3x / t3d) * (r_prey + 6.5f32),
+                                                y_prey - (t3y / t3d) * (r_prey + 6.5f32)
+                                            )
+                                        }
+                                    };
+
+                                    if(ok_curve) {
+                                        let lw = 1.35f32 + min_f32(5.2f32, log2_f32(e.bites_per_min + 1.0f32) * 0.92f32);
+                                        let alpha = if(is_rel) { 0.96f32 } else if(spotlight_active) { 0.16f32 } else { 0.78f32 };
+                                        let (sr, sg, sb, er, eg, eb) = if(is_in and { not(is_out) }) {
+                                            (1.00f32, 0.68f32, 0.22f32, 1.00f32, 0.32f32, 0.38f32)
+                                        } else {
+                                            (1.00f32, 0.34f32, 0.42f32, 1.00f32, 0.74f32, 0.28f32)
+                                        };
+                                        let p0 = Vec2::new(x0, y0);
+                                        let p1 = Vec2::new(c1x, c1y);
+                                        let p2 = Vec2::new(c2x, c2y);
+                                        let p3 = Vec2::new(x3, y3);
+
+                                        if(is_rel) {
+                                            bezier(ctx, p0, p1, p2, p3, lw + 5.0f32, rgba(sr, sg, sb, 0.20f32 + 0.08f32 * pulse));
+                                        };
+                                        bezier_grad(ctx, p0, p1, p2, p3, if(is_rel) { lw + 0.7f32 } else { lw },
+                                                    rgba(sr, sg, sb, alpha), rgba(er, eg, eb, alpha));
+
+                                        let ah_len = clamp_f32(7.5f32 + lw * 1.15f32, 8.5f32, 14.5f32);
+                                        let ah_hw  = ah_len * 0.46f32;
+                                        fw_draw_arrowhead(ctx, x3, y3, x3 - c2x, y3 - c2y, ah_len, ah_hw, rgba(er, eg, eb, alpha));
+
+                                        // Animated flowing energy dots
+                                        if(is_rel or { not(spotlight_active) }) {
+                                            let ndots = if(e.bites_per_min >= 8.0f32) { 3usize } else { 2usize };
+                                            let spd = 0.42f32 + min_f32(0.60f32, log2_f32(e.bites_per_min + 1.0f32) * 0.12f32);
+                                            for(0usize..ndots) {
+                                                d =>
+                                                    let tt = fmod_pos_f32(st.anim_time_s * spd + (k as f32) * 0.19f32 + (d as f32) / (ndots as f32), 1.0f32);
+                                                    let et = 0.06f32 + tt * 0.84f32;
+                                                    let (px, py) = fw_eval_cubic(x0, y0, c1x, c1y, c2x, c2y, x3, y3, et);
+                                                    let dr = if(is_rel) { 2.2f32 + min_f32(1.6f32, lw * 0.25f32) } else { 2.0f32 };
+                                                    circle(ctx, px, py, dr, rgba(1.00f32, 0.94f32, 0.74f32, if(is_rel) { 0.96f32 } else { 0.74f32 }));
+                                            };
+                                        };
+
+                                        // Collect bites/m pill labels
+                                        if((is_rel or { not(spotlight_active) and { fw_active_edges <= 6i32 } }) and { Vec::len(&pills) < FOODWEB_MAX_EDGES }) {
+                                            let (mx_e, my_e) = fw_eval_cubic(x0, y0, c1x, c1y, c2x, c2y, x3, y3, 0.50f32);
+                                            let mut ptxt = if(e.bites_per_min >= 100.0f32) { fmt_f0(e.bites_per_min) } else { fmt_f1(e.bites_per_min) };
+                                            String::push_str(&mut ptxt, "/m");
+                                            let (pr_c, pg_c, pb_c) = if(is_in and { not(is_out) }) {
+                                                (1.00f32, 0.72f32, 0.26f32)
+                                            } else {
+                                                (1.00f32, 0.44f32, 0.48f32)
+                                            };
+                                            Vec::push(&mut pills, FwEdgePill { x: mx_e, y: my_e, r: pr_c, g: pg_c, b: pb_c, txt: ptxt });
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+            };
+    };
+
+    // 5. Phytoplankton & Detritus Base Orb at bottom center
+    circle_radial_grad(
+        ctx, fw.algae_x, fw.algae_y,
+        fw.algae_r * 0.35f32, rgba(0.16f32, 0.96f32, 0.56f32, 0.30f32 + 0.10f32 * pulse),
+        fw.algae_r * 2.15f32, rgba(0.16f32, 0.96f32, 0.56f32, 0.0f32)
+    );
+    circle(ctx, fw.algae_x, fw.algae_y, fw.algae_r, rgba(0.025f32, 0.145f32, 0.105f32, 0.94f32));
+    ring(ctx, fw.algae_x, fw.algae_y, fw.algae_r, if(hov_algae) { 2.2f32 } else { 1.5f32 },
+         rgba(0.24f32, 0.98f32, 0.62f32, if(hov_algae) { 0.98f32 } else { 0.82f32 }));
+
+    for(0usize..7usize) {
+        p =>
+            let ang = (p as f32) * 0.8976f32 + st.anim_time_s * 0.42f32;
+            let rad = fw_algae_r * (0.24f32 + 0.36f32 * (((p * 37usize) % 10usize) as f32) / 10.0f32);
+            let px = fw_algae_x + cos_f32(ang) * rad;
+            let py = fw_algae_y + sin_f32(ang * 1.15f32) * rad;
+            circle(ctx, px, py, 2.0f32 + ((p & 1usize) as f32), rgba(0.44f32, 1.00f32, 0.68f32, 0.85f32));
+    };
+
+    let albl = "PHYTOPLANKTON & DETRITUS";
+    let aw = measure_text(ctx, FONT_BOLD, 9.2f32, albl);
+    let apw = aw + 14.0f32;
+    let apx = fw.algae_x - apw * 0.5f32;
+    let apy = fw.algae_y + fw.algae_r + 5.0f32;
+    let apr = Rect::new(apx, apy, apw, 15.0f32);
+    fill_rrect(ctx, apr, 4.5f32, rgba(0.010f32, 0.048f32, 0.042f32, 0.88f32));
+    stroke_rrect(ctx, apr, 4.5f32, 0.8f32, rgba(0.24f32, 0.96f32, 0.58f32, 0.58f32));
+    draw_text_centered(ctx, FONT_BOLD, 9.2f32, apx + apw * 0.5f32, apy + 7.5f32, albl, rgba(0.46f32, 1.00f32, 0.72f32, 0.98f32));
+
+    if(hov_algae) {
+        let tr = st.layout.tree_plot;
+        set_tooltip_if_hovered(st, tr, "Phytoplankton & Detritus — Primary energy base feeding Plant-Lean grazers & Omnivores");
+    };
+
+    // 6. Species Nodes + Modular Body Blueprints + Non-Overlapping Labels
+    for(0usize..fw_n) {
+        k =>
+            let idx = (*Vec::index(&fw.fw_nodes, k)) as usize;
+            let c = Vec::index(clades, idx);
+            let nx = *Vec::index(&fw.node_x, idx);
+            let ny = *Vec::index(&fw.node_y, idx);
+            let nr = *Vec::index(&fw.node_r, idx);
+
+            let (r_c, g_c, b_c) = clade_color_rgb(c, st.tree_color_mode);
+            let is_sel  = c.id == st.tree_sel_clade_id;
+            let is_cmp  = st.tree_cmp_clade_id > 0i32 and { c.id == st.tree_cmp_clade_id };
+            let is_hl   = st.highlight_clade_id > 0i32 and { c.id == st.highlight_clade_id };
+            let is_hov  = c.id == hov_id;
+            let is_peer = *Vec::index(&focus_peer, idx) != 0u8;
+            let node_a  = if(not(spotlight_active) or { is_peer } or { is_sel } or { is_cmp } or { is_hov }) { 1.0f32 } else { 0.36f32 };
+
+            if(is_hl) {
+                let hrad = nr + 5.5f32 + pulse * 3.0f32;
+                circle(ctx, nx, ny, hrad, rgba(0.14f32, 0.98f32, 0.62f32, 0.14f32 + 0.16f32 * pulse));
+                ring(ctx, nx, ny, hrad, 1.7f32, rgba(0.22f32, 1.00f32, 0.68f32, 0.78f32 + 0.22f32 * pulse));
+            };
+            if(is_sel) {
+                circle(ctx, nx, ny, nr + 4.0f32, rgba(1.00f32, 0.84f32, 0.28f32, 0.22f32));
+                ring(ctx, nx, ny, nr + 4.0f32, 1.9f32, rgba(1.00f32, 0.88f32, 0.34f32, 0.98f32));
+            } else if(is_cmp) {
+                circle(ctx, nx, ny, nr + 3.5f32, rgba(0.28f32, 0.90f32, 1.00f32, 0.20f32));
+                ring(ctx, nx, ny, nr + 3.5f32, 1.7f32, rgba(0.34f32, 0.96f32, 1.00f32, 0.95f32));
+            } else if(is_hov) {
+                circle(ctx, nx, ny, nr + 3.5f32, rgba(0.80f32, 0.95f32, 1.00f32, 0.18f32));
+                ring(ctx, nx, ny, nr + 3.5f32, 1.4f32, rgba(0.92f32, 0.98f32, 1.00f32, 0.88f32));
+            } else {
+                ()
+            };
+
+            // Glass orb body tinted by clade color
+            circle_radial_grad(
+                ctx, nx, ny,
+                nr * 0.12f32, rgba(r_c * 0.28f32 + 0.04f32, g_c * 0.28f32 + 0.06f32, b_c * 0.32f32 + 0.10f32, 0.94f32 * node_a),
+                nr, rgba(0.014f32, 0.036f32, 0.072f32, 0.95f32 * node_a)
+            );
+            ring(ctx, nx, ny, nr, if(is_sel or { is_hov }) { 1.8f32 } else { 1.25f32 },
+                 rgba(r_c, g_c, b_c, (if(c.live_pop > 0i32) { 0.86f32 } else { 0.45f32 }) * node_a));
+
+            // Creature modular anatomy inside orb
+            let ba = (if(c.live_pop > 0i32) { 0.98f32 } else { 0.58f32 }) * node_a;
+            draw_modular_body_animated(ctx, &c.cur_body, nx, ny, nr * 1.38f32, rgba(c.cur_r, c.cur_g, c.cur_b, ba), c.cur_diet, 0.0f32);
+
+            // Compact species label pill directly under orb
+            let sname = clade_display_name(c);
+            let lbl = if(fw_n <= 12usize) {
+                truncate_str(String::as_str(&sname), 16usize)
+            } else {
+                let mut s = String::from_str("C");
+                let s_id = fmt_i32(c.id);
+                let s_lp = fmt_i32(c.live_pop);
+                String::push_str(&mut s, String::as_str(&s_id));
+                String::push_str(&mut s, "·");
+                String::push_str(&mut s, String::as_str(&s_lp));
+                if(c.live_pop <= 0i32) { String::push_str(&mut s, "†"); };
+                s
+            };
+            let lbl_s = String::as_str(&lbl);
+            let fid = if(fw_n <= 12usize) { FONT_ITALIC } else if(is_sel or { is_hov }) { FONT_BOLD } else { FONT_SANS };
+            let fsz = if(fw_n <= 12usize) { 9.0f32 } else { 8.4f32 };
+            let tw = measure_text(ctx, fid, fsz, lbl_s);
+            let pill_w = tw + 10.0f32;
+            let pill_h = 13.5f32;
+            let lx = clamp_f32(nx - pill_w * 0.5f32, px0 + 6.0f32, max_f32(px0 + 6.0f32, px0 + pw - pill_w - 6.0f32));
+            let ly = ny + nr + 3.5f32;
+            fill_rrect(ctx, Rect::new(lx, ly, pill_w, pill_h), 4.0f32, rgba(0.010f32, 0.026f32, 0.056f32, 0.82f32 * node_a));
+            let lcol = if(is_sel) { rgba(1.00f32, 0.92f32, 0.50f32, 0.98f32) }
+                else if(is_hl) { rgba(0.36f32, 1.00f32, 0.74f32, 0.98f32) }
+                else if(is_cmp) { rgba(0.42f32, 0.96f32, 1.00f32, 0.98f32) }
+                else { rgba(0.88f32, 0.95f32, 1.00f32, 0.92f32 * node_a) };
+            draw_text_centered(ctx, fid, fsz, lx + pill_w * 0.5f32, ly + pill_h * 0.5f32, lbl_s, lcol);
+
+            // Rich trophic tooltip on hover
+            if(is_hov) {
+                let mut out_cnt = 0i32;
+                let mut in_cnt = 0i32;
+                let mut out_rate = 0.0f32;
+                let mut in_rate = 0.0f32;
+                for(0usize..edge_cnt) {
+                    ek =>
+                        let e = *Vec::index(&edges, ek);
+                        if(e.bites_per_min > 0.1f32) {
+                            if(e.pred_clade_id == c.id) { out_cnt = out_cnt + 1i32; out_rate = out_rate + e.bites_per_min; };
+                            if(e.prey_clade_id == c.id) { in_cnt = in_cnt + 1i32; in_rate = in_rate + e.bites_per_min; };
+                        };
+                };
+                let role = if(c.cur_diet > 0.65f32) { "Carnivore" } else if(c.cur_diet < 0.35f32) { "Grazer" } else { "Omnivore" };
+                let mut tip = String::from_str(String::as_str(&sname));
+                String::push_str(&mut tip, " (#C");
+                let s_id = fmt_i32(c.id);
+                let s_lp = fmt_i32(c.live_pop);
+                String::push_str(&mut tip, String::as_str(&s_id));
+                String::push_str(&mut tip, " · ");
+                String::push_str(&mut tip, role);
+                String::push_str(&mut tip, " · Pop ");
+                String::push_str(&mut tip, String::as_str(&s_lp));
+                if(out_cnt > 0i32 or { in_cnt > 0i32 }) {
+                    String::push_str(&mut tip, ") · Preys on ");
+                    let s_oc = fmt_i32(out_cnt);
+                    let s_or = fmt_f1(out_rate);
+                    let s_ic = fmt_i32(in_cnt);
+                    let s_ir = fmt_f1(in_rate);
+                    String::push_str(&mut tip, String::as_str(&s_oc));
+                    String::push_str(&mut tip, " (");
+                    String::push_str(&mut tip, String::as_str(&s_or));
+                    String::push_str(&mut tip, "/m) · Preyed by ");
+                    String::push_str(&mut tip, String::as_str(&s_ic));
+                    String::push_str(&mut tip, " (");
+                    String::push_str(&mut tip, String::as_str(&s_ir));
+                    String::push_str(&mut tip, "/m) · RMB: Compare");
+                } else {
+                    String::push_str(&mut tip, " · ");
+                    let s_mt = fmt_f0(c.cur_diet * 100.0f32);
+                    String::push_str(&mut tip, String::as_str(&s_mt));
+                    String::push_str(&mut tip, "% meat) · Grazing Phytoplankton · LMB: Select · RMB: Compare");
+                };
+                let tr = st.layout.tree_plot;
+                set_tooltip_if_hovered(st, tr, String::as_str(&tip));
+            };
+    };
+
+    // 7. Crisp bites/m pill labels on spotlighted predation edges (with overlap nudge)
+    let pill_n = Vec::len(&pills);
+    for(0usize..pill_n) {
+        i =>
+            let mut px = Vec::index(&pills, i).x;
+            let mut py = Vec::index(&pills, i).y;
+            for(0usize..i) {
+                j =>
+                    let jx = Vec::index(&pills, j).x;
+                    let jy = Vec::index(&pills, j).y;
+                    if(fabs_f32(px - jx) < 42.0f32 and { fabs_f32(py - jy) < 16.0f32 }) {
+                        py = py + (if(py >= jy) { 15.0f32 } else { -15.0f32 });
+                    };
+            };
+            Vec::index_mut(&mut pills, i).y = py;
+            let pill_ref = Vec::index(&pills, i);
+            let pr_c = pill_ref.r;
+            let pg_c = pill_ref.g;
+            let pb_c = pill_ref.b;
+            let ptxt = String::from_str(String::as_str(&pill_ref.txt));
+            let ps = String::as_str(&ptxt);
+            let tw = measure_text(ctx, FONT_MONO_BOLD, 8.4f32, ps);
+            let bw = tw + 10.0f32;
+            let bh = 14.0f32;
+            let bx = clamp_f32(px - bw * 0.5f32, px0 + 6.0f32, max_f32(px0 + 6.0f32, px0 + pw - bw - 6.0f32));
+            let by = clamp_f32(py - bh * 0.5f32, py0 + 28.0f32, max_f32(py0 + 28.0f32, py0 + ph - bh - 24.0f32));
+            let pr = Rect::new(bx, by, bw, bh);
+            fill_rrect(ctx, pr, 4.5f32, rgba(0.012f32, 0.026f32, 0.056f32, 0.92f32));
+            stroke_rrect(ctx, pr, 4.5f32, 0.9f32, rgba(pr_c, pg_c, pb_c, 0.85f32));
+            draw_text_centered(
+                ctx, FONT_MONO_BOLD, 8.4f32, bx + bw * 0.5f32, by + bh * 0.5f32, ps,
+                rgba(pr_c * 0.4f32 + 0.6f32, pg_c * 0.4f32 + 0.6f32, pb_c * 0.4f32 + 0.6f32, 0.98f32)
+            );
+    };
+
+    // 8. Top-left Food Web direction legend pill
+    let lx = px0 + 10.0f32;
+    let ly = py0 + 8.0f32;
+    let leg1 = "PREDATOR";
+    let leg2 = "PREY (bites/m)";
+    let leg3 = "GRAZING";
+    let w1 = measure_text(ctx, FONT_BOLD, 8.6f32, leg1);
+    let w2 = measure_text(ctx, FONT_BOLD, 8.6f32, leg2);
+    let w3 = measure_text(ctx, FONT_BOLD, 8.6f32, leg3);
+    let lw = 12.0f32 + w1 + 26.0f32 + w2 + 26.0f32 + w3 + 10.0f32;
+    let legr = Rect::new(lx, ly, lw, 19.0f32);
+    fill_rrect(ctx, legr, 5.5f32, rgba(0.012f32, 0.032f32, 0.068f32, 0.86f32));
+    stroke_rrect(ctx, legr, 5.5f32, 0.8f32, rgba(0.36f32, 0.82f32, 1.00f32, 0.28f32));
+
+    let mut cx = lx + 8.0f32;
+    draw_text_baseline(ctx, FONT_BOLD, 8.6f32, cx, ly + 12.8f32, leg1, rgba(1.00f32, 0.44f32, 0.48f32, 0.96f32));
+    cx = cx + w1 + 5.0f32;
+    line(ctx, cx, ly + 9.5f32, cx + 13.0f32, ly + 9.5f32, 1.6f32, rgba(1.00f32, 0.56f32, 0.36f32, 0.94f32));
+    fw_draw_arrowhead(ctx, cx + 16.0f32, ly + 9.5f32, 1.0f32, 0.0f32, 6.0f32, 3.0f32, rgba(1.00f32, 0.72f32, 0.28f32, 0.96f32));
+    cx = cx + 20.0f32;
+    draw_text_baseline(ctx, FONT_BOLD, 8.6f32, cx, ly + 12.8f32, leg2, rgba(1.00f32, 0.82f32, 0.46f32, 0.94f32));
+    cx = cx + w2 + 14.0f32;
+    circle(ctx, cx, ly + 9.5f32, 3.0f32, rgba(0.24f32, 0.96f32, 0.58f32, 0.95f32));
+    draw_text_baseline(ctx, FONT_BOLD, 8.6f32, cx + 6.5f32, ly + 12.8f32, leg3, rgba(0.44f32, 0.98f32, 0.72f32, 0.94f32));
+
+    // 9. Calm fresh-run note when no carnivore predation arrows have occurred yet
+    if(fw.active_pred_edges == 0i32) {
+        let note = "Grazing web active — predation arrows will appear as carnivores evolve!";
+        let nw = measure_text(ctx, FONT_ITALIC, 10.6f32, note) + 22.0f32;
+        let nx = plot_cx - nw * 0.5f32;
+        let ny = py0 + 34.0f32;
+        let nr = Rect::new(nx, ny, nw, 22.0f32);
+        fill_rrect(ctx, nr, 6.5f32, rgba(0.014f32, 0.048f32, 0.080f32, 0.86f32));
+        stroke_rrect(ctx, nr, 6.5f32, 0.85f32, rgba(0.26f32, 0.94f32, 0.66f32, 0.44f32));
+        draw_text_centered(ctx, FONT_ITALIC, 10.6f32, nx + nw * 0.5f32, ny + 11.0f32, note, rgba(0.68f32, 0.96f32, 0.84f32, 0.94f32));
+    };
+}
+
+// ---------------------------------------------------------------- Right Sidebar: Clade Inspector 3.0
+
+fn draw_tree_sidebar(
+    ctx: &mut DrawCtx, st: &mut UiState, tw: &TreeWorld, clades: &Vec<CladeInfo>,
+    sel_idx: i32, max_t: f32, pulse: f32
+) {
+    let side = st.layout.tree_side;
+    fill_rrect(ctx, side, 12.0f32, rgba(0.016f32, 0.040f32, 0.082f32, 0.88f32));
+    stroke_rrect(ctx, side, 12.0f32, 1.0f32, rgba(0.34f32, 0.84f32, 1.00f32, 0.28f32));
+
+    if(sel_idx < 0i32 or { (sel_idx as usize) >= Vec::len(clades) }) {
+        draw_text_baseline(ctx, FONT_ITALIC, 13.0f32, side.x + 20.0f32, side.y + 44.0f32,
+                           "Waiting for lineages to evolve...", rgba(0.68f32, 0.84f32, 0.95f32, 0.85f32));
+    } else {
+        let sel_cl = Vec::index(clades, sel_idx as usize);
+        let sx = side.x + 12.0f32;
+        let mut sy = side.y + 22.0f32;
+        let sw = side.width - 24.0f32;
+
+        // 1. Header: Italic Latin Binomial + #C<id> + Ecological / Extinction Status Badge
+        let sel_name = clade_display_name(sel_cl);
+        let is_extinct_sel = sel_cl.live_pop <= 0i32;
+        let status_badge = if(is_extinct_sel) {
+            String::from_str(extinct_cause_badge(sel_cl.extinct_cause))
+        } else if(sel_cl.parent_id == 0i32 and { sel_cl.depth == 0i32 }) {
+            String::from_str("Primordial Founder")
+        } else if(String::as_str(&sel_cl.mut_badge).as_bytes().len() > 0usize) {
+            String::from_str(String::as_str(&sel_cl.mut_badge))
+        } else {
+            String::from_str(spec_tag_name(sel_cl.spec_tag))
+        };
+        let badge_s = String::as_str(&status_badge);
+        let bw_t = measure_text(ctx, FONT_BOLD, 9.4f32, badge_s);
+        let badge_w = min_f32(sw * 0.42f32, bw_t + 14.0f32);
+        let badge_x = sx + sw - badge_w;
+        let badge_r = Rect::new(badge_x, sy - 13.5f32, badge_w, 18.0f32);
+
+        if(is_extinct_sel) {
+            fill_rrect(ctx, badge_r, 5.5f32, rgba(1.00f32, 0.48f32, 0.34f32, 0.18f32));
+            stroke_rrect(ctx, badge_r, 5.5f32, 0.9f32, rgba(1.00f32, 0.56f32, 0.38f32, 0.68f32));
+        } else {
+            fill_rrect(ctx, badge_r, 5.5f32, rgba(1.00f32, 0.78f32, 0.28f32, 0.18f32));
+            stroke_rrect(ctx, badge_r, 5.5f32, 0.9f32, rgba(1.00f32, 0.80f32, 0.32f32, 0.65f32));
+        };
+        let bg_clip = push_clip(ctx, Rect::new(badge_x + 2.0f32, sy - 13.5f32, max_f32(4.0f32, badge_w - 4.0f32), 18.0f32));
+        draw_text_centered(
+            ctx, FONT_BOLD, 9.4f32, badge_x + badge_w * 0.5f32, sy - 4.5f32, badge_s,
+            if(is_extinct_sel) { rgba(1.00f32, 0.72f32, 0.54f32, 0.98f32) } else { rgba(1.00f32, 0.88f32, 0.48f32, 0.98f32) }
+        );
+        pop_clip(ctx, bg_clip);
+
+        let nm_clip = push_clip(ctx, Rect::new(sx - 2.0f32, sy - 17.0f32, max_f32(40.0f32, badge_x - sx - 6.0f32), 23.0f32));
+        let sel_name_s = String::as_str(&sel_name);
+        draw_text_baseline(ctx, FONT_ITALIC, 14.8f32, sx, sy, sel_name_s, rgba(0.38f32, 0.94f32, 1.00f32, 0.98f32));
+        let nm_w = measure_text(ctx, FONT_ITALIC, 14.8f32, sel_name_s);
+        let mut id_tag = String::from_str("#C");
+        let s_id = fmt_i32(sel_cl.id);
+        String::push_str(&mut id_tag, String::as_str(&s_id));
+        draw_text_baseline(ctx, FONT_MONO_BOLD, 9.8f32, sx + nm_w + 5.0f32, sy - 0.5f32, String::as_str(&id_tag), rgba(0.72f32, 0.90f32, 1.00f32, 0.86f32));
+        pop_clip(ctx, nm_clip);
+
+        // 2. Stats line
+        sy = sy + 16.0f32;
+        let t_b = format_tree_time(sel_cl.born_min, max_t);
+        let mut chdr = String::new();
+        if(not(is_extinct_sel)) {
+            let t_e = format_tree_time(max_t, max_t);
+            let s_lp = fmt_i32(sel_cl.live_pop);
+            let s_pk = fmt_i32(sel_cl.peak_pop);
+            let s_ag = fmt_i32(sel_cl.anc_gen);
+            let s_mg = fmt_i32(sel_cl.max_gen);
+            String::push_str(&mut chdr, "Live ");
+            String::push_str(&mut chdr, String::as_str(&s_lp));
+            String::push_str(&mut chdr, " (Peak ");
+            String::push_str(&mut chdr, String::as_str(&s_pk));
+            String::push_str(&mut chdr, ") · G");
+            String::push_str(&mut chdr, String::as_str(&s_ag));
+            String::push_str(&mut chdr, "->G");
+            String::push_str(&mut chdr, String::as_str(&s_mg));
+            String::push_str(&mut chdr, " · Era ");
+            String::push_str(&mut chdr, String::as_str(&t_b));
+            String::push_str(&mut chdr, "->");
+            String::push_str(&mut chdr, String::as_str(&t_e));
+        } else {
+            let t_e = format_tree_time(sel_cl.extinct_min, max_t);
+            let s_pk = fmt_i32(sel_cl.peak_pop);
+            String::push_str(&mut chdr, "Extinct † at ");
+            String::push_str(&mut chdr, String::as_str(&t_e));
+            String::push_str(&mut chdr, " · Peak ");
+            String::push_str(&mut chdr, String::as_str(&s_pk));
+            String::push_str(&mut chdr, " · Era ");
+            String::push_str(&mut chdr, String::as_str(&t_b));
+            String::push_str(&mut chdr, "->");
+            String::push_str(&mut chdr, String::as_str(&t_e));
+        };
+        draw_text_baseline(ctx, FONT_MONO, 9.3f32, sx, sy, String::as_str(&chdr), rgba(0.72f32, 0.86f32, 0.96f32, 0.90f32));
+
+        // 3. Ancestor Chain Strip + Play Evolution Morph Scrubber
+        let (chain_rects, chain_ids) = compute_chain_layout(st, tw, sel_cl.id);
+        let chain_len = Vec::len(&chain_ids);
+
+        let is_morph_active = st.tree_cmp_clade_id <= 0i32
+            and { chain_len > 1usize }
+            and { st.tree_morph_playing != 0i32 or { st.tree_morph_t < 0.98f32 } };
+        let mut morph_idx = 0usize;
+        if(chain_len > 1usize) {
+            let mt = clamp01_f32(st.tree_morph_t);
+            let mi = floor(mt * ((chain_len - 1usize) as f32) + 0.0001f32) as i32;
+            morph_idx = if(mi < 0i32) { 0usize } else if((mi as usize) >= chain_len) { chain_len - 1usize } else { mi as usize };
+        };
+
+        // Choose Reference specimen for comparison & limb-diff
+        let cmp_idx = if(st.tree_cmp_clade_id > 0i32 and { st.tree_cmp_clade_id != sel_cl.id }) {
+            find_clade_idx(clades, st.tree_cmp_clade_id)
+        } else {
+            -1i32
+        };
+        let has_cmp = cmp_idx >= 0i32;
+
+        let (ref_idx, ref_title, use_ref_cur) = if(has_cmp) {
+            (cmp_idx, "COMPARE", true)
+        } else if(is_morph_active and { chain_len > 0usize }) {
+            let ri = find_clade_idx(clades, *Vec::index(&chain_ids, morph_idx));
+            if(ri >= 0i32) { (ri, "EVOL STEP", morph_idx + 1usize == chain_len) }
+            else { (sel_idx, "FOUNDER (t=0)", false) }
+        } else if(st.tree_cmp_root != 0i32 and { chain_len > 0usize }) {
+            let ri = find_clade_idx(clades, *Vec::index(&chain_ids, 0usize));
+            if(ri >= 0i32) { (ri, "ROOT FOUNDER", false) }
+            else { (sel_idx, "FOUNDER (t=0)", false) }
+        } else if(sel_cl.parent_id > 0i32) {
+            let ri = find_clade_idx(clades, sel_cl.parent_id);
+            if(ri >= 0i32) { (ri, "PARENT", false) }
+            else { (sel_idx, "FOUNDER (t=0)", false) }
+        } else {
+            (sel_idx, "FOUNDER (t=0)", false)
+        };
+        let ref_cl = Vec::index(clades, ref_idx as usize);
+        let ref_body = if(use_ref_cur) { &ref_cl.cur_body } else { &ref_cl.anc_body };
+        let ref_diet = if(use_ref_cur) { ref_cl.cur_diet } else { ref_cl.anc_diet };
+        let ref_r    = if(use_ref_cur) { ref_cl.cur_r } else { ref_cl.anc_r };
+        let ref_g    = if(use_ref_cur) { ref_cl.cur_g } else { ref_cl.anc_g };
+        let ref_b    = if(use_ref_cur) { ref_cl.cur_b } else { ref_cl.anc_b };
+        let ref_tis  = if(use_ref_cur) { &ref_cl.cur_tissues } else { &ref_cl.anc_tissues };
+        let ref_segs = if(use_ref_cur) { ref_cl.cur_segs } else { ref_cl.anc_segs };
+        let ref_arm  = if(use_ref_cur) { ref_cl.cur_arm } else { ref_cl.anc_arm };
+        let ref_tox  = if(use_ref_cur) { ref_cl.cur_tox } else { ref_cl.anc_tox };
+
+        // Draw Ancestor Chain Strip box
+        let chain_y = side.y + 49.0f32;
+        let chain_h = 44.0f32;
+        fill_rrect(ctx, Rect::new(sx, chain_y, sw, chain_h), 7.0f32, rgba(0.010f32, 0.025f32, 0.055f32, 0.78f32));
+        stroke_rrect(ctx, Rect::new(sx, chain_y, sw, chain_h), 7.0f32, 0.9f32, rgba(0.30f32, 0.80f32, 1.00f32, 0.22f32));
+
+        let cgap = if(chain_len >= 7usize) { 5.0f32 } else { 8.0f32 };
+        for(0usize..chain_len) {
+            k =>
+                let nr = *Vec::index(&chain_rects, k);
+                let cid = *Vec::index(&chain_ids, k);
+                let nidx = find_clade_idx(clades, cid);
+                let is_cur  = cid == sel_cl.id;
+                let is_mpos = is_morph_active and { k == morph_idx };
+                let is_ref  = not(is_cur) and { cid == ref_cl.id };
+                let is_nhov = pt_in(nr, st.mouse_x, st.mouse_y);
+
+                let bg_c = if(is_mpos) { rgba(1.00f32, 0.80f32, 0.28f32, 0.22f32) }
+                    else if(is_cur) { rgba(0.20f32, 0.92f32, 0.72f32, 0.18f32) }
+                    else if(is_ref) { rgba(0.30f32, 0.82f32, 1.00f32, 0.14f32) }
+                    else if(is_nhov) { rgba(1.00f32, 1.00f32, 1.00f32, 0.10f32) }
+                    else { rgba(1.00f32, 1.00f32, 1.00f32, 0.035f32) };
+                let bd_c = if(is_mpos) { rgba(1.00f32, 0.84f32, 0.30f32, 0.92f32) }
+                    else if(is_cur) { rgba(0.30f32, 0.98f32, 0.78f32, 0.85f32) }
+                    else if(is_ref) { rgba(0.40f32, 0.88f32, 1.00f32, 0.65f32) }
+                    else if(is_nhov) { rgba(0.80f32, 0.94f32, 1.00f32, 0.62f32) }
+                    else { rgba(0.54f32, 0.74f32, 0.88f32, 0.26f32) };
+                fill_rrect(ctx, nr, 5.0f32, bg_c);
+                stroke_rrect(ctx, nr, 5.0f32, if(is_cur or { is_mpos }) { 1.2f32 } else { 0.8f32 }, bd_c);
+
+                if(nidx >= 0i32) {
+                    let nc = Vec::index(clades, nidx as usize);
+                    let mini_sc = min_f32(nr.width - 8.0f32, 20.0f32);
+                    let nb = if(is_cur) { &nc.cur_body } else { &nc.anc_body };
+                    let nd = if(is_cur) { nc.cur_diet } else { nc.anc_diet };
+                    let ncol = if(is_cur) { rgba(nc.cur_r, nc.cur_g, nc.cur_b, 0.98f32) } else { rgba(nc.anc_r, nc.anc_g, nc.anc_b, 0.88f32) };
+                    draw_modular_body_animated(ctx, nb, nr.x + nr.width * 0.5f32, nr.y + 12.5f32, mini_sc, ncol, nd, 0.0f32);
+
+                    let mut nlbl = String::from_str("C");
+                    let nids = fmt_i32(nc.id);
+                    String::push_str(&mut nlbl, String::as_str(&nids));
+                    let nlbl_s = String::as_str(&nlbl);
+                    let fid = if(is_cur or { is_mpos }) { FONT_MONO_BOLD } else { FONT_MONO };
+                    let tw = measure_text(ctx, fid, 8.0f32, nlbl_s);
+                    let tcol = if(is_mpos) { rgba(1.00f32, 0.88f32, 0.42f32, 0.94f32) }
+                        else if(is_cur) { rgba(0.36f32, 1.00f32, 0.80f32, 0.94f32) }
+                        else { rgba(0.74f32, 0.88f32, 0.98f32, 0.94f32) };
+                    draw_text_baseline(ctx, fid, 8.0f32, nr.x + (nr.width - tw) * 0.5f32, nr.y + nr.height - 2.5f32, nlbl_s, tcol);
+
+                    let nname = clade_display_name(nc);
+                    let nsegs = if(is_cur) { nc.cur_segs } else { nc.anc_segs };
+                    let mut ntip = String::from_str("Ancestor Chain: ");
+                    String::push_str(&mut ntip, String::as_str(&nname));
+                    String::push_str(&mut ntip, " (#C");
+                    String::push_str(&mut ntip, String::as_str(&nids));
+                    String::push_str(&mut ntip, ") · ");
+                    let ns_s = fmt_i32(nsegs);
+                    String::push_str(&mut ntip, String::as_str(&ns_s));
+                    String::push_str(&mut ntip, " segs · Click to jump");
+                    set_tooltip_if_hovered(st, nr, String::as_str(&ntip));
+                };
+
+                if(k + 1usize < chain_len) {
+                    let ax = nr.x + nr.width + cgap * 0.5f32;
+                    let ay = nr.y + nr.height * 0.5f32;
+                    let mut tri: Vec<Vec2> = Vec::with_capacity(3usize);
+                    Vec::push(&mut tri, Vec2::new(ax - 2.0f32, ay - 2.8f32));
+                    Vec::push(&mut tri, Vec2::new(ax + 2.0f32, ay));
+                    Vec::push(&mut tri, Vec2::new(ax - 2.0f32, ay + 2.8f32));
+                    poly_fill(ctx, &tri, rgba(1.00f32, 0.82f32, 0.34f32, 0.72f32));
+                };
+        };
+
+        // Play Evolution Morph Scrubber bar
+        let b_mplay = st.layout.btn_tree_morph_play;
+        if(b_mplay.width > 1.0f32) {
+            let plbl = if(st.tree_morph_playing != 0i32) { "|| Stop" } else { "> Evol" };
+            draw_pill_btn_sized(ctx, b_mplay, plbl, st.tree_morph_playing != 0i32,
+                                pt_in(b_mplay, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.80f32, 0.28f32), 9.8f32);
+            set_tooltip_if_hovered(st, b_mplay, "Play/Pause Ancestor-Chain evolution morph from Root Founder to Selected");
+        };
+        let tr = st.layout.tree_morph_track;
+        if(tr.width > 1.0f32) {
+            let tx0 = tr.x + 8.0f32;
+            let tw  = max_f32(12.0f32, tr.width - 16.0f32);
+            let ty  = tr.y + tr.height * 0.5f32;
+            let mt  = clamp01_f32(st.tree_morph_t);
+
+            fill_rrect(ctx, tr, 6.0f32, rgba(0.010f32, 0.025f32, 0.055f32, 0.72f32));
+            stroke_rrect(ctx, tr, 6.0f32, 0.8f32, rgba(0.34f32, 0.80f32, 1.00f32, 0.22f32));
+
+            fill_rrect(ctx, Rect::new(tx0, ty - 2.0f32, tw, 4.0f32), 2.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.12f32));
+            fill_rrect(ctx, Rect::new(tx0, ty - 2.0f32, max_f32(4.0f32, tw * mt), 4.0f32), 2.0f32, rgba(1.00f32, 0.80f32, 0.28f32, 0.88f32));
+
+            if(chain_len > 1usize) {
+                for(0usize..chain_len) {
+                    k =>
+                        let tick_x = tx0 + tw * ((k as f32) / ((chain_len - 1usize) as f32));
+                        circle(ctx, tick_x, ty, 2.2f32, rgba(0.78f32, 0.92f32, 1.00f32, 0.55f32));
+                };
+            };
+
+            let kx = tx0 + tw * mt;
+            let krad = if(st.dragging_id == 20i32) { 6.0f32 } else { 4.8f32 };
+            circle(ctx, kx, ty, krad, rgba(1.00f32, 0.96f32, 0.82f32, 0.98f32));
+            ring(ctx, kx, ty, krad, 1.2f32, rgba(1.00f32, 0.78f32, 0.26f32, 0.96f32));
+            set_tooltip_if_hovered(st, tr, "Scrub along the Ancestor Chain from Founder (left) to Selected (right)");
+        };
+
+        // 4. Side-by-Side Comparison Stage (with Visual Limb-Diff!)
+        let stage_y = tr.y + tr.height + 7.0f32;
+        let rmap = st.layout.tree_range_map;
+        let rmap_top = if(rmap.height > 1.0f32) { rmap.y - 6.0f32 } else { st.layout.btn_tree_cmp.y - 8.0f32 };
+        let below_stage_needed = 148.0f32;
+        let box_h = min_f32(152.0f32, max_f32(96.0f32, rmap_top - stage_y - below_stage_needed));
+        let box_w = (sw - 10.0f32) * 0.5f32;
+        let b_ref = Rect::new(sx, stage_y, box_w, box_h);
+        let b_sel = Rect::new(sx + box_w + 10.0f32, stage_y, box_w, box_h);
+
+        fill_rrect(ctx, b_ref, 9.0f32, rgba(0.010f32, 0.025f32, 0.055f32, 0.88f32));
+        stroke_rrect(ctx, b_ref, 9.0f32, 1.0f32,
+                     if(has_cmp) { rgba(0.34f32, 0.94f32, 1.00f32, 0.72f32) } else { rgba(0.54f32, 0.76f32, 0.92f32, 0.38f32) });
+
+        fill_rrect(ctx, b_sel, 9.0f32, rgba(0.010f32, 0.025f32, 0.055f32, 0.88f32));
+        stroke_rrect(ctx, b_sel, 9.0f32, 1.2f32, rgba(0.28f32, 0.94f32, 0.78f32, 0.68f32));
+
+        // Subtle blueprint crosshairs
+        let xh_col = rgba(0.36f32, 0.84f32, 1.00f32, 0.07f32);
+        for(0usize..2usize) {
+            b =>
+                let br = if(b == 0usize) { b_ref } else { b_sel };
+                let bcx = br.x + br.width * 0.5f32;
+                let bcy = br.y + br.height * 0.52f32;
+                line(ctx, br.x + 8.0f32, bcy, br.x + br.width - 8.0f32, bcy, 0.6f32, xh_col);
+                line(ctx, bcx, br.y + 18.0f32, bcx, br.y + br.height - 18.0f32, 0.6f32, xh_col);
+        };
+
+        let mut rlbl = String::from_str(ref_title);
+        String::push_str(&mut rlbl, " (#C");
+        let ref_id_s = fmt_i32(ref_cl.id);
+        String::push_str(&mut rlbl, String::as_str(&ref_id_s));
+        String::push(&mut rlbl, ')');
+        draw_text_baseline(ctx, FONT_BOLD, 9.2f32, b_ref.x + 7.0f32, b_ref.y + 13.5f32, String::as_str(&rlbl),
+                           if(has_cmp) { rgba(0.38f32, 0.94f32, 1.00f32, 0.94f32) } else { rgba(0.74f32, 0.86f32, 0.96f32, 0.94f32) });
+
+        let mut slbl = String::from_str("DIFF (#C");
+        String::push_str(&mut slbl, String::as_str(&s_id));
+        String::push(&mut slbl, ')');
+        draw_text_baseline(ctx, FONT_BOLD, 9.2f32, b_sel.x + 7.0f32, b_sel.y + 13.5f32, String::as_str(&slbl),
+                           rgba(0.30f32, 0.96f32, 0.76f32, 0.98f32));
+
+        let swim_phase = st.anim_time_s * 4.5f32;
+        let body_scale = min_f32((box_w - 26.0f32) * 0.46f32, max_f32(28.0f32, (box_h - 42.0f32) * 0.46f32));
+        draw_modular_body_animated(
+            ctx, ref_body,
+            b_ref.x + box_w * 0.5f32, b_ref.y + box_h * 0.52f32, body_scale,
+            rgba(ref_r, ref_g, ref_b, 0.96f32), ref_diet, swim_phase
+        );
+        draw_modular_body_diff(
+            ctx, ref_body, &sel_cl.cur_body,
+            b_sel.x + box_w * 0.5f32, b_sel.y + box_h * 0.52f32, body_scale,
+            rgba(sel_cl.cur_r, sel_cl.cur_g, sel_cl.cur_b, 1.00f32), sel_cl.cur_diet, swim_phase + 0.85f32
+        );
+
+        // Arrow between Reference -> Selected
+        let arx = b_ref.x + box_w + 5.0f32;
+        let ary = b_ref.y + box_h * 0.52f32;
+        let mut atri: Vec<Vec2> = Vec::with_capacity(3usize);
+        Vec::push(&mut atri, Vec2::new(arx - 3.5f32, ary - 5.5f32));
+        Vec::push(&mut atri, Vec2::new(arx + 3.5f32, ary));
+        Vec::push(&mut atri, Vec2::new(arx - 3.5f32, ary + 5.5f32));
+        poly_fill(ctx, &atri, rgba(1.0f32, 0.84f32, 0.32f32, 0.94f32));
+
+        // Bottom footers inside comparison boxes
+        let mut rf_foot = fmt_i32(ref_segs);
+        let rf_mt = fmt_f0(ref_diet * 100.0f32);
+        String::push_str(&mut rf_foot, " segs · ");
+        String::push_str(&mut rf_foot, String::as_str(&rf_mt));
+        String::push_str(&mut rf_foot, "% meat");
+        draw_text_baseline(ctx, FONT_MONO, 8.6f32, b_ref.x + 7.0f32, b_ref.y + box_h - 6.0f32, String::as_str(&rf_foot),
+                           rgba(0.66f32, 0.80f32, 0.92f32, 0.88f32));
+
+        // Limb-Diff Legend inside right box bottom: New (green), Swap (gold), Lost (red)
+        let mut lx_leg = b_sel.x + 7.0f32;
+        let ly_leg = b_sel.y + box_h - 6.0f32;
+        let leg_step = (box_w - 14.0f32) / 3.0f32;
+        for(0usize..3usize) {
+            li =>
+                let lcol = if(li == 0usize) { rgba(0.24f32, 1.00f32, 0.64f32, 0.95f32) }
+                    else if(li == 1usize) { rgba(1.00f32, 0.84f32, 0.28f32, 0.95f32) }
+                    else { rgba(1.00f32, 0.42f32, 0.48f32, 0.95f32) };
+                let ltxt = if(li == 0usize) { "New" } else if(li == 1usize) { "Swap" } else { "Lost" };
+                circle(ctx, lx_leg + 3.0f32, ly_leg - 2.8f32, 2.5f32, lcol);
+                draw_text_baseline(ctx, FONT_BOLD, 8.2f32, lx_leg + 8.0f32, ly_leg, ltxt, lcol);
+                lx_leg = lx_leg + leg_step;
+        };
+
+        // 5. Compact 7-Tissue Delta Pills (Row 0: 4 chips, Row 1: 3 chips including Tissue 6 Brood)
+        let mut ty_sec = stage_y + box_h + 13.0f32;
+        let diff_hdr = if(has_cmp) { "COMPARISON DIFF (RMB TARGET -> SELECTED)" } else { "MUTATION DIFF (REF -> SELECTED)" };
+        draw_text_baseline(ctx, FONT_BOLD, 9.6f32, sx, ty_sec, diff_hdr, rgba(1.00f32, 0.80f32, 0.32f32, 0.96f32));
+
+        ty_sec = ty_sec + 6.0f32;
+        let cw4 = (sw - 12.0f32) / 4.0f32;
+        let cw3 = (sw - 8.0f32) / 3.0f32;
+        let chip_h = 24.0f32;
+        for(0usize..TREE_TISSUE_COUNT) {
+            t =>
+                let row = if(t < 4usize) { 0usize } else { 1usize };
+                let col = if(t < 4usize) { t } else { t - 4usize };
+                let cw  = if(row == 0usize) { cw4 } else { cw3 };
+                let cx  = sx + (col as f32) * (cw + 4.0f32);
+                let cy  = ty_sec + (row as f32) * (chip_h + 4.0f32);
+                let cur_t = if(t < Vec::len(&sel_cl.cur_tissues)) { *Vec::index(&sel_cl.cur_tissues, t) } else { 0i32 };
+                let ref_t = if(t < Vec::len(ref_tis)) { *Vec::index(ref_tis, t) } else { 0i32 };
+                let d = cur_t - ref_t;
+
+                let (t_name, tr_c, tg_c, tb_c) = if(t == 0usize) { ("Muscle",  0.34f32, 0.88f32, 0.98f32) }
+                    else if(t == 1usize) { ("Digest",  0.36f32, 0.92f32, 0.56f32) }
+                    else if(t == 2usize) { ("Armor",   0.78f32, 0.86f32, 0.96f32) }
+                    else if(t == 3usize) { ("Sensor",  0.44f32, 0.94f32, 1.00f32) }
+                    else if(t == 4usize) { ("Storage", 0.98f32, 0.78f32, 0.28f32) }
+                    else if(t == 5usize) { ("Venom",   0.82f32, 0.36f32, 1.00f32) }
+                    else { ("Brood",   0.98f32, 0.56f32, 0.74f32) };
+
+                let chip_r = Rect::new(cx, cy, cw, chip_h);
+                let chip_bg = if(d > 0i32) { rgba(0.20f32, 0.92f32, 0.56f32, 0.16f32) }
+                    else if(d < 0i32) { rgba(1.00f32, 0.34f32, 0.40f32, 0.15f32) }
+                    else { rgba(1.00f32, 1.00f32, 1.00f32, 0.04f32) };
+                fill_rrect(ctx, chip_r, 5.5f32, chip_bg);
+                stroke_rrect(ctx, chip_r, 5.5f32, 0.85f32, rgba(tr_c, tg_c, tb_c, if(d != 0i32) { 0.74f32 } else { 0.20f32 }));
+                circle(ctx, cx + 7.5f32, cy + chip_h * 0.5f32, 2.8f32, rgba(tr_c, tg_c, tb_c, 0.96f32));
+
+                let cg = push_clip(ctx, Rect::new(cx + 12.0f32, cy + 1.0f32, max_f32(12.0f32, cw - 14.0f32), chip_h - 2.0f32));
+                draw_text_baseline(ctx, FONT_BOLD, 8.6f32, cx + 13.5f32, cy + 10.0f32, t_name, rgba(0.88f32, 0.95f32, 1.00f32, 0.92f32));
+
+                let mut dbuf = String::new();
+                let s_rt = fmt_i32(ref_t);
+                let s_ct = fmt_i32(cur_t);
+                let s_d  = fmt_i32(d);
+                if(d > 0i32) {
+                    String::push_str(&mut dbuf, String::as_str(&s_rt));
+                    String::push_str(&mut dbuf, "->");
+                    String::push_str(&mut dbuf, String::as_str(&s_ct));
+                    String::push_str(&mut dbuf, if(cw < 94.0f32) { "(+" } else { " (+" });
+                    String::push_str(&mut dbuf, String::as_str(&s_d));
+                    String::push(&mut dbuf, ')');
+                } else if(d < 0i32) {
+                    String::push_str(&mut dbuf, String::as_str(&s_rt));
+                    String::push_str(&mut dbuf, "->");
+                    String::push_str(&mut dbuf, String::as_str(&s_ct));
+                    String::push_str(&mut dbuf, if(cw < 94.0f32) { "(" } else { " (" });
+                    String::push_str(&mut dbuf, String::as_str(&s_d));
+                    String::push(&mut dbuf, ')');
+                } else {
+                    String::push_str(&mut dbuf, String::as_str(&s_ct));
+                    String::push_str(&mut dbuf, if(cw < 94.0f32) { " (=)" } else { " (same)" });
+                };
+                let dcol = if(d > 0i32) { rgba(0.32f32, 0.98f32, 0.64f32, 0.98f32) }
+                    else if(d < 0i32) { rgba(1.00f32, 0.44f32, 0.48f32, 0.98f32) }
+                    else { rgba(0.62f32, 0.76f32, 0.86f32, 0.76f32) };
+                draw_text_baseline(ctx, FONT_MONO_BOLD, 8.2f32, cx + 13.5f32, cy + 20.5f32, String::as_str(&dbuf), dcol);
+                pop_clip(ctx, cg);
+        };
+
+        // 6. Key Trait Diffs (4 crisp rows: Segments, Meat Diet, Armor, Venom)
+        let tr_y = ty_sec + (chip_h + 4.0f32) * 2.0f32 + 5.0f32;
+        let avals: [f32; 4] = [ref_segs as f32, ref_diet * 100.0f32, ref_arm * 100.0f32, ref_tox * 100.0f32];
+        let dvals: [f32; 4] = [sel_cl.cur_segs as f32, sel_cl.cur_diet * 100.0f32, sel_cl.cur_arm * 100.0f32, sel_cl.cur_tox * 100.0f32];
+
+        let avail_rows = rmap_top - tr_y;
+        let row_h = clamp_f32(avail_rows / 4.0f32, 13.0f32, 17.5f32);
+        for(0usize..4usize) {
+            r =>
+                let ry = tr_y + (r as f32) * row_h;
+                if(ry + 11.0f32 <= rmap_top) {
+                    let diff = dvals[r] - avals[r];
+                    if((r & 1usize) == 0usize) {
+                        fill_rrect(ctx, Rect::new(sx - 2.0f32, ry - 0.5f32, sw + 4.0f32, row_h - 1.0f32), 3.5f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.025f32));
+                    };
+                    let rname = if(r == 0usize) { "Segments" } else if(r == 1usize) { "Meat Diet" } else if(r == 2usize) { "Armor" } else { "Venom" };
+                    let unit  = if(r == 0usize) { "" } else { "%" };
+                    draw_text_baseline(ctx, FONT_SANS, 10.0f32, sx + 2.0f32, ry + row_h * 0.70f32, rname, rgba(0.78f32, 0.89f32, 0.98f32, 0.92f32));
+
+                    let mut vline = fmt_f0(avals[r]);
+                    let s_dv = fmt_f0(dvals[r]);
+                    let s_df = fmt_signed_f0(diff);
+                    String::push_str(&mut vline, unit);
+                    String::push_str(&mut vline, " -> ");
+                    String::push_str(&mut vline, String::as_str(&s_dv));
+                    String::push_str(&mut vline, unit);
+                    String::push_str(&mut vline, " (");
+                    String::push_str(&mut vline, String::as_str(&s_df));
+                    String::push_str(&mut vline, unit);
+                    String::push(&mut vline, ')');
+                    let vcol = if(diff > 0.04f32) { rgba(0.32f32, 0.96f32, 0.64f32, 0.98f32) }
+                        else if(diff < -0.04f32) { rgba(1.00f32, 0.44f32, 0.48f32, 0.98f32) }
+                        else { rgba(0.66f32, 0.80f32, 0.90f32, 0.82f32) };
+                    draw_text_right_baseline(ctx, FONT_MONO_BOLD, 9.4f32, sx + sw - 2.0f32, ry + row_h * 0.70f32, String::as_str(&vline), vcol);
+                };
+        };
+
+        // 7. Mini 20x12 Species-Range Biogeography Heatmap
+        draw_species_range_heatmap(ctx, st, rmap, sel_cl, pulse);
+
+        // 8. Bottom 2-Row Action Bar
+        let b_cmp = st.layout.btn_tree_cmp;
+        if(b_cmp.width > 1.0f32) {
+            let clbl = if(has_cmp) { "Clear Cmp" } else if(st.tree_cmp_root != 0i32) { "Ref: Root" } else { "Ref: Parent" };
+            let c_act = has_cmp or { st.tree_cmp_root != 0i32 };
+            let c_acc = if(has_cmp) { rgb(1.00f32, 0.62f32, 0.34f32) } else { rgb(0.32f32, 0.86f32, 1.00f32) };
+            draw_pill_btn_sized(ctx, b_cmp, clbl, c_act, pt_in(b_cmp, st.mouse_x, st.mouse_y), c_acc, 10.0f32);
+            set_tooltip_if_hovered(st, b_cmp, if(has_cmp) {
+                "Clear custom RMB comparison target and return to Parent/Root diff"
+            } else {
+                "Toggle comparison reference: Immediate Parent vs. Root Founder (or RMB any species!)"
+            });
+        };
+
+        let b_loc = st.layout.btn_tree_locate;
+        if(b_loc.width > 1.0f32) {
+            let live_ok = sel_cl.live_pop > 0i32;
+            let llbl = if(live_ok) { "Locate Ocean" } else { "Extinct †" };
+            draw_pill_btn_sized(ctx, b_loc, llbl, live_ok, pt_in(b_loc, st.mouse_x, st.mouse_y), rgb(0.24f32, 0.94f32, 0.62f32), 10.0f32);
+            set_tooltip_if_hovered(st, b_loc, if(live_ok) {
+                "Jump camera directly to a living representative in the ocean"
+            } else {
+                "This clade is extinct — click Resurrect below to revive it in the Designer!"
+            });
+        };
+
+        let b_hl = st.layout.btn_tree_hilite;
+        if(b_hl.width > 1.0f32) {
+            let is_hl = st.highlight_clade_id > 0i32 and { st.highlight_clade_id == sel_cl.id };
+            if(is_hl) {
+                fill_rrect(ctx, Rect::new(b_hl.x - 2.0f32, b_hl.y - 2.0f32, b_hl.width + 4.0f32, b_hl.height + 4.0f32),
+                           9.0f32, rgba(0.14f32, 0.98f32, 0.62f32, 0.16f32 + 0.18f32 * pulse));
+            };
+            draw_pill_btn_sized(ctx, b_hl, if(is_hl) { "Highlight*" } else { "Highlight" }, is_hl,
+                                pt_in(b_hl, st.mouse_x, st.mouse_y), rgb(0.14f32, 0.98f32, 0.62f32), 10.0f32);
+            set_tooltip_if_hovered(st, b_hl, "Highlight this species' territory live on the ocean with a pulsing emerald beacon");
+        };
+
+        let b_res = st.layout.btn_tree_resurrect;
+        if(b_res.width > 1.0f32) {
+            let rlbl = if(is_extinct_sel) { "Resurrect Fossil [B]" } else { "Edit in Designer [B]" };
+            let racc = if(is_extinct_sel) { rgb(1.00f32, 0.72f32, 0.26f32) } else { rgb(0.84f32, 0.48f32, 1.00f32) };
+            draw_pill_btn_sized(ctx, b_res, rlbl, true, pt_in(b_res, st.mouse_x, st.mouse_y), racc, 10.4f32);
+            set_tooltip_if_hovered(st, b_res, if(is_extinct_sel) {
+                "Load this extinct fossil's anatomy into the Modular Creature Designer [B] to resurrect it!"
+            } else {
+                "Load this living species' anatomy into the Modular Creature Designer [B] to edit or clone it"
+            });
+        };
+
+        let b_zoo = st.layout.btn_tree_zoo;
+        if(b_zoo.width > 1.0f32) {
+            draw_pill_btn_sized(ctx, b_zoo, "Save to Zoo", false, pt_in(b_zoo, st.mouse_x, st.mouse_y), rgb(0.34f32, 0.90f32, 1.00f32), 10.4f32);
+            set_tooltip_if_hovered(st, b_zoo, "Save this species straight into the SQLite Specimen Bank / Zoo");
+        };
+    }
+}
+
+// ---------------------------------------------------------------- Public Entry Point 1: draw_tree_modal
+
+pub fn draw_tree_modal(ctx: &mut DrawCtx, st: &mut UiState, tw: &TreeWorld) {
+    if(st.show_tree == 0i32) { () } else {
+        // Advance Ancestor-Chain Morph playback smoothly when active
+        if(st.tree_morph_playing != 0i32) {
+            let dt_s = if(st.fps >= 10i32) { clamp_f32(1.0f32 / (st.fps as f32), 0.004f32, 0.05f32) } else { 0.016f32 };
+            st.tree_morph_t = st.tree_morph_t + dt_s * 0.28f32;
+            if(st.tree_morph_t > 1.0f32) { st.tree_morph_t = 0.0f32; };
+        };
+
+        let z = tree_ensure_zoom(st);
+        tree_clamp_pan(st);
+
+        // Backdrop dim
+        fill_rrect(ctx, Rect::new(0.0f32, 0.0f32, st.width as f32, st.height as f32), 0.0f32, rgba(0.01f32, 0.025f32, 0.055f32, 0.66f32));
+        draw_glass_panel_alpha(ctx, st.layout.tree_card, 16.0f32, 0.94f32, glass_border_default());
+
+        let clades = load_all_clades(tw);
+        let cnt = Vec::len(&clades);
+        let liv = tree_living_count(tw);
+        let hist_times = tree_hist_all(tw);
+        let max_t = compute_max_t(st, tw, &clades, &hist_times);
+
+        // ---- ROW 1 HEADER: TITLE + STATS (LEFT) | [Tree] [Muller] [Spindle] [Food Web] + [Close] (RIGHT) ----
+        let card = st.layout.tree_card;
+        let hx = card.x + 18.0f32;
+        let hy = card.y + 30.0f32;
+        let r1_right_limit = if(st.layout.btn_tree_view[0].width > 1.0f32) {
+            st.layout.btn_tree_view[0].x - 10.0f32
+        } else {
+            card.x + card.width - 90.0f32
+        };
+
+        let hdr_clip = push_clip(ctx, Rect::new(card.x + 12.0f32, card.y + 4.0f32, max_f32(80.0f32, r1_right_limit - (card.x + 12.0f32)), 36.0f32));
+        draw_text_baseline(ctx, FONT_BOLD, 17.5f32, hx, hy, "TREE OF LIFE", rgba(1.00f32, 0.78f32, 0.28f32, 0.98f32));
+
+        let mut st_buf = fmt_i32(liv);
+        let s_cnt = fmt_i32(cnt as i32);
+        let s_ext = fmt_i32(if((cnt as i32) > liv) { (cnt as i32) - liv } else { 0i32 });
+        String::push_str(&mut st_buf, " Living · ");
+        String::push_str(&mut st_buf, String::as_str(&s_cnt));
+        String::push_str(&mut st_buf, " Total · ");
+        String::push_str(&mut st_buf, String::as_str(&s_ext));
+        String::push_str(&mut st_buf, " Extinct † · Wheel: Zoom · Drag: Pan · RMB: Compare Any Two");
+        draw_text_baseline(ctx, FONT_SANS, 11.2f32, hx + 126.0f32, hy - 1.0f32, String::as_str(&st_buf), rgba(0.70f32, 0.86f32, 0.96f32, 0.88f32));
+        pop_clip(ctx, hdr_clip);
+
+        // Segmented View Mode Tabs: [Tree] [Muller] [Spindle] [Food Web]
+        let vmode = ((st.tree_view_mode % 4i32) + 4i32) % 4i32;
+        for(0usize..4usize) {
+            v =>
+                let br = st.layout.btn_tree_view[v];
+                if(br.width > 1.0f32) {
+                    let (vlbl, vtip, vacc) = if(v == 0usize) {
+                        ("Tree", "Top-Down Family Tree (Origins-style): t=0 at top to NOW at bottom, fork badges & fossil tips", rgb(0.34f32, 0.90f32, 1.00f32))
+                    } else if(v == 1usize) {
+                        ("Muller", "Bibites-Style Nested Population Waterfall (Muller Plot): daughter clades emerge inside parents!", rgb(0.26f32, 0.96f32, 0.68f32))
+                    } else if(v == 2usize) {
+                        ("Spindle", "Top-Down Spindle Tree: separated phylogenetic branches swelling & pinching with population", rgb(1.00f32, 0.78f32, 0.30f32))
+                    } else {
+                        ("Food Web", "Live Directed Food Web: trophic layers, curved predation arrows (bites/min) & grazing links", rgb(1.00f32, 0.44f32, 0.48f32))
+                    };
+                    draw_pill_btn_sized(ctx, br, vlbl, vmode == (v as i32), pt_in(br, st.mouse_x, st.mouse_y), vacc, 10.6f32);
+                    set_tooltip_if_hovered(st, br, vtip);
+                };
+        };
+        let b_close = st.layout.btn_tree_close;
+        if(b_close.width > 1.0f32) {
+            draw_pill_btn_sized(ctx, b_close, "Close", false, pt_in(b_close, st.mouse_x, st.mouse_y), rgb(1.00f32, 0.42f32, 0.42f32), 11.0f32);
+            set_tooltip_if_hovered(st, b_close, "Close Phylogenetic Tree of Life [Y / Esc]");
+        };
+
+        // ---- ROW 2 PLOT TOOLBAR ----
+        let fmode = ((st.tree_filter_mode % 4i32) + 4i32) % 4i32;
+        let b_filt = st.layout.btn_tree_filter;
+        if(b_filt.width > 1.0f32) {
+            let (fname, facc) = if(fmode == 0i32) { ("Living + Anc.", rgb(0.26f32, 0.88f32, 1.00f32)) }
+                else if(fmode == 1i32) { ("Major Fossils", rgb(1.00f32, 0.80f32, 0.28f32)) }
+                else if(fmode == 2i32) { ("All Clades", rgb(0.72f32, 0.84f32, 0.96f32)) }
+                else { ("Carnivores", rgb(1.00f32, 0.42f32, 0.44f32)) };
+            let flbl = if(b_filt.width >= 118.0f32) {
+                let mut s = String::from_str("Show: ");
+                String::push_str(&mut s, fname);
+                s
+            } else {
+                String::from_str(fname)
+            };
+            draw_pill_btn_sized(ctx, b_filt, String::as_str(&flbl), true, pt_in(b_filt, st.mouse_x, st.mouse_y), facc, 10.2f32);
+            set_tooltip_if_hovered(st, b_filt, "Cycle clade filter: Living+Ancestors / Major Fossils / All Clades / Carnivores");
+        };
+
+        let cmode = ((st.tree_color_mode % 5i32) + 5i32) % 5i32;
+        let b_col = st.layout.btn_tree_color;
+        if(b_col.width > 1.0f32) {
+            let (cname, cacc) = if(cmode == 0i32) { ("Species", rgb(0.34f32, 0.90f32, 1.00f32)) }
+                else if(cmode == 1i32) { ("Diet", rgb(1.00f32, 0.56f32, 0.32f32)) }
+                else if(cmode == 2i32) { ("Armor", rgb(0.76f32, 0.88f32, 1.00f32)) }
+                else if(cmode == 3i32) { ("Venom", rgb(0.84f32, 0.36f32, 1.00f32)) }
+                else { ("Segs", rgb(1.00f32, 0.78f32, 0.30f32)) };
+            let mut clbl = String::from_str("Color: ");
+            String::push_str(&mut clbl, cname);
+            draw_pill_btn_sized(ctx, b_col, String::as_str(&clbl), cmode != 0i32, pt_in(b_col, st.mouse_x, st.mouse_y), cacc, 10.2f32);
+            set_tooltip_if_hovered(st, b_col, "Cycle Color-By trait mapping: Species / Diet / Armor / Venom / Complexity");
+        };
+
+        let b_scl = st.layout.btn_tree_scale;
+        if(b_scl.width > 1.0f32) {
+            let slbl = if(st.tree_time_scale != 0i32) { "Time: Recent" } else { "Time: Linear" };
+            draw_pill_btn_sized(ctx, b_scl, slbl, st.tree_time_scale != 0i32, pt_in(b_scl, st.mouse_x, st.mouse_y), rgb(0.34f32, 0.88f32, 1.00f32), 10.2f32);
+            set_tooltip_if_hovered(st, b_scl, "Toggle vertical time axis: Linear vs. Recent Focus (expands modern era)");
+        };
+
+        let b_mnorm = st.layout.btn_tree_muller_norm;
+        if(vmode == 1i32 and { b_mnorm.width > 1.0f32 }) {
+            let mlbl = if(st.tree_muller_norm != 0i32) { "% Share" } else { "Abs Pop" };
+            draw_pill_btn_sized(ctx, b_mnorm, mlbl, st.tree_muller_norm != 0i32, pt_in(b_mnorm, st.mouse_x, st.mouse_y), rgb(0.26f32, 0.96f32, 0.68f32), 10.2f32);
+            set_tooltip_if_hovered(st, b_mnorm, "Toggle Muller Waterfall width: 100% Share Bar vs. Absolute Total Population");
+        };
+
+        let b_png = st.layout.btn_tree_export_png;
+        if(b_png.width > 1.0f32) {
+            draw_pill_btn_sized(ctx, b_png, "PNG", false, pt_in(b_png, st.mouse_x, st.mouse_y), rgb(0.26f32, 0.96f32, 0.78f32), 10.2f32);
+            set_tooltip_if_hovered(st, b_png, "Export crisp 2x high-resolution PNG of current Tree / Muller / Spindle / Food Web");
+        };
+
+        let b_zout = st.layout.btn_tree_zoom_out;
+        if(b_zout.width > 1.0f32) {
+            draw_pill_btn_sized(ctx, b_zout, "-", false, pt_in(b_zout, st.mouse_x, st.mouse_y), rgb(0.34f32, 0.86f32, 1.00f32), 12.2f32);
+            set_tooltip_if_hovered(st, b_zout, "Zoom out (or scroll down)");
+        };
+        let b_zin = st.layout.btn_tree_zoom_in;
+        if(b_zin.width > 1.0f32) {
+            draw_pill_btn_sized(ctx, b_zin, "+", false, pt_in(b_zin, st.mouse_x, st.mouse_y), rgb(0.34f32, 0.86f32, 1.00f32), 12.2f32);
+            set_tooltip_if_hovered(st, b_zin, "Zoom in (or scroll up)");
+        };
+        let b_fit = st.layout.btn_tree_reset_view;
+        if(b_fit.width > 1.0f32) {
+            let is_tr = fabs_f32(z - 1.0f32) > 0.02f32 or { fabs_f32(st.tree_pan_x) > 2.0f32 } or { fabs_f32(st.tree_pan_y) > 2.0f32 };
+            draw_pill_btn_sized(ctx, b_fit, "Fit", is_tr, pt_in(b_fit, st.mouse_x, st.mouse_y), rgb(0.34f32, 0.88f32, 1.00f32), 10.4f32);
+            set_tooltip_if_hovered(st, b_fit, "Reset pan & zoom to Fit view");
+        };
+
+        // ---- LEFT PLOT CANVAS ----
+        let plot = st.layout.tree_plot;
+        fill_rrect(ctx, plot, 12.0f32, rgba(0.011f32, 0.030f32, 0.064f32, 0.82f32));
+        stroke_rrect(ctx, plot, 12.0f32, 1.0f32, rgba(0.30f32, 0.78f32, 1.00f32, 0.26f32));
+
+        let (vis, empty_carnivores) = compute_visibility(&clades, fmode);
+        let vis_n = Vec::len(&st.tree_node_vis);
+        for(0usize..vis_n) { i => *Vec::index_mut(&mut st.tree_node_vis, i) = 0i32; };
+
+        // Ensure valid selection
+        let mut sel_idx = find_clade_idx(&clades, st.tree_sel_clade_id);
+        if(sel_idx < 0i32 and { cnt > 0usize }) {
+            let mut best_id = Vec::index(&clades, 0usize).id;
+            let mut best_score = -1i32;
+            for(0usize..cnt) {
+                i =>
+                    let c = Vec::index(&clades, i);
+                    let sc = (if(c.live_pop > 0i32) { 10000i32 } else { 0i32 }) + c.depth * 400i32 + c.live_pop;
+                    if(sc > best_score) { best_score = sc; best_id = c.id; };
+            };
+            st.tree_sel_clade_id = best_id;
+            sel_idx = find_clade_idx(&clades, best_id);
+        };
+
+        // Build selected ancestor-lineage highlight mask
+        let mut in_sel_lineage: Vec<i32> = Vec::filled(cnt, 0i32);
+        if(sel_idx >= 0i32) {
+            let mut cur_id = Vec::index(&clades, sel_idx as usize).id;
+            let mut guard = 0i32;
+            while({ guard < 64i32 and { cur_id > 0i32 } }) {
+                let idx = find_clade_idx(&clades, cur_id);
+                if(idx < 0i32 or { *Vec::index(&in_sel_lineage, idx as usize) != 0i32 }) {
+                    guard = 64i32;
+                } else {
+                    *Vec::index_mut(&mut in_sel_lineage, idx as usize) = 1i32;
+                    cur_id = Vec::index(&clades, idx as usize).parent_id;
+                    guard = guard + 1i32
+                }
+            };
+        };
+
+        let left_pad  = if(vmode == 1i32) { 62.0f32 } else { 78.0f32 };
+        let right_pad = if(vmode == 1i32) { 22.0f32 } else { 68.0f32 };
+        let base_x0 = plot.x + left_pad;
+        let base_x1 = plot.x + plot.width - right_pad;
+        let base_y0 = plot.y + 24.0f32;
+        let base_y1 = plot.y + plot.height - (if(vmode == 1i32) { 28.0f32 } else { 58.0f32 });
+        let plot_cx = plot.x + plot.width * 0.5f32;
+        let plot_cy = plot.y + plot.height * 0.5f32;
+        let pulse   = 0.5f32 + 0.5f32 * sin_f32(st.anim_time_s * 5.2f32);
+
+        // Strictly clip plot rendering to tree_plot
+        let plot_clip = push_clip(ctx, Rect::new(plot.x + 1.0f32, plot.y + 1.0f32, max_f32(2.0f32, plot.width - 2.0f32), max_f32(2.0f32, plot.height - 2.0f32)));
+
+        if(vmode == 3i32) {
+            if(cnt > 0usize) {
+                draw_food_web_view(ctx, st, tw, &clades, plot_cx, plot_cy, z, pulse);
+            };
+        } else {
+            draw_topdown_time_axis_and_eras(ctx, st, tw, max_t, base_y0, base_y1, plot_cy, z);
+            if(empty_carnivores) {
+                let emsg = "No carnivore lineages (diet >= 55%) have evolved yet.";
+                draw_text_centered(ctx, FONT_ITALIC, 13.5f32, plot_cx, plot_cy, emsg, rgba(1.00f32, 0.62f32, 0.54f32, 0.88f32));
+            } else if(cnt > 0usize) {
+                if(vmode == 1i32) {
+                    draw_muller_waterfall(ctx, st, &clades, &vis, &hist_times, max_t,
+                                          base_x0, base_x1, base_y0, base_y1, plot_cx, plot_cy, z, pulse);
+                } else {
+                    draw_topdown_tree_or_spindle(ctx, st, &clades, &vis, &in_sel_lineage, &hist_times, max_t,
+                                                 base_x0, base_x1, base_y0, base_y1, plot_cx, plot_cy, z, pulse, vmode == 2i32);
+                };
+            } else {
+                ()
+            };
+        };
+
+        draw_color_legend_strip(ctx, st);
+
+        // Subtle zoom indicator pill in top-right of plot
+        let mut zbuf = fmt_f1(z);
+        String::push(&mut zbuf, 'x');
+        let zw = 38.0f32;
+        let zx = plot.x + plot.width - zw - 8.0f32;
+        let zy = plot.y + 8.0f32;
+        let zr = Rect::new(zx, zy, zw, 17.0f32);
+        fill_rrect(ctx, zr, 5.0f32, rgba(0.015f32, 0.045f32, 0.095f32, 0.78f32));
+        stroke_rrect(ctx, zr, 5.0f32, 0.8f32, rgba(0.34f32, 0.84f32, 1.00f32, 0.28f32));
+        draw_text_centered(ctx, FONT_MONO_BOLD, 8.8f32, zx + zw * 0.5f32, zy + 8.5f32, String::as_str(&zbuf), rgba(0.74f32, 0.92f32, 1.00f32, 0.88f32));
+
+        pop_clip(ctx, plot_clip);
+
+        // ---- RIGHT SIDEBAR: INSPECTOR 3.0 ----
+        draw_tree_sidebar(ctx, st, tw, &clades, sel_idx, max_t, pulse);
+    }
+}
+
+// ---------------------------------------------------------------- Public Entry Point 2: handle_tree_mouse
+
+pub fn handle_tree_mouse(
+    st: &mut UiState,
+    tw: &TreeWorld,
+    mx: f32,
+    my: f32,
+    left_click: Bool,
+    right_click: Bool,
+    left_down: Bool,
+    scroll_y: f32
+) -> i32 {
+    if(st.show_tree == 0i32) {
+        st.tree_dragging = 0i32;
+        UI_ACT_NONE
+    } else if(st.dragging_id == 20i32) {
+        // Active Ancestor-Chain Morph scrubber drag
+        if(left_down) {
+            st.tree_cmp_clade_id = 0i32;
+            st.tree_morph_playing = 0i32;
+            st.tree_morph_t = slider_t_from_x(st.layout.tree_morph_track, mx);
+        } else {
+            st.dragging_id = -1i32;
+        };
+        UI_ACT_CONSUMED
+    } else if(right_click and { pt_in(st.layout.tree_plot, mx, my) }) {
+        // Right-click on any clade inside tree_plot -> Compare Any Two!
+        let picked = pick_clade_at_current(st, tw, mx, my);
+        if(picked > 0i32) {
+            if(st.tree_cmp_clade_id == picked or { picked == st.tree_sel_clade_id }) {
+                st.tree_cmp_clade_id = 0i32;
+            } else {
+                st.tree_cmp_clade_id = picked;
+                st.tree_morph_playing = 0i32;
+            };
+        };
+        UI_ACT_CONSUMED
+    } else if(st.tree_dragging != 0i32) {
+        // Active pan drag inside plot (1 = armed, 2 = moved >= 5px)
+        let dx = mx - st.tree_drag_start_x;
+        let dy = my - st.tree_drag_start_y;
+        if(st.tree_dragging == 1i32 and { dx * dx + dy * dy >= 25.0f32 }) {
+            st.tree_dragging = 2i32;
+        };
+        if(left_down) {
+            if(st.tree_dragging == 2i32) {
+                st.tree_pan_x = st.tree_pan_x + dx;
+                st.tree_pan_y = st.tree_pan_y + dy;
+                st.tree_drag_start_x = mx;
+                st.tree_drag_start_y = my;
+                tree_clamp_pan(st);
+            };
+            UI_ACT_CONSUMED
+        } else {
+            let was_moved = st.tree_dragging == 2i32;
+            st.tree_dragging = 0i32;
+            if(not(was_moved)) {
+                let picked = pick_clade_at_current(st, tw, mx, my);
+                if(picked > 0i32 and { st.tree_sel_clade_id != picked }) {
+                    st.tree_sel_clade_id = picked;
+                    st.tree_morph_playing = 0i32;
+                    st.tree_morph_t = 1.0f32;
+                    if(st.tree_cmp_clade_id == picked) { st.tree_cmp_clade_id = 0i32; };
+                };
+            };
+            UI_ACT_CONSUMED
+        }
+    } else if(scroll_y != 0.0f32 and { pt_in(st.layout.tree_plot, mx, my) }) {
+        // Mousewheel zoom smoothly over plot
+        let dy = clamp_f32(scroll_y, -4.0f32, 4.0f32);
+        let old_z = tree_ensure_zoom(st);
+        tree_apply_zoom(st, old_z * pow_f32(1.16f32, dy));
+        UI_ACT_CONSUMED
+    } else if(left_click) {
+        let mut act = UI_ACT_CONSUMED;
+        let mut handled = false;
+
+        // Close on backdrop click or Close button
+        if(not(pt_in(st.layout.tree_card, mx, my))
+            or { st.layout.btn_tree_close.width > 1.0f32 and { pt_in(st.layout.btn_tree_close, mx, my) } }) {
+            st.tree_dragging = 0i32;
+            st.tree_morph_playing = 0i32;
+            act = UI_ACT_TOGGLE_TREE;
+            handled = true;
+        };
+
+        // Row 1 segmented view tabs: [Tree] [Muller] [Spindle] [Food Web]
+        if(not(handled)) {
+            for(0usize..4usize) {
+                v =>
+                    if(not(handled) and { st.layout.btn_tree_view[v].width > 1.0f32 } and { pt_in(st.layout.btn_tree_view[v], mx, my) }) {
+                        st.tree_view_mode = v as i32;
+                        handled = true;
+                    };
+            };
+        };
+
+        // Row 2 plot toolbar controls
+        if(not(handled) and { st.layout.btn_tree_export_png.width > 1.0f32 } and { pt_in(st.layout.btn_tree_export_png, mx, my) }) {
+            act = UI_ACT_TREE_EXPORT_PNG;
+            handled = true;
+        };
+        if(not(handled) and { st.layout.btn_tree_filter.width > 1.0f32 } and { pt_in(st.layout.btn_tree_filter, mx, my) }) {
+            st.tree_filter_mode = (st.tree_filter_mode + 1i32) % 4i32;
+            handled = true;
+        };
+        if(not(handled) and { st.layout.btn_tree_color.width > 1.0f32 } and { pt_in(st.layout.btn_tree_color, mx, my) }) {
+            st.tree_color_mode = (st.tree_color_mode + 1i32) % 5i32;
+            handled = true;
+        };
+        if(not(handled) and { st.layout.btn_tree_scale.width > 1.0f32 } and { pt_in(st.layout.btn_tree_scale, mx, my) }) {
+            st.tree_time_scale = if(st.tree_time_scale != 0i32) { 0i32 } else { 1i32 };
+            handled = true;
+        };
+        if(not(handled) and { st.tree_view_mode == 1i32 } and { st.layout.btn_tree_muller_norm.width > 1.0f32 } and { pt_in(st.layout.btn_tree_muller_norm, mx, my) }) {
+            st.tree_muller_norm = if(st.tree_muller_norm != 0i32) { 0i32 } else { 1i32 };
+            handled = true;
+        };
+        if(not(handled) and { st.layout.btn_tree_zoom_in.width > 1.0f32 } and { pt_in(st.layout.btn_tree_zoom_in, mx, my) }) {
+            let cur_z = tree_ensure_zoom(st);
+            tree_apply_zoom(st, cur_z * 1.25f32);
+            handled = true;
+        };
+        if(not(handled) and { st.layout.btn_tree_zoom_out.width > 1.0f32 } and { pt_in(st.layout.btn_tree_zoom_out, mx, my) }) {
+            let cur_z = tree_ensure_zoom(st);
+            tree_apply_zoom(st, cur_z / 1.25f32);
+            handled = true;
+        };
+        if(not(handled) and { st.layout.btn_tree_reset_view.width > 1.0f32 } and { pt_in(st.layout.btn_tree_reset_view, mx, my) }) {
+            st.tree_zoom  = 1.0f32;
+            st.tree_pan_x = 0.0f32;
+            st.tree_pan_y = 0.0f32;
+            handled = true;
+        };
+
+        // Morph playback button & interactive scrubber track
+        if(not(handled) and { st.layout.btn_tree_morph_play.width > 1.0f32 } and { pt_in(st.layout.btn_tree_morph_play, mx, my) }) {
+            st.tree_cmp_clade_id = 0i32;
+            st.tree_morph_playing = if(st.tree_morph_playing != 0i32) { 0i32 } else { 1i32 };
+            if(st.tree_morph_playing != 0i32 and { st.tree_morph_t >= 0.98f32 }) {
+                st.tree_morph_t = 0.0f32;
+            };
+            handled = true;
+        };
+        if(not(handled) and { st.layout.tree_morph_track.width > 1.0f32 } and { pt_in(st.layout.tree_morph_track, mx, my) }) {
+            st.tree_cmp_clade_id = 0i32;
+            st.tree_morph_playing = 0i32;
+            st.tree_morph_t = slider_t_from_x(st.layout.tree_morph_track, mx);
+            st.dragging_id = 20i32;
+            handled = true;
+        };
+
+        // Side panel Row 1 actions: Ref Toggle / Clear Compare, Locate Ocean, Highlight
+        if(not(handled) and { st.layout.btn_tree_cmp.width > 1.0f32 } and { pt_in(st.layout.btn_tree_cmp, mx, my) }) {
+            if(st.tree_cmp_clade_id > 0i32) {
+                st.tree_cmp_clade_id = 0i32;
+            } else {
+                st.tree_cmp_root = if(st.tree_cmp_root != 0i32) { 0i32 } else { 1i32 };
+                st.tree_morph_playing = 0i32;
+                st.tree_morph_t = 1.0f32;
+            };
+            handled = true;
+        };
+        if(not(handled) and { st.layout.btn_tree_locate.width > 1.0f32 } and { pt_in(st.layout.btn_tree_locate, mx, my) }) {
+            act = UI_ACT_LOCATE_CLADE;
+            handled = true;
+        };
+        if(not(handled) and { st.layout.btn_tree_hilite.width > 1.0f32 } and { pt_in(st.layout.btn_tree_hilite, mx, my) }) {
+            act = UI_ACT_HIGHLIGHT_CLADE;
+            handled = true;
+        };
+
+        // Side panel Row 2 actions: Resurrect / Edit [B], Save to Zoo
+        if(not(handled) and { st.layout.btn_tree_resurrect.width > 1.0f32 } and { pt_in(st.layout.btn_tree_resurrect, mx, my) }) {
+            let sid = st.tree_sel_clade_id;
+            if(tree_find_index_by_id(tw, sid) >= 0i32) {
+                load_designer_from_clade(st, tw, sid);
+                act = UI_ACT_TREE_RESURRECT;
+            };
+            handled = true;
+        };
+        if(not(handled) and { st.layout.btn_tree_zoo.width > 1.0f32 } and { pt_in(st.layout.btn_tree_zoo, mx, my) }) {
+            if(tree_find_index_by_id(tw, st.tree_sel_clade_id) >= 0i32) {
+                act = UI_ACT_TREE_SAVE_ZOO;
+            };
+            handled = true;
+        };
+
+        // Clicking a mini-pill in the Ancestor Chain Strip selects it
+        if(not(handled) and { st.tree_sel_clade_id > 0i32 }) {
+            let (chain_rects, chain_ids) = compute_chain_layout(st, tw, st.tree_sel_clade_id);
+            let clen = Vec::len(&chain_rects);
+            for(0usize..clen) {
+                k =>
+                    if(not(handled)) {
+                        let cr = *Vec::index(&chain_rects, k);
+                        if(cr.width > 1.0f32 and { pt_in(cr, mx, my) }) {
+                            let cid = *Vec::index(&chain_ids, k);
+                            if(cid > 0i32) {
+                                st.tree_sel_clade_id = cid;
+                                st.tree_morph_playing = 0i32;
+                                st.tree_morph_t = 1.0f32;
+                                if(st.tree_cmp_clade_id == cid) { st.tree_cmp_clade_id = 0i32; };
+                            };
+                            handled = true;
+                        };
+                    };
+            };
+        };
+
+        // Start potential pan drag / click inside plot
+        if(not(handled) and { pt_in(st.layout.tree_plot, mx, my) }) {
+            if(not(left_down)) {
+                let picked = pick_clade_at_current(st, tw, mx, my);
+                if(picked > 0i32) {
+                    st.tree_sel_clade_id = picked;
+                    st.tree_morph_playing = 0i32;
+                    st.tree_morph_t = 1.0f32;
+                    if(st.tree_cmp_clade_id == picked) { st.tree_cmp_clade_id = 0i32; };
+                };
+            } else {
+                st.tree_dragging     = 1i32;
+                st.tree_drag_start_x = mx;
+                st.tree_drag_start_y = my;
+            };
+        };
+
+        act
+    } else {
+        UI_ACT_CONSUMED
+    }
+}
+
+// ---------------------------------------------------------------- Public Entry Point 3: export_tree_png (2x High-Res 2760x1540)
+
+pub fn export_tree_png(st: &mut UiState, ctx: &mut DrawCtx, tw: &TreeWorld, path: &str) -> i32 {
+    if(path.as_bytes().len() == 0usize) {
+        -1i32
+    } else {
+        let img_w = 2760usize;
+        let img_h = 1540usize;
+        let mut hi_canvas = Canvas::new(img_w, img_h);
+        // Deep abyssal navy backdrop (#040c18)
+        Canvas::clear_all(&mut hi_canvas, rgba(4.0f32 / 255.0f32, 12.0f32 / 255.0f32, 24.0f32 / 255.0f32, 1.0f32));
+
+        // Swap canvas in place so we reuse ctx.fonts & ctx.cache directly with ZERO reload!
+        let saved_canvas = replace(&mut ctx.canvas, hi_canvas);
+        let saved_scale  = ctx.scale;
+        let saved_clip   = ctx.clip;
+
+        ctx.scale = 2.0f32;
+        ctx.clip  = Rect::new(0.0f32, 0.0f32, img_w as f32, img_h as f32);
+
+        // Save live UI state, render clean 1380x770 Tree / Muller / Spindle / Food Web at 2x scale
+        let saved_show  = st.show_tree;
+        let saved_w     = st.width;
+        let saved_h     = st.height;
+        let saved_mx    = st.mouse_x;
+        let saved_my    = st.mouse_y;
+        let saved_mplay = st.tree_morph_playing;
+        let saved_tip   = String::from_str(String::as_str(&st.tooltip));
+
+        st.show_tree          = 1i32;
+        st.width              = 1380u32;
+        st.height             = 770u32;
+        st.mouse_x            = -9999.0f32;
+        st.mouse_y            = -9999.0f32;
+        st.tree_morph_playing = 0i32;
+        st.tooltip            = String::new();
+        compute_layout(st);
+
+        draw_tree_modal(ctx, st, tw);
+        let res = write_canvas_png(ctx, path);
+
+        // Restore live canvas & UI state
+        discard(replace(&mut ctx.canvas, saved_canvas));
+        ctx.scale = saved_scale;
+        ctx.clip  = saved_clip;
+
+        st.show_tree          = saved_show;
+        st.width              = saved_w;
+        st.height             = saved_h;
+        st.mouse_x            = saved_mx;
+        st.mouse_y            = saved_my;
+        st.tree_morph_playing = saved_mplay;
+        st.tooltip            = saved_tip;
+        compute_layout(st);
+
+        res
+    }
+}

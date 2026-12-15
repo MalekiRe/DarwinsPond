@@ -1,0 +1,914 @@
+// Pelagic Observatory — Pure-Glorious `covey_ui` Drawing Context, TrueType FontSet,
+// Obsidian-Glass UI Primitives & Formatting Utilities
+
+use std::vec::{Vec};
+use std::text::{String};
+use std::fs;
+use std::host::{run_host, FileRead, FileWrite};
+use std::intrinsics::{ptr_const, ptr_address};
+
+use covey_ui::layout::{Rect, Color, Vec2, CornerRadius, BorderWidth};
+use covey_ui::raster::{
+    Canvas, ClipGuard, TtfFont, GlyphCache,
+    draw_builtin_text, draw_ttf_text, draw_ttf_text_rotated, write_png
+};
+use covey_ui::vector::{
+    draw_line, draw_line_dashed, draw_capsule, draw_capsule_tapered, draw_capsule_outline_dashed,
+    draw_circle, draw_ring, draw_ring_dashed, draw_arc, draw_polyline,
+    draw_cubic_bezier, draw_cubic_bezier_gradient, draw_area_chart, draw_area_chart_gradient,
+    fill_polygon, fill_polygon_linear_gradient, stroke_polygon, fill_circle_radial_gradient
+};
+
+// ---------------------------------------------------------------- Font IDs & System Paths
+
+pub const FONT_SANS: u16      = 0u16;
+pub const FONT_BOLD: u16      = 1u16;
+pub const FONT_ITALIC: u16    = 2u16;
+pub const FONT_MONO: u16      = 3u16;
+pub const FONT_MONO_BOLD: u16 = 4u16;
+
+// Verified system TrueType font paths (NotoSans primary, DejaVuSans fallback)
+pub const FONT_PATH_SANS: &'static str      = "/usr/share/fonts/noto/NotoSans-Regular.ttf";
+pub const FONT_PATH_BOLD: &'static str      = "/usr/share/fonts/noto/NotoSans-Bold.ttf";
+pub const FONT_PATH_ITALIC: &'static str    = "/usr/share/fonts/noto/NotoSans-Italic.ttf";
+pub const FONT_PATH_MONO: &'static str      = "/usr/share/fonts/noto/NotoSansMono-Regular.ttf";
+pub const FONT_PATH_MONO_BOLD: &'static str = "/usr/share/fonts/noto/NotoSansMono-Bold.ttf";
+
+pub const FONT_FALLBACK_SANS: &'static str      = "/usr/share/fonts/TTF/DejaVuSans.ttf";
+pub const FONT_FALLBACK_BOLD: &'static str      = "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf";
+pub const FONT_FALLBACK_ITALIC: &'static str    = "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf";
+pub const FONT_FALLBACK_MONO: &'static str      = "/usr/share/fonts/TTF/DejaVuSansMono.ttf";
+pub const FONT_FALLBACK_MONO_BOLD: &'static str = "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf";
+
+// ---------------------------------------------------------------- Math & Color Helpers
+
+#[inline(always)]
+pub fn min_f32(a: f32, b: f32) -> f32 { if(a < b) { a } else { b } }
+
+#[inline(always)]
+pub fn max_f32(a: f32, b: f32) -> f32 { if(a > b) { a } else { b } }
+
+#[inline(always)]
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { min_f32(max_f32(x, lo), hi) }
+
+#[inline(always)]
+fn f32_to_u8(v: f32) -> u8 {
+    let c = clamp_f32(v, 0.0f32, 1.0f32);
+    (c * 255.0f32 + 0.5f32) as u8
+}
+
+#[inline(always)]
+pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
+    Color::rgba(f32_to_u8(r), f32_to_u8(g), f32_to_u8(b), f32_to_u8(a))
+}
+
+#[inline(always)]
+pub fn rgb(r: f32, g: f32, b: f32) -> Color {
+    Color::rgba(f32_to_u8(r), f32_to_u8(g), f32_to_u8(b), 255u8)
+}
+
+#[inline(always)]
+pub fn with_alpha(c: Color, a: f32) -> Color {
+    Color::rgba(c.r, c.g, c.b, f32_to_u8(a))
+}
+
+#[inline(always)]
+pub fn bw_all(px: f32) -> BorderWidth {
+    let w = max_f32(1.0f32, round(px)) as u16;
+    BorderWidth { left: w, right: w, top: w, bottom: w, between: 0u16 }
+}
+
+// ---------------------------------------------------------------- Geometry & Formatting Helpers
+
+#[inline(always)]
+pub fn pt_in(r: Rect, x: f32, y: f32) -> Bool {
+    x >= r.x and { x <= r.x + r.width } and { y >= r.y } and { y <= r.y + r.height }
+}
+
+#[inline(always)]
+pub fn slider_t_from_x(r: Rect, mx: f32) -> f32 {
+    let x0 = r.x + 8.0f32;
+    let x1 = r.x + r.width - 8.0f32;
+    let denom = x1 - x0;
+    if(denom < 1.0f32) { 0.0f32 } else { clamp_f32((mx - x0) / denom, 0.0f32, 1.0f32) }
+}
+
+fn push_u64_digits(out: &mut String, n: u64) {
+    if(n == 0u64) {
+        String::push(out, '0');
+    } else {
+        let mut rev: Vec<u8> = Vec::with_capacity(24usize);
+        let mut v = n;
+        while({ v > 0u64 }) {
+            Vec::push(&mut rev, ((v % 10u64) + 48u64) as u8);
+            v = v / 10u64
+        };
+        let mut i = Vec::len(&rev);
+        while({ i > 0usize }) {
+            i = i - 1usize;
+            String::push(out, (*Vec::index(&rev, i)) as char);
+        }
+    }
+}
+
+pub fn fmt_u64(v: u64) -> String {
+    let mut s = String::new();
+    push_u64_digits(&mut s, v);
+    s
+}
+
+pub fn fmt_i64(v: i64) -> String {
+    let mut s = String::new();
+    if(v < 0i64) {
+        String::push(&mut s, '-');
+        let mag = if(v == -9223372036854775807i64 - 1i64) {
+            9223372036854775808u64
+        } else {
+            (0i64 - v) as u64
+        };
+        push_u64_digits(&mut s, mag);
+    } else {
+        push_u64_digits(&mut s, v as u64);
+    };
+    s
+}
+
+pub fn fmt_i32(v: i32) -> String {
+    fmt_i64(v as i64)
+}
+
+pub fn fmt_f1(v: f32) -> String {
+    let mut s = String::new();
+    let neg = v < 0.0f32;
+    let mag = if(neg) { 0.0f32 - v } else { v };
+    let scaled = floor(mag * 10.0f32 + 0.5f32) as u64;
+    if(neg and { scaled > 0u64 }) { String::push(&mut s, '-'); };
+    push_u64_digits(&mut s, scaled / 10u64);
+    String::push(&mut s, '.');
+    String::push(&mut s, (((scaled % 10u64) + 48u64) as u8) as char);
+    s
+}
+
+pub fn fmt_f2(v: f32) -> String {
+    let mut s = String::new();
+    let neg = v < 0.0f32;
+    let mag = if(neg) { 0.0f32 - v } else { v };
+    let scaled = floor(mag * 100.0f32 + 0.5f32) as u64;
+    if(neg and { scaled > 0u64 }) { String::push(&mut s, '-'); };
+    push_u64_digits(&mut s, scaled / 100u64);
+    String::push(&mut s, '.');
+    let frac = scaled % 100u64;
+    String::push(&mut s, (((frac / 10u64) + 48u64) as u8) as char);
+    String::push(&mut s, (((frac % 10u64) + 48u64) as u8) as char);
+    s
+}
+
+pub fn fmt_pct(frac: f32) -> String {
+    let p = floor(clamp_f32(frac, 0.0f32, 99.99f32) * 100.0f32 + 0.5f32) as i64;
+    let mut s = fmt_i64(p);
+    String::push(&mut s, '%');
+    s
+}
+
+pub fn fmt_k(v: i32) -> String {
+    let neg = v < 0i32;
+    let mag = if(neg) { (0i64 - (v as i64)) as i32 } else { v };
+    if(mag >= 1000000i32) {
+        let mut s = if(neg) { String::from_str("-") } else { String::new() };
+        let m = fmt_f1((mag as f32) / 1000000.0f32);
+        String::push_str(&mut s, String::as_str(&m));
+        String::push(&mut s, 'M');
+        s
+    } else if(mag >= 1000i32) {
+        let mut s = if(neg) { String::from_str("-") } else { String::new() };
+        let k = fmt_f1((mag as f32) / 1000.0f32);
+        String::push_str(&mut s, String::as_str(&k));
+        String::push(&mut s, 'k');
+        s
+    } else {
+        fmt_i32(v)
+    }
+}
+
+pub fn format_sim_time(sim_min: f32) -> String {
+    let total_m = if(sim_min > 0.0f32) { sim_min as i32 } else { 0i32 };
+    let days = total_m / 1440i32;
+    let hrs = (total_m % 1440i32) / 60i32;
+    let mins = total_m % 60i32;
+    let mut s = String::new();
+    if(days > 0i32) {
+        let ds = fmt_i32(days);
+        let hs = fmt_i32(hrs);
+        let ms = fmt_i32(mins);
+        String::push_str(&mut s, String::as_str(&ds));
+        String::push_str(&mut s, "d ");
+        String::push_str(&mut s, String::as_str(&hs));
+        String::push_str(&mut s, "h ");
+        String::push_str(&mut s, String::as_str(&ms));
+        String::push(&mut s, 'm');
+    } else if(hrs > 0i32) {
+        let hs = fmt_i32(hrs);
+        let ms = fmt_i32(mins);
+        String::push_str(&mut s, String::as_str(&hs));
+        String::push_str(&mut s, "h ");
+        String::push_str(&mut s, String::as_str(&ms));
+        String::push(&mut s, 'm');
+    } else {
+        let ms = fmt_i32(mins);
+        String::push_str(&mut s, String::as_str(&ms));
+        String::push(&mut s, 'm');
+    };
+    s
+}
+
+// ---------------------------------------------------------------- FontSet
+
+fn load_ttf_with_fallback(primary: &str, fallback: &str) -> Option<TtfFont> {
+    let bytes = run_host(fn() -> Vec<u8> / {FileRead} {
+        let b1 = fs::read(primary) else { Vec::new() };
+        if(Vec::len(&b1) > 0usize) {
+            b1
+        } else {
+            fs::read(fallback) else { Vec::new() }
+        }
+    });
+    if(Vec::len(&bytes) == 0usize) { None } else { TtfFont::parse(bytes) }
+}
+
+pub struct FontSet {
+    pub sans: Option<TtfFont>,
+    pub bold: Option<TtfFont>,
+    pub italic: Option<TtfFont>,
+    pub mono: Option<TtfFont>,
+    pub mono_bold: Option<TtfFont>
+}
+
+impl FontSet {
+    pub fn load_system() -> FontSet {
+        FontSet {
+            sans: load_ttf_with_fallback(FONT_PATH_SANS, FONT_FALLBACK_SANS),
+            bold: load_ttf_with_fallback(FONT_PATH_BOLD, FONT_FALLBACK_BOLD),
+            italic: load_ttf_with_fallback(FONT_PATH_ITALIC, FONT_FALLBACK_ITALIC),
+            mono: load_ttf_with_fallback(FONT_PATH_MONO, FONT_FALLBACK_MONO),
+            mono_bold: load_ttf_with_fallback(FONT_PATH_MONO_BOLD, FONT_FALLBACK_MONO_BOLD)
+        }
+    }
+
+    pub fn get(fs: &FontSet, font_id: u16) -> Option<&TtfFont> {
+        let primary = if(font_id == FONT_BOLD) { &fs.bold }
+        else if(font_id == FONT_ITALIC) { &fs.italic }
+        else if(font_id == FONT_MONO) { &fs.mono }
+        else if(font_id == FONT_MONO_BOLD) { &fs.mono_bold }
+        else { &fs.sans };
+        match(primary) {
+            &Some(f) => Some(f),
+            &None => match(&fs.sans) {
+                &Some(f) => Some(f),
+                &None => None
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- DrawCtx
+
+pub struct DrawCtx {
+    pub canvas: Canvas,
+    pub scale: f32,
+    pub fonts: FontSet,
+    pub cache: GlyphCache,
+    pub clip: Rect
+}
+
+impl DrawCtx {
+    pub fn new(width: usize, height: usize) -> DrawCtx {
+        let w = if(width < 1usize) { 1usize } else { width };
+        let h = if(height < 1usize) { 1usize } else { height };
+        let mut c = Canvas::new(w, h);
+        Canvas::clear_transparent(&mut c);
+        DrawCtx {
+            canvas: c,
+            scale: 1.0f32,
+            fonts: FontSet::load_system(),
+            cache: GlyphCache::new(4096usize),
+            clip: Rect::new(0.0f32, 0.0f32, w as f32, h as f32)
+        }
+    }
+
+    pub fn new_with_fonts(width: usize, height: usize, scale: f32, fonts: FontSet) -> DrawCtx {
+        let w = if(width < 1usize) { 1usize } else { width };
+        let h = if(height < 1usize) { 1usize } else { height };
+        let mut c = Canvas::new(w, h);
+        Canvas::clear_transparent(&mut c);
+        DrawCtx {
+            canvas: c,
+            scale: if(scale > 0.0f32) { scale } else { 1.0f32 },
+            fonts: fonts,
+            cache: GlyphCache::new(4096usize),
+            clip: Rect::new(0.0f32, 0.0f32, w as f32, h as f32)
+        }
+    }
+
+    pub fn resize(ctx: &mut DrawCtx, width: usize, height: usize) {
+        let w = if(width < 1usize) { 1usize } else { width };
+        let h = if(height < 1usize) { 1usize } else { height };
+        if(ctx.canvas.width != w or { ctx.canvas.height != h }) {
+            let mut c = Canvas::new(w, h);
+            Canvas::clear_transparent(&mut c);
+            ctx.canvas = c;
+        };
+        ctx.clip = Rect::new(0.0f32, 0.0f32, w as f32, h as f32);
+    }
+
+    pub fn clear(ctx: &mut DrawCtx) {
+        Canvas::clear_transparent(&mut ctx.canvas);
+        ctx.clip = Rect::new(0.0f32, 0.0f32, ctx.canvas.width as f32, ctx.canvas.height as f32);
+    }
+
+    pub fn pixels_ptr(ctx: &DrawCtx) -> u64 {
+        ptr_address(ptr_const(Vec::as_mut_ptr(&ctx.canvas.pixels))) as u64
+    }
+
+    pub fn pixels_bytes(ctx: &DrawCtx) -> u64 {
+        ((ctx.canvas.width * ctx.canvas.height) as u64) * 4u64
+    }
+}
+
+// ---------------------------------------------------------------- Coordinate Scaling & Clips
+
+#[inline(always)]
+pub fn scale_rect(ctx: &DrawCtx, r: Rect) -> Rect {
+    let s = ctx.scale;
+    Rect::new(r.x * s, r.y * s, r.width * s, r.height * s)
+}
+
+#[inline(always)]
+pub fn scale_pt(ctx: &DrawCtx, x: f32, y: f32) -> Vec2 {
+    let s = ctx.scale;
+    Vec2::new(x * s, y * s)
+}
+
+pub fn push_clip(ctx: &mut DrawCtx, rect: Rect) -> ClipGuard {
+    let sr = scale_rect(ctx, rect);
+    Canvas::push_clip(&mut ctx.canvas, sr)
+}
+
+pub fn pop_clip(ctx: &mut DrawCtx, guard: ClipGuard) {
+    Canvas::pop_clip(&mut ctx.canvas, guard);
+}
+
+pub fn write_canvas_png(ctx: &DrawCtx, path: &str) -> i32 {
+    run_host(fn() -> i32 / {FileWrite} {
+        match(write_png(path, &ctx.canvas)) {
+            Ok(_) => 0i32,
+            Err(_) => -1i32
+        }
+    })
+}
+
+// ---------------------------------------------------------------- Scaled Primitive Wrappers
+
+pub fn fill_rrect(ctx: &mut DrawCtx, r: Rect, rad: f32, col: Color) {
+    let sr = scale_rect(ctx, r);
+    Canvas::fill_rounded_rect(&mut ctx.canvas, sr, col, CornerRadius::all(rad * ctx.scale), ctx.clip);
+}
+
+pub fn stroke_rrect(ctx: &mut DrawCtx, r: Rect, rad: f32, thickness: f32, col: Color) {
+    let sr = scale_rect(ctx, r);
+    Canvas::stroke_rounded_rect(
+        &mut ctx.canvas,
+        sr,
+        bw_all(thickness * ctx.scale),
+        col,
+        CornerRadius::all(rad * ctx.scale),
+        ctx.clip
+    );
+}
+
+pub fn fill_rrect_grad(
+    ctx: &mut DrawCtx, r: Rect, rad: f32,
+    x0: f32, y0: f32, c0: Color, x1: f32, y1: f32, c1: Color
+) {
+    let s = ctx.scale;
+    let sr = scale_rect(ctx, r);
+    Canvas::fill_rounded_rect_linear_gradient(
+        &mut ctx.canvas, sr, CornerRadius::all(rad * s),
+        x0 * s, y0 * s, c0, x1 * s, y1 * s, c1, ctx.clip
+    );
+}
+
+pub fn stroke_rrect_grad(
+    ctx: &mut DrawCtx, r: Rect, rad: f32, thickness: f32,
+    x0: f32, y0: f32, c0: Color, x1: f32, y1: f32, c1: Color
+) {
+    let s = ctx.scale;
+    let sr = scale_rect(ctx, r);
+    Canvas::stroke_rounded_rect_linear_gradient(
+        &mut ctx.canvas, sr, bw_all(thickness * s), CornerRadius::all(rad * s),
+        x0 * s, y0 * s, c0, x1 * s, y1 * s, c1, ctx.clip
+    );
+}
+
+pub fn line(ctx: &mut DrawCtx, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, col: Color) {
+    let s = ctx.scale;
+    draw_line(&mut ctx.canvas, Vec2::new(x0 * s, y0 * s), Vec2::new(x1 * s, y1 * s), thickness * s, col, ctx.clip);
+}
+
+pub fn line_dashed(
+    ctx: &mut DrawCtx, x0: f32, y0: f32, x1: f32, y1: f32,
+    thickness: f32, dash_len: f32, gap_len: f32, phase: f32, col: Color
+) {
+    let s = ctx.scale;
+    draw_line_dashed(
+        &mut ctx.canvas,
+        Vec2::new(x0 * s, y0 * s), Vec2::new(x1 * s, y1 * s),
+        thickness * s, dash_len * s, gap_len * s, phase * s, col, ctx.clip
+    );
+}
+
+pub fn circle(ctx: &mut DrawCtx, cx: f32, cy: f32, radius: f32, col: Color) {
+    let s = ctx.scale;
+    draw_circle(&mut ctx.canvas, Vec2::new(cx * s, cy * s), radius * s, col, ctx.clip);
+}
+
+pub fn ring(ctx: &mut DrawCtx, cx: f32, cy: f32, radius: f32, thickness: f32, col: Color) {
+    let s = ctx.scale;
+    draw_ring(&mut ctx.canvas, Vec2::new(cx * s, cy * s), radius * s, thickness * s, col, ctx.clip);
+}
+
+pub fn ring_dashed(
+    ctx: &mut DrawCtx, cx: f32, cy: f32, radius: f32,
+    thickness: f32, dash_len: f32, gap_len: f32, phase: f32, col: Color
+) {
+    let s = ctx.scale;
+    draw_ring_dashed(
+        &mut ctx.canvas, cx * s, cy * s, radius * s,
+        thickness * s, dash_len * s, gap_len * s, phase * s, col, ctx.clip
+    );
+}
+
+pub fn arc(
+    ctx: &mut DrawCtx, cx: f32, cy: f32, radius: f32,
+    start_rad: f32, end_rad: f32, thickness: f32, col: Color
+) {
+    let s = ctx.scale;
+    draw_arc(&mut ctx.canvas, Vec2::new(cx * s, cy * s), radius * s, start_rad, end_rad, thickness * s, col, ctx.clip);
+}
+
+pub fn capsule(ctx: &mut DrawCtx, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, col: Color) {
+    let s = ctx.scale;
+    draw_capsule(&mut ctx.canvas, Vec2::new(x0 * s, y0 * s), Vec2::new(x1 * s, y1 * s), radius * s, col, ctx.clip);
+}
+
+pub fn capsule_tapered(
+    ctx: &mut DrawCtx, x0: f32, y0: f32, r0: f32, x1: f32, y1: f32, r1: f32, col: Color
+) {
+    let s = ctx.scale;
+    draw_capsule_tapered(
+        &mut ctx.canvas, Vec2::new(x0 * s, y0 * s), r0 * s,
+        Vec2::new(x1 * s, y1 * s), r1 * s, col, ctx.clip
+    );
+}
+
+pub fn capsule_outline_dashed(
+    ctx: &mut DrawCtx, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32,
+    thickness: f32, dash_len: f32, gap_len: f32, phase: f32, col: Color
+) {
+    let s = ctx.scale;
+    draw_capsule_outline_dashed(
+        &mut ctx.canvas,
+        Vec2::new(x0 * s, y0 * s), Vec2::new(x1 * s, y1 * s),
+        radius * s, thickness * s, dash_len * s, gap_len * s, phase * s, col, ctx.clip
+    );
+}
+
+fn scale_pts(ctx: &DrawCtx, pts: &Vec<Vec2>) -> Vec<Vec2> {
+    let s = ctx.scale;
+    let n = Vec::len(pts);
+    let mut out: Vec<Vec2> = Vec::with_capacity(n);
+    for(0usize..n) {
+        i =>
+            let p = *Vec::index(pts, i);
+            Vec::push(&mut out, Vec2::new(p.x * s, p.y * s));
+    };
+    out
+}
+
+pub fn polyline(ctx: &mut DrawCtx, pts: &Vec<Vec2>, thickness: f32, col: Color) {
+    let spts = scale_pts(ctx, pts);
+    draw_polyline(&mut ctx.canvas, &spts, thickness * ctx.scale, col, ctx.clip);
+}
+
+pub fn bezier(
+    ctx: &mut DrawCtx, p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, thickness: f32, col: Color
+) {
+    let s = ctx.scale;
+    draw_cubic_bezier(
+        &mut ctx.canvas,
+        Vec2::new(p0.x * s, p0.y * s), Vec2::new(p1.x * s, p1.y * s),
+        Vec2::new(p2.x * s, p2.y * s), Vec2::new(p3.x * s, p3.y * s),
+        thickness * s, col, ctx.clip
+    );
+}
+
+pub fn bezier_grad(
+    ctx: &mut DrawCtx, p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2,
+    thickness: f32, c0: Color, c1: Color
+) {
+    let s = ctx.scale;
+    draw_cubic_bezier_gradient(
+        &mut ctx.canvas,
+        Vec2::new(p0.x * s, p0.y * s), Vec2::new(p1.x * s, p1.y * s),
+        Vec2::new(p2.x * s, p2.y * s), Vec2::new(p3.x * s, p3.y * s),
+        thickness * s, c0, c1, ctx.clip
+    );
+}
+
+pub fn area_chart(
+    ctx: &mut DrawCtx, pts: &Vec<Vec2>, baseline_y: f32,
+    fill_col: Color, stroke_col: Color, stroke_thickness: f32
+) {
+    let spts = scale_pts(ctx, pts);
+    draw_area_chart(
+        &mut ctx.canvas, &spts, baseline_y * ctx.scale,
+        fill_col, stroke_col, stroke_thickness * ctx.scale, ctx.clip
+    );
+}
+
+pub fn area_chart_grad(
+    ctx: &mut DrawCtx, pts: &Vec<Vec2>, baseline_y: f32, c_top: Color, c_bot: Color
+) {
+    let spts = scale_pts(ctx, pts);
+    draw_area_chart_gradient(&mut ctx.canvas, &spts, baseline_y * ctx.scale, c_top, c_bot, ctx.clip);
+}
+
+pub fn poly_fill(ctx: &mut DrawCtx, pts: &Vec<Vec2>, col: Color) {
+    let spts = scale_pts(ctx, pts);
+    fill_polygon(&mut ctx.canvas, &spts, col, ctx.clip);
+}
+
+pub fn poly_fill_grad(
+    ctx: &mut DrawCtx, pts: &Vec<Vec2>,
+    x0: f32, y0: f32, c0: Color, x1: f32, y1: f32, c1: Color
+) {
+    let s = ctx.scale;
+    let spts = scale_pts(ctx, pts);
+    fill_polygon_linear_gradient(
+        &mut ctx.canvas, &spts, x0 * s, y0 * s, c0, x1 * s, y1 * s, c1, ctx.clip
+    );
+}
+
+pub fn poly_stroke(ctx: &mut DrawCtx, pts: &Vec<Vec2>, thickness: f32, col: Color) {
+    let spts = scale_pts(ctx, pts);
+    stroke_polygon(&mut ctx.canvas, &spts, thickness * ctx.scale, col, ctx.clip);
+}
+
+pub fn circle_radial_grad(
+    ctx: &mut DrawCtx, cx: f32, cy: f32,
+    r_inner: f32, c_inner: Color, r_outer: f32, c_outer: Color
+) {
+    let s = ctx.scale;
+    fill_circle_radial_gradient(
+        &mut ctx.canvas, cx * s, cy * s, r_inner * s, c_inner, r_outer * s, c_outer, ctx.clip
+    );
+}
+
+pub fn blit_argb_rrect(
+    ctx: &mut DrawCtx, src: &Vec<u32>, sw: i32, sh: i32, dst: Rect, rad: f32
+) {
+    let sr = scale_rect(ctx, dst);
+    Canvas::blit_argb_rounded(&mut ctx.canvas, src, sw, sh, sr, rad * ctx.scale, ctx.clip);
+}
+
+// ---------------------------------------------------------------- Text Measurement & Rendering
+
+fn str_to_bytes_vec(text: &str) -> Vec<u8> {
+    let raw = text.as_bytes();
+    let n = raw.len();
+    let mut buf: Vec<u8> = Vec::with_capacity(n);
+    for(0usize..n) { i => Vec::push(&mut buf, raw[i]); };
+    buf
+}
+
+pub fn text_line_height(ctx: &DrawCtx, font_id: u16, size_px: f32) -> f32 {
+    match(FontSet::get(&ctx.fonts, font_id)) {
+        Some(font) => TtfFont::line_height(font, size_px),
+        None => size_px * 1.25f32
+    }
+}
+
+pub fn text_ascent(ctx: &DrawCtx, font_id: u16, size_px: f32) -> f32 {
+    match(FontSet::get(&ctx.fonts, font_id)) {
+        Some(font) => TtfFont::ascent(font, size_px),
+        None => size_px * 0.85f32
+    }
+}
+
+// Returns logical text width (unscaled UI pixels).
+pub fn measure_text(ctx: &DrawCtx, font_id: u16, size_px: f32, text: &str) -> f32 {
+    let buf = str_to_bytes_vec(text);
+    let n = Vec::len(&buf);
+    if(n == 0usize) {
+        0.0f32
+    } else {
+        match(FontSet::get(&ctx.fonts, font_id)) {
+            Some(font) =>
+                let (w, _) = TtfFont::measure_slice(font, &buf, 0usize, n, size_px);
+                w,
+            None => (n as f32) * max_f32(4.0f32, size_px * 0.5f32)
+        }
+    }
+}
+
+// Draws text with top-left `(x, y)` in logical UI coordinates (automatically scaled by `ctx.scale`).
+pub fn draw_text(
+    ctx: &mut DrawCtx, font_id: u16, size_px: f32, x: f32, y: f32, text: &str, color: Color
+) {
+    let buf = str_to_bytes_vec(text);
+    let n = Vec::len(&buf);
+    if(n == 0usize or { color.a == 0u8 } or { size_px <= 0.0f32 }) { () } else {
+        let s = ctx.scale;
+        let scaled_sz = size_px * s;
+        let sx = x * s;
+        let sy = y * s;
+        let clip = ctx.clip;
+        match(FontSet::get(&ctx.fonts, font_id)) {
+            Some(font) =>
+                let lh = TtfFont::line_height(font, scaled_sz);
+                draw_ttf_text(
+                    &mut ctx.canvas, font, &mut ctx.cache, &buf, 0usize, n,
+                    sx, sy, lh, font_id, scaled_sz, 0.0f32, color, clip
+                ),
+            None =>
+                draw_builtin_text(&mut ctx.canvas, &buf, 0usize, n, sx, sy, scaled_sz, color, clip)
+        }
+    }
+}
+
+// Draws text positioned by its typographic baseline `(x, baseline_y)` (1:1 Cairo `cairo_move_to` equivalent).
+pub fn draw_text_baseline(
+    ctx: &mut DrawCtx, font_id: u16, size_px: f32, x: f32, baseline_y: f32, text: &str, color: Color
+) {
+    let asc = text_ascent(ctx, font_id, size_px);
+    draw_text(ctx, font_id, size_px, x, baseline_y - asc, text, color);
+}
+
+// Draws text horizontally and vertically centered around `(cx, cy)` in logical UI coordinates.
+pub fn draw_text_centered(
+    ctx: &mut DrawCtx, font_id: u16, size_px: f32, cx: f32, cy: f32, text: &str, color: Color
+) {
+    let tw = measure_text(ctx, font_id, size_px, text);
+    let th = text_line_height(ctx, font_id, size_px);
+    draw_text(ctx, font_id, size_px, cx - tw * 0.5f32, cy - th * 0.5f32, text, color);
+}
+
+// Draws text right-aligned to `right_x`, with top `y` in logical UI coordinates.
+pub fn draw_text_right(
+    ctx: &mut DrawCtx, font_id: u16, size_px: f32, right_x: f32, y: f32, text: &str, color: Color
+) {
+    let tw = measure_text(ctx, font_id, size_px, text);
+    draw_text(ctx, font_id, size_px, right_x - tw, y, text, color);
+}
+
+// Draws text right-aligned to `right_x` at baseline `baseline_y`.
+pub fn draw_text_right_baseline(
+    ctx: &mut DrawCtx, font_id: u16, size_px: f32, right_x: f32, baseline_y: f32, text: &str, color: Color
+) {
+    let tw = measure_text(ctx, font_id, size_px, text);
+    draw_text_baseline(ctx, font_id, size_px, right_x - tw, baseline_y, text, color);
+}
+
+// Draws text strictly clipped to `clip_rect` (logical UI coordinates).
+pub fn draw_text_clipped(
+    ctx: &mut DrawCtx, clip_rect: Rect, font_id: u16, size_px: f32,
+    x: f32, y: f32, text: &str, color: Color
+) {
+    let guard = push_clip(ctx, clip_rect);
+    draw_text(ctx, font_id, size_px, x, y, text, color);
+    pop_clip(ctx, guard);
+}
+
+// Draws rotated TrueType text around `(x, y)` in logical UI coordinates.
+pub fn draw_text_rotated(
+    ctx: &mut DrawCtx, font_id: u16, size_px: f32,
+    x: f32, y: f32, angle_rad: f32, text: &str, color: Color
+) {
+    if(color.a == 0u8 or { size_px <= 0.0f32 }) { () } else {
+        let s = ctx.scale;
+        let scaled_sz = size_px * s;
+        let clip = ctx.clip;
+        match(FontSet::get(&ctx.fonts, font_id)) {
+            Some(font) =>
+                draw_ttf_text_rotated(
+                    &mut ctx.canvas, font, &mut ctx.cache, text, scaled_sz,
+                    x * s, y * s, angle_rad, color, clip
+                ),
+            None =>
+                draw_text(ctx, font_id, size_px, x, y, text, color)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Pelagic Obsidian-Glass Widgets
+
+// Default obsidian-glass panel border accent
+pub fn glass_border_default() -> Color {
+    rgba(0.36f32, 0.84f32, 1.00f32, 0.30f32)
+}
+
+// Obsidian-glass panel matching `pelagic_ui.c`: soft drop shadow, vertical deep-ocean linear
+// gradient, crisp 1px top inner specular sheen, and subtle outer border.
+pub fn draw_glass_panel_alpha(
+    ctx: &mut DrawCtx, rect: Rect, rad: f32, alpha: f32, border_col: Color
+) {
+    // 1. Soft drop shadow
+    let shadow = Rect::new(rect.x - 1.5f32, rect.y + 2.0f32, rect.width + 3.0f32, rect.height + 3.0f32);
+    fill_rrect(ctx, shadow, rad + 1.5f32, rgba(0.01f32, 0.03f32, 0.06f32, 0.44f32));
+
+    // 2. Obsidian-glass vertical linear gradient fill
+    let a_top = clamp_f32(alpha, 0.0f32, 0.98f32);
+    let a_bot = min_f32(0.98f32, a_top + 0.06f32);
+    fill_rrect_grad(
+        ctx, rect, rad,
+        rect.x, rect.y, rgba(0.055f32, 0.115f32, 0.195f32, a_top),
+        rect.x, rect.y + rect.height, rgba(0.025f32, 0.062f32, 0.115f32, a_bot)
+    );
+
+    // 3. Crisp 1px top inner sheen highlight
+    if(rect.width > rad * 2.0f32 + 4.0f32) {
+        let sx0 = rect.x + max_f32(4.0f32, rad * 0.7f32);
+        let sx1 = rect.x + rect.width - max_f32(4.0f32, rad * 0.7f32);
+        line(ctx, sx0, rect.y + 1.25f32, sx1, rect.y + 1.25f32, 1.0f32, rgba(0.68f32, 0.92f32, 1.00f32, 0.14f32));
+    };
+
+    // 4. Outer subtle border
+    stroke_rrect(ctx, rect, rad, 1.15f32, border_col);
+}
+
+pub fn draw_glass_panel(ctx: &mut DrawCtx, rect: Rect, rad: f32, border_col: Color) {
+    draw_glass_panel_alpha(ctx, rect, rad, 0.84f32, border_col);
+}
+
+pub fn draw_pill_btn_sized(
+    ctx: &mut DrawCtx, rect: Rect, label: &str,
+    active: Bool, hovered: Bool, accent: Color, font_sz: f32
+) {
+    let rad = min_f32(8.0f32, rect.height * 0.42f32);
+    if(active) {
+        fill_rrect(ctx, rect, rad, with_alpha(accent, if(hovered) { 0.34f32 } else { 0.27f32 }));
+        stroke_rrect(ctx, rect, rad, 1.3f32, with_alpha(accent, 0.90f32));
+    } else if(hovered) {
+        fill_rrect(ctx, rect, rad, rgba(1.0f32, 1.0f32, 1.0f32, 0.13f32));
+        stroke_rrect(ctx, rect, rad, 1.0f32, rgba(0.65f32, 0.90f32, 1.0f32, 0.40f32));
+    } else {
+        fill_rrect(ctx, rect, rad, rgba(1.0f32, 1.0f32, 1.0f32, 0.045f32));
+        stroke_rrect(ctx, rect, rad, 1.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.12f32));
+    };
+    if(label.as_bytes().len() > 0usize) {
+        let fid = if(active) { FONT_BOLD } else { FONT_SANS };
+        let tcol = if(active) {
+            rgba(0.96f32, 0.99f32, 1.0f32, 0.98f32)
+        } else {
+            rgba(0.78f32, 0.88f32, 0.96f32, if(hovered) { 0.98f32 } else { 0.86f32 })
+        };
+        draw_text_centered(
+            ctx, fid, font_sz,
+            rect.x + rect.width * 0.5f32, rect.y + rect.height * 0.5f32,
+            label, tcol
+        );
+    };
+}
+
+pub fn draw_pill_btn(
+    ctx: &mut DrawCtx, rect: Rect, label: &str, active: Bool, hovered: Bool, accent: Color
+) {
+    let fsz = clamp_f32(rect.height * 0.42f32, 9.2f32, 11.4f32);
+    draw_pill_btn_sized(ctx, rect, label, active, hovered, accent, fsz);
+}
+
+// Compact progress / trait meter inside `rect`
+pub fn draw_meter(ctx: &mut DrawCtx, rect: Rect, frac: f32, col: Color) {
+    let f = clamp_f32(frac, 0.0f32, 1.0f32);
+    let rad = min_f32(rect.height * 0.5f32, 4.5f32);
+    fill_rrect(ctx, rect, rad, rgba(1.0f32, 1.0f32, 1.0f32, 0.10f32));
+    if(f > 0.01f32) {
+        let fw = min_f32(rect.width, max_f32(rect.height * 0.65f32, rect.width * f));
+        fill_rrect(ctx, Rect::new(rect.x, rect.y, fw, rect.height), rad, with_alpha(col, 0.92f32));
+    };
+}
+
+// Labeled meter matching `pelagic_ui.c` (`label | [=====] | 78%`)
+pub fn draw_labeled_meter(
+    ctx: &mut DrawCtx, x: f32, y: f32, w: f32, label: &str, frac: f32, col: Color
+) {
+    let f = clamp_f32(frac, 0.0f32, 1.0f32);
+    draw_text_baseline(ctx, FONT_SANS, 11.2f32, x, y + 10.0f32, label, rgba(0.78f32, 0.88f32, 0.96f32, 0.92f32));
+    let bx = x + 64.0f32;
+    let bw = max_f32(24.0f32, w - 102.0f32);
+    draw_meter(ctx, Rect::new(bx, y + 2.0f32, bw, 9.0f32), f, col);
+    let pct = fmt_pct(f);
+    draw_text_baseline(
+        ctx, FONT_MONO, 10.2f32, bx + bw + 8.0f32, y + 10.0f32,
+        String::as_str(&pct), rgba(0.72f32, 0.84f32, 0.94f32, 0.88f32)
+    );
+}
+
+// Minimized collapsible pane pill with crisp vector right-chevron `▸`
+pub fn draw_min_pill(
+    ctx: &mut DrawCtx, rect: Rect, label: &str, accent: Color, hovered: Bool
+) {
+    let bcol = if(hovered) { with_alpha(accent, 0.86f32) } else { glass_border_default() };
+    draw_glass_panel_alpha(ctx, rect, 9.0f32, if(hovered) { 0.90f32 } else { 0.80f32 }, bcol);
+
+    // Crisp vector right-chevron
+    let cx = rect.x + 11.0f32;
+    let cy = rect.y + rect.height * 0.5f32;
+    let mut tri: Vec<Vec2> = Vec::with_capacity(3usize);
+    Vec::push(&mut tri, Vec2::new(cx - 2.5f32, cy - 4.0f32));
+    Vec::push(&mut tri, Vec2::new(cx + 3.5f32, cy));
+    Vec::push(&mut tri, Vec2::new(cx - 2.5f32, cy + 4.0f32));
+    poly_fill(ctx, &tri, with_alpha(accent, 0.96f32));
+
+    if(label.as_bytes().len() > 0usize) {
+        let clip_r = Rect::new(
+            rect.x + 18.0f32, rect.y + 1.0f32,
+            max_f32(10.0f32, rect.width - 23.0f32), max_f32(4.0f32, rect.height - 2.0f32)
+        );
+        let mut fsz = 10.6f32;
+        let tw = measure_text(ctx, FONT_BOLD, fsz, label);
+        let max_tw = max_f32(10.0f32, rect.width - 26.0f32);
+        if(tw > max_tw and { tw > 1.0f32 }) {
+            fsz = max_f32(8.8f32, fsz * (max_tw / tw));
+        };
+        let lh = text_line_height(ctx, FONT_BOLD, fsz);
+        draw_text_clipped(
+            ctx, clip_r, FONT_BOLD, fsz,
+            rect.x + 20.0f32, rect.y + (rect.height - lh) * 0.5f32,
+            label, rgba(0.92f32, 0.97f32, 1.0f32, if(hovered) { 1.0f32 } else { 0.94f32 })
+        );
+    };
+}
+
+// Pure-vector pane header control button (zero missing Unicode glyphs!):
+//   kind = 0: Minimize dash (`—`)
+//   kind = 1: Maximize / expand arrows (`⤢`)
+//   kind = 2: Restore inward arrows (`⤡`, highlighted active)
+//   kind = 3: Close cross (`×`)
+pub fn draw_pane_ctrl_btn(ctx: &mut DrawCtx, rect: Rect, kind: i32, hovered: Bool) {
+    if(rect.width < 8.0f32 or { rect.height < 8.0f32 }) { () } else {
+        let rad = min_f32(5.0f32, rect.height * 0.35f32);
+        let active = kind == 2i32;
+        if(active) {
+            fill_rrect(ctx, rect, rad, rgba(0.28f32, 0.88f32, 1.0f32, if(hovered) { 0.34f32 } else { 0.24f32 }));
+            stroke_rrect(ctx, rect, rad, 1.0f32, rgba(0.38f32, 0.92f32, 1.0f32, 0.85f32));
+        } else if(hovered) {
+            let hbg = if(kind == 3i32) {
+                rgba(1.0f32, 0.34f32, 0.38f32, 0.24f32)
+            } else {
+                rgba(1.0f32, 1.0f32, 1.0f32, 0.16f32)
+            };
+            let hbd = if(kind == 3i32) {
+                rgba(1.0f32, 0.48f32, 0.52f32, 0.72f32)
+            } else {
+                rgba(0.62f32, 0.90f32, 1.0f32, 0.55f32)
+            };
+            fill_rrect(ctx, rect, rad, hbg);
+            stroke_rrect(ctx, rect, rad, 1.0f32, hbd);
+        } else {
+            fill_rrect(ctx, rect, rad, rgba(1.0f32, 1.0f32, 1.0f32, 0.05f32));
+            stroke_rrect(ctx, rect, rad, 1.0f32, rgba(1.0f32, 1.0f32, 1.0f32, 0.14f32));
+        };
+
+        let cx = rect.x + rect.width * 0.5f32;
+        let cy = rect.y + rect.height * 0.5f32;
+        let icol = rgba(0.86f32, 0.95f32, 1.0f32, if(hovered or { active }) { 0.98f32 } else { 0.80f32 });
+        let lw = 1.4f32;
+
+        if(kind == 0i32) {
+            // Minimize dash
+            line(ctx, cx - 4.2f32, cy, cx + 4.2f32, cy, lw, icol);
+        } else if(kind == 1i32) {
+            // Expand diagonal outward arrows
+            let d = 4.2f32;
+            line(ctx, cx - d, cy + d, cx + d, cy - d, lw, icol);
+            line(ctx, cx + d - 3.6f32, cy - d, cx + d, cy - d, lw, icol);
+            line(ctx, cx + d, cy - d, cx + d, cy - d + 3.6f32, lw, icol);
+            line(ctx, cx - d + 3.6f32, cy + d, cx - d, cy + d, lw, icol);
+            line(ctx, cx - d, cy + d, cx - d, cy + d - 3.6f32, lw, icol);
+        } else if(kind == 2i32) {
+            // Restore diagonal inward arrows
+            let d = 4.2f32;
+            line(ctx, cx + d, cy - d, cx + 0.8f32, cy - 0.8f32, lw, icol);
+            line(ctx, cx + 4.0f32, cy - 0.8f32, cx + 0.8f32, cy - 0.8f32, lw, icol);
+            line(ctx, cx + 0.8f32, cy - 0.8f32, cx + 0.8f32, cy - 4.0f32, lw, icol);
+            line(ctx, cx - d, cy + d, cx - 0.8f32, cy + 0.8f32, lw, icol);
+            line(ctx, cx - 4.0f32, cy + 0.8f32, cx - 0.8f32, cy + 0.8f32, lw, icol);
+            line(ctx, cx - 0.8f32, cy + 0.8f32, cx - 0.8f32, cy + 4.0f32, lw, icol);
+        } else {
+            // Close cross (X)
+            let d = 3.8f32;
+            line(ctx, cx - d, cy - d, cx + d, cy + d, lw, icol);
+            line(ctx, cx + d, cy - d, cx - d, cy + d, lw, icol);
+        }
+    }
+}

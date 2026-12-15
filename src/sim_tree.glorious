@@ -1,0 +1,2911 @@
+// Pelagic Phylogeny 3.0 — Pure-Glorious Phylogeny, Food Web, Hall of Fame,
+// Ecological Niche Atlas, Terrain, Hydrothermal Vents, Minimap, Picker &
+// Lossless 48B Packed `d_org` Codec.
+//
+// 1:1 port of `native/pelagic_tree.c` into 100% pure Glorious with zero C globals
+// (all mutable simulation state lives cleanly inside `TreeWorld`).
+
+use std::vec::{Vec};
+use std::text::{String};
+use std::intrinsics::{int_wrapping_add, int_wrapping_mul};
+
+// =========================================================================
+// Public Constants & Bitmasks
+// =========================================================================
+
+pub const TREE_MAX_CLADES: usize   = 512usize;
+pub const TREE_HIST_SAMPLES: usize = 48usize;
+pub const TREE_RANGE_W: usize      = 20usize;
+pub const TREE_RANGE_H: usize      = 12usize;
+pub const TREE_RANGE_CELLS: usize  = 240usize;
+pub const TREE_MAX_ERAS: usize     = 32usize;
+pub const TREE_TISSUE_COUNT: usize = 7usize;
+pub const FOODWEB_MATRIX_N: usize  = 64usize;
+pub const FOODWEB_MAX_EDGES: usize = 48usize;
+pub const FOODWEB_POOL_CAP: usize  = 256usize;
+pub const HALL_COUNT: usize        = 6usize;
+pub const NICHE_MAX_DOTS: usize    = 480usize;
+pub const MILESTONE_QUEUE_CAP: usize = 16usize;
+pub const MINIMAP_W: usize         = 160usize;
+pub const MINIMAP_H: usize         = 96usize;
+
+// Optional simulation rule bitmask (persisted per run & live-toggleable)
+pub const SIM_FLAG_DAY_NIGHT: u32   = 1u32;   // 1 << 0: Solar Day/Night cycle
+pub const SIM_FLAG_CLIMATE: u32     = 2u32;   // 1 << 1: Slow Climate Eras
+pub const SIM_FLAG_BIOMES: u32      = 4u32;   // 1 << 2: Regional Biomes
+pub const SIM_FLAG_VENTS: u32       = 8u32;   // 1 << 3: Hydrothermal Vents
+pub const SIM_FLAG_PLASTICITY: u32  = 16u32;  // 1 << 4: Bounded Sensory Hebbian Plasticity
+pub const SIM_FLAG_ABIOGENESIS: u32 = 32u32;  // 1 << 5: Spontaneous Abiogenesis
+pub const SIM_FLAG_EGGS: u32        = 64u32;  // 1 << 6: Tissue 6 Brood/Egg Sac + Drifting Eggs
+pub const SIM_FLAG_NUTRIENTS: u32   = 128u32; // 1 << 7: Local Nutrient Depletion & Upwelling
+pub const SIM_FLAG_SEXUAL: u32      = 256u32; // 1 << 8: Mutual N4 Contact Sexual Selection
+pub const SIM_FLAG_DEFAULT: u32     = 489u32; // DAY_NIGHT | VENTS | ABIOGENESIS | EGGS | NUTRIENTS | SEXUAL
+
+// Genesis seeding modes in Start Menu
+pub const GENESIS_LUCA: i32        = 0i32;
+pub const GENESIS_RANDOM_SOUP: i32 = 1i32;
+pub const GENESIS_CUSTOM_ZOO: i32  = 2i32;
+
+// Inferred extinction cause tags for fossil clades
+pub const EXTINCT_CAUSE_NONE: i32       = 0i32;
+pub const EXTINCT_CAUSE_STARVED: i32    = 1i32;
+pub const EXTINCT_CAUSE_PREDATED: i32   = 2i32;
+pub const EXTINCT_CAUSE_OUTCOMPETE: i32 = 3i32;
+pub const EXTINCT_CAUSE_MASS_EXT: i32   = 4i32;
+
+const UINT32_MAX_VAL: u32 = 4294967295u32;
+const INT32_MAX_VAL: i32  = 2147483647i32;
+
+// =========================================================================
+// Public Data Structs
+// =========================================================================
+
+pub struct TreeEra {
+    pub sim_min: f32,
+    pub kind: i32, // 1=Carnivore, 2=Extinction, 3=Speciation, 4=Gen
+    pub title: String
+}
+
+impl TreeEra {
+    pub fn new(sim_min: f32, kind: i32, title: &str) -> TreeEra {
+        TreeEra {
+            sim_min: sim_min,
+            kind: kind,
+            title: String::from_str(title)
+        }
+    }
+
+    pub fn clone_era(e: &TreeEra) -> TreeEra {
+        TreeEra {
+            sim_min: e.sim_min,
+            kind: e.kind,
+            title: String::from_str(String::as_str(&e.title))
+        }
+    }
+}
+
+pub struct FoodEdge {
+    pub pred_clade_id: i32,
+    pub prey_clade_id: i32,
+    pub bites_per_min: f32,
+    pub total_bites: u64
+}
+impl Use<[0, *]> for FoodEdge {}
+
+pub struct HallRecord {
+    pub category: i32, // 0=Oldest, 1=Apex Hunter, 2=Prolific Parent, 3=Fastest, 4=Largest, 5=Most Complex
+    pub valid: Bool,
+    pub entity_uid: u32,
+    pub gid: i32,
+    pub clade_id: i32,
+    pub gen: i32,
+    pub value: f32, // age_s, kills, births, speed, mass, segs
+    pub wx: f32,
+    pub wy: f32,
+    pub diet: f32,
+    pub rgb: [f32; 3],
+    pub body: [u32; 8],
+    pub sci_name: String
+}
+
+impl HallRecord {
+    pub fn empty(category: i32) -> HallRecord {
+        HallRecord {
+            category: category,
+            valid: false,
+            entity_uid: 0u32,
+            gid: -1i32,
+            clade_id: 0i32,
+            gen: 0i32,
+            value: 0.0f32,
+            wx: 0.0f32,
+            wy: 0.0f32,
+            diet: 0.0f32,
+            rgb: [0.0f32; 3],
+            body: [0u32; 8],
+            sci_name: String::new()
+        }
+    }
+}
+
+pub struct NicheDot {
+    pub diet: f32,       // 0.0 .. 1.0 (Plant -> Meat)
+    pub mass: f32,       // 0.35 .. 1.45 (adult body_scale)
+    pub longevity: f32,  // 1.10 .. 4.50
+    pub repro_mat: f32,  // 0.35 .. 0.95
+    pub mut_global: f32, // 0.15 .. 3.50
+    pub clade_id: i32,
+    pub rgb: [f32; 3]
+}
+impl Use<[0, *]> for NicheDot {}
+
+pub struct Clade {
+    pub id: i32,            // 1-based clade ID (stored in org[23])
+    pub parent_id: i32,     // 0 for primordial founder clades
+    pub depth: i32,         // phylogenetic depth from founder (0 = founder)
+    pub born_min: f32,      // simulation minute when this species branched off
+    pub extinct_min: f32,   // < 0.0f while alive; sim_min when last individual died
+    pub extinct_cause: i32, // EXTINCT_CAUSE_* (0 while alive)
+    pub live_pop: i32,      // current living population
+    pub peak_pop: i32,      // highest recorded living population
+    pub max_gen: i32,       // highest generation reached in this clade
+    pub sample_wx: f32,     // world X of an active representative
+    pub sample_wy: f32,     // world Y of an active representative
+    pub sci_name: String,   // Procedural Latin binomial
+    pub mut_badge: String,  // Concise fork innovation badge
+
+    // Founding Ancestor Anatomy & Traits
+    pub anc_body: [u32; 8],
+    pub anc_diet: f32,
+    pub anc_mass: f32,
+    pub anc_arm: f32,
+    pub anc_jaw: f32,
+    pub anc_tox: f32,
+    pub anc_rgb: [f32; 3],
+    pub anc_tissues: [i32; 7],
+    pub anc_segs: i32,
+    pub anc_gen: i32,
+
+    // Current Evolved Medoid Representative
+    pub cur_body: [u32; 8],
+    pub cur_diet: f32,
+    pub cur_mass: f32,
+    pub cur_arm: f32,
+    pub cur_jaw: f32,
+    pub cur_tox: f32,
+    pub cur_rgb: [f32; 3],
+    pub cur_tissues: [i32; 7],
+    pub cur_segs: i32,
+
+    // Divergence & Ecological Tag
+    pub div_from_parent: f32,
+    pub spec_tag: i32, // 0=Founder, 1=New Limb, 2=Armored, 3=Venomous, 4=Hunter, 5=Swift Fin, 6=Sensor, 7=Morph, 8=Brood
+
+    // Tree 3.0: Synchronized Population History (48 slices)
+    pub pop_hist: Vec<u16>,
+    // Tree 3.0: Compact 20x12 Biogeography Range Heatmap (240 cells)
+    pub range_map: Vec<u8>
+}
+
+impl Clade {
+    pub fn empty() -> Clade {
+        Clade {
+            id: 0i32,
+            parent_id: 0i32,
+            depth: 0i32,
+            born_min: 0.0f32,
+            extinct_min: -1.0f32,
+            extinct_cause: EXTINCT_CAUSE_NONE,
+            live_pop: 0i32,
+            peak_pop: 0i32,
+            max_gen: 0i32,
+            sample_wx: 0.0f32,
+            sample_wy: 0.0f32,
+            sci_name: String::new(),
+            mut_badge: String::new(),
+            anc_body: [0u32; 8],
+            anc_diet: 0.0f32,
+            anc_mass: 0.0f32,
+            anc_arm: 0.0f32,
+            anc_jaw: 0.0f32,
+            anc_tox: 0.0f32,
+            anc_rgb: [0.0f32; 3],
+            anc_tissues: [0i32; 7],
+            anc_segs: 0i32,
+            anc_gen: 0i32,
+            cur_body: [0u32; 8],
+            cur_diet: 0.0f32,
+            cur_mass: 0.0f32,
+            cur_arm: 0.0f32,
+            cur_jaw: 0.0f32,
+            cur_tox: 0.0f32,
+            cur_rgb: [0.0f32; 3],
+            cur_tissues: [0i32; 7],
+            cur_segs: 0i32,
+            div_from_parent: 0.0f32,
+            spec_tag: 0i32,
+            pop_hist: Vec::filled(TREE_HIST_SAMPLES, 0u16),
+            range_map: Vec::filled(TREE_RANGE_CELLS, 0u8)
+        }
+    }
+
+    pub fn clone_clade(c: &Clade) -> Clade {
+        let mut ph = Vec::filled(TREE_HIST_SAMPLES, 0u16);
+        let ph_n = if(Vec::len(&c.pop_hist) < TREE_HIST_SAMPLES) { Vec::len(&c.pop_hist) } else { TREE_HIST_SAMPLES };
+        for(0usize..ph_n) { i => ph[i] = c.pop_hist[i] };
+
+        let mut rm = Vec::filled(TREE_RANGE_CELLS, 0u8);
+        let rm_n = if(Vec::len(&c.range_map) < TREE_RANGE_CELLS) { Vec::len(&c.range_map) } else { TREE_RANGE_CELLS };
+        for(0usize..rm_n) { i => rm[i] = c.range_map[i] };
+
+        Clade {
+            id: c.id,
+            parent_id: c.parent_id,
+            depth: c.depth,
+            born_min: c.born_min,
+            extinct_min: c.extinct_min,
+            extinct_cause: c.extinct_cause,
+            live_pop: c.live_pop,
+            peak_pop: c.peak_pop,
+            max_gen: c.max_gen,
+            sample_wx: c.sample_wx,
+            sample_wy: c.sample_wy,
+            sci_name: String::from_str(String::as_str(&c.sci_name)),
+            mut_badge: String::from_str(String::as_str(&c.mut_badge)),
+            anc_body: c.anc_body,
+            anc_diet: c.anc_diet,
+            anc_mass: c.anc_mass,
+            anc_arm: c.anc_arm,
+            anc_jaw: c.anc_jaw,
+            anc_tox: c.anc_tox,
+            anc_rgb: c.anc_rgb,
+            anc_tissues: c.anc_tissues,
+            anc_segs: c.anc_segs,
+            anc_gen: c.anc_gen,
+            cur_body: c.cur_body,
+            cur_diet: c.cur_diet,
+            cur_mass: c.cur_mass,
+            cur_arm: c.cur_arm,
+            cur_jaw: c.cur_jaw,
+            cur_tox: c.cur_tox,
+            cur_rgb: c.cur_rgb,
+            cur_tissues: c.cur_tissues,
+            cur_segs: c.cur_segs,
+            div_from_parent: c.div_from_parent,
+            spec_tag: c.spec_tag,
+            pop_hist: ph,
+            range_map: rm
+        }
+    }
+}
+
+pub struct Milestone {
+    pub kind: i32,
+    pub title: String
+}
+
+pub struct TreeWorld {
+    pub clades: Vec<Clade>,
+    pub next_clade_id: i32,
+    pub max_sim_min: f32,
+
+    pub hist_times: Vec<f32>,
+    pub hist_count: i32,
+    pub eras: Vec<TreeEra>,
+
+    pub fw_edges: Vec<FoodEdge>,
+    pub hall: Vec<HallRecord>,
+    pub niche_dots: Vec<NicheDot>,
+
+    pub ms_queue: Vec<Milestone>,
+    pub ms_first_carnivore: Bool,
+    pub ms_first_armored: Bool,
+    pub ms_first_venomous: Bool,
+    pub ms_next_gen_idx: usize,
+    pub ms_total_minted: i32,
+    pub ms_peak_total_pop: i32,
+    pub ms_last_extinct_min: f32
+}
+
+impl TreeWorld {
+    pub fn new() -> TreeWorld {
+        let mut hall = Vec::with_capacity(HALL_COUNT);
+        for(0usize..HALL_COUNT) { c => Vec::push(&mut hall, HallRecord::empty(c as i32)) };
+        TreeWorld {
+            clades: Vec::with_capacity(64usize),
+            next_clade_id: 1i32,
+            max_sim_min: 0.0f32,
+            hist_times: Vec::filled(TREE_HIST_SAMPLES, 0.0f32),
+            hist_count: 0i32,
+            eras: Vec::with_capacity(TREE_MAX_ERAS),
+            fw_edges: Vec::with_capacity(FOODWEB_MAX_EDGES),
+            hall: hall,
+            niche_dots: Vec::with_capacity(NICHE_MAX_DOTS),
+            ms_queue: Vec::with_capacity(MILESTONE_QUEUE_CAP),
+            ms_first_carnivore: false,
+            ms_first_armored: false,
+            ms_first_venomous: false,
+            ms_next_gen_idx: 0usize,
+            ms_total_minted: 0i32,
+            ms_peak_total_pop: 0i32,
+            ms_last_extinct_min: -100.0f32
+        }
+    }
+}
+
+// =========================================================================
+// Internal Math, PRNG & Formatting Helpers
+// =========================================================================
+
+#[inline(always)]
+fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if(v < lo) { lo } else if(v > hi) { hi } else { v }
+}
+
+#[inline(always)]
+fn maxf(a: f32, b: f32) -> f32 {
+    if(a > b) { a } else { b }
+}
+
+#[inline(always)]
+fn clamp_u16(v: i32) -> u16 {
+    if(v <= 0i32) { 0u16 }
+    else if(v > 65535i32) { 65535u16 }
+    else { v as u16 }
+}
+
+// High-precision pure-Glorious sin/cos (f64 range reduction + 13th-order Taylor -> exact f32)
+fn sin_f64_to_f32(x_in: f64) -> f32 {
+    let two_pi = 6.28318530717958647692;
+    let pi     = 3.14159265358979323846;
+    let half_p = 1.57079632679489661923;
+    let mut x = x_in - f64::floor(x_in / two_pi) * two_pi;
+    if(x > pi) { x = x - two_pi };
+    if(x > half_p) { x = pi - x }
+    else if(x < (0.0 - half_p)) { x = (0.0 - pi) - x }
+    else { () };
+    let x2 = x * x;
+    let p = 1.0 - x2 * (0.16666666666666666
+        - x2 * (0.008333333333333333
+        - x2 * (0.0001984126984126984
+        - x2 * (0.0000027557319223985893
+        - x2 * (0.00000002505210838544172
+        - x2 * 0.00000000016059043836821613)))));
+    let s = (x * p) as f32;
+    clampf(s, -1.0f32, 1.0f32)
+}
+
+#[inline(always)]
+fn sin_f32(x: f32) -> f32 {
+    sin_f64_to_f32(x as f64)
+}
+
+#[inline(always)]
+fn cos_f32(x: f32) -> f32 {
+    sin_f64_to_f32((x as f64) + 1.57079632679489661923)
+}
+
+#[inline(always)]
+fn pcg32(v_in: u32) -> u32 {
+    let v = int_wrapping_add(int_wrapping_mul(v_in, 747796405u32), 2891336453u32);
+    let sh = (v >> 28u32) + 4u32;
+    let w = int_wrapping_mul((v >> sh) ^ v, 277803737u32);
+    (w >> 22u32) ^ w
+}
+
+#[inline(always)]
+fn pack_node(par: u32, tis: u32, aq: u32, lq: u32, rq: u32, sym: u32, jch: u32) -> u32 {
+    (par & 7u32)
+    | ((tis & 7u32) << 3u32)
+    | ((aq & 63u32) << 6u32)
+    | ((lq & 31u32) << 12u32)
+    | ((rq & 31u32) << 17u32)
+    | ((sym & 1u32) << 22u32)
+    | ((jch & 1u32) << 23u32)
+}
+
+fn push_i32_dec(out: &mut String, val: i32) {
+    let mut v = val as i64;
+    if(v < 0i64) {
+        String::push(out, '-');
+        v = 0i64 - v
+    };
+    if(v == 0i64) {
+        String::push(out, '0')
+    } else {
+        let mut rev: Vec<u8> = Vec::with_capacity(12usize);
+        while({ v > 0i64 }) {
+            Vec::push(&mut rev, ((v % 10i64) + 48i64) as u8);
+            v = v / 10i64
+        };
+        let mut i = Vec::len(&rev);
+        while({ i > 0usize }) {
+            i = i - 1usize;
+            String::push(out, rev[i] as char)
+        }
+    }
+}
+
+fn gen_threshold(idx: usize) -> i32 {
+    if(idx == 0usize) { 100i32 }
+    else if(idx == 1usize) { 500i32 }
+    else if(idx == 2usize) { 1000i32 }
+    else if(idx == 3usize) { 2500i32 }
+    else if(idx == 4usize) { 5000i32 }
+    else { 10000i32 }
+}
+
+fn normalize_range_map_slice(src: &Vec<u16>, src_off: usize, dst: &mut Vec<u8>) {
+    let mut max_c = 0u16;
+    for(0usize..TREE_RANGE_CELLS) { c =>
+        let v = src[src_off + c];
+        if(v > max_c) { max_c = v };
+    };
+    if(max_c > 0u16) {
+        let max_u = max_c as u32;
+        let half_u = (max_c / 2u16) as u32;
+        for(0usize..TREE_RANGE_CELLS) { c =>
+            let v = src[src_off + c];
+            if(v == 0u16) {
+                dst[c] = 0u8
+            } else {
+                let mut scaled = (((v as u32) * 255u32 + half_u) / max_u) as i32;
+                if(scaled < 28i32) { scaled = 28i32 };
+                if(scaled > 255i32) { scaled = 255i32 };
+                dst[c] = scaled as u8
+            }
+        }
+    };
+}
+
+#[inline(always)]
+fn range_cell_index(wx: f32, wy: f32, ww: f32, wh: f32) -> usize {
+    let mut rx = ((wx / ww) * (TREE_RANGE_W as f32)) as i32;
+    let mut ry = ((wy / wh) * (TREE_RANGE_H as f32)) as i32;
+    if(rx < 0i32) { rx = 0i32 };
+    if(rx >= (TREE_RANGE_W as i32)) { rx = (TREE_RANGE_W as i32) - 1i32 };
+    if(ry < 0i32) { ry = 0i32 };
+    if(ry >= (TREE_RANGE_H as i32)) { ry = (TREE_RANGE_H as i32) - 1i32 };
+    (ry as usize) * TREE_RANGE_W + (rx as usize)
+}
+
+fn milestone_reset(tw: &mut TreeWorld) {
+    Vec::clear(&mut tw.ms_queue);
+    tw.ms_first_carnivore = false;
+    tw.ms_first_armored = false;
+    tw.ms_first_venomous = false;
+    tw.ms_next_gen_idx = 0usize;
+    tw.ms_total_minted = 0i32;
+    tw.ms_peak_total_pop = 0i32;
+    tw.ms_last_extinct_min = -100.0f32
+}
+
+fn milestone_push(tw: &mut TreeWorld, sim_min: f32, kind: i32, title: &str) {
+    if(Vec::len(&tw.ms_queue) >= MILESTONE_QUEUE_CAP) {
+        let _ = Vec::remove(&mut tw.ms_queue, 0usize);
+    };
+    Vec::push(&mut tw.ms_queue, Milestone {
+        kind: kind,
+        title: String::from_str(title)
+    });
+    tree_push_era(tw, sim_min, kind, title)
+}
+
+// =========================================================================
+// Packed entity_uid & parent_uid in body8[0..7] upper 8 bits (bits 24..31)
+// =========================================================================
+
+pub fn body_get_uid_at(body_buf: &Vec<u32>, off: usize) -> u32 {
+    if(off + 4usize > Vec::len(body_buf)) { 0u32 } else {
+        ((body_buf[off] >> 24u32) & 255u32)
+        | (((body_buf[off + 1usize] >> 24u32) & 255u32) << 8u32)
+        | (((body_buf[off + 2usize] >> 24u32) & 255u32) << 16u32)
+        | (((body_buf[off + 3usize] >> 24u32) & 255u32) << 24u32)
+    }
+}
+
+pub fn body_get_parent_uid_at(body_buf: &Vec<u32>, off: usize) -> u32 {
+    if(off + 8usize > Vec::len(body_buf)) { 0u32 } else {
+        ((body_buf[off + 4usize] >> 24u32) & 255u32)
+        | (((body_buf[off + 5usize] >> 24u32) & 255u32) << 8u32)
+        | (((body_buf[off + 6usize] >> 24u32) & 255u32) << 16u32)
+        | (((body_buf[off + 7usize] >> 24u32) & 255u32) << 24u32)
+    }
+}
+
+pub fn body_set_uids_at(body_buf: &mut Vec<u32>, off: usize, uid: u32, parent_uid: u32) {
+    if(off + 8usize <= Vec::len(body_buf)) {
+        body_buf[off]          = (body_buf[off]          & 16777215u32) | ((uid & 255u32) << 24u32);
+        body_buf[off + 1usize] = (body_buf[off + 1usize] & 16777215u32) | (((uid >> 8u32) & 255u32) << 24u32);
+        body_buf[off + 2usize] = (body_buf[off + 2usize] & 16777215u32) | (((uid >> 16u32) & 255u32) << 24u32);
+        body_buf[off + 3usize] = (body_buf[off + 3usize] & 16777215u32) | (((uid >> 24u32) & 255u32) << 24u32);
+        body_buf[off + 4usize] = (body_buf[off + 4usize] & 16777215u32) | ((parent_uid & 255u32) << 24u32);
+        body_buf[off + 5usize] = (body_buf[off + 5usize] & 16777215u32) | (((parent_uid >> 8u32) & 255u32) << 24u32);
+        body_buf[off + 6usize] = (body_buf[off + 6usize] & 16777215u32) | (((parent_uid >> 16u32) & 255u32) << 24u32);
+        body_buf[off + 7usize] = (body_buf[off + 7usize] & 16777215u32) | (((parent_uid >> 24u32) & 255u32) << 24u32)
+    };
+}
+
+pub fn body_get_uid(body8: &Vec<u32>) -> u32 {
+    body_get_uid_at(body8, 0usize)
+}
+
+pub fn body_get_parent_uid(body8: &Vec<u32>) -> u32 {
+    body_get_parent_uid_at(body8, 0usize)
+}
+
+pub fn body_set_uids(body8: &mut Vec<u32>, uid: u32, parent_uid: u32) {
+    body_set_uids_at(body8, 0usize, uid, parent_uid)
+}
+
+// =========================================================================
+// Terrain & Hydrothermal Vents
+// =========================================================================
+
+// Bit-identical to GPU `ocean_terrain(wx, wy, world_cfg)` and C `pelagic_terrain_eval`
+pub fn terrain_eval(wx: f32, wy: f32, world_cfg: u32) -> f32 {
+    let wstyle = (world_cfg >> 16u32) & 15u32;
+    let bcols = world_cfg & 255u32;
+    let brows = (world_cfg >> 8u32) & 255u32;
+    if(wstyle >= 2u32 or { bcols == 0u32 } or { brows == 0u32 }) {
+        -0.55f32
+    } else {
+        let wseed = (world_cfg >> 20u32) & 4095u32;
+        let fs = if(bcols >= 25u32) { 3.0f32 } else if(bcols >= 15u32) { 2.0f32 } else { 1.0f32 };
+        let px = (wx / ((bcols * 32u32) as f32)) * 6.2831853f32;
+        let py = (wy / ((brows * 32u32) as f32)) * 6.2831853f32;
+        let fx = px * fs;
+        let fy = py * fs;
+        let s1 = ((wseed & 63u32) as f32) * 0.0981747f32;
+        let s2 = (((wseed >> 6u32) & 63u32) as f32) * 0.0981747f32;
+        if(wstyle == 1u32) {
+            let dome = cos_f32(fx * 2.0f32 + s1) * cos_f32(fy + s2);
+            let ring = 0.24f32 - f32::abs(dome - 0.52f32);
+            let wob  = sin_f32(px * 5.0f32 + py * 4.0f32 - s1) * 0.055f32;
+            let pass_s = sin_f32(px * 3.0f32 + py * 2.0f32 + s2);
+            let pass = maxf(0.0f32, pass_s - 0.58f32) * 0.85f32;
+            clampf((ring + wob - pass) * 1.50f32 - 0.06f32, -0.95f32, 0.85f32)
+        } else {
+            let h1 = sin_f32(px * (fs + 1.0f32) + s1) * cos_f32(py * fs - s2);
+            let h2 = sin_f32(px * (fs + 2.0f32) - py * (fs + 1.0f32) + s2 * 1.3f32) * 0.62f32;
+            let h3 = cos_f32(px * (fs * 2.0f32 + 1.0f32) + py * (fs + 2.0f32) - s1 * 1.7f32) * 0.38f32;
+            let h4 = sin_f32(px * (fs * 3.0f32 + 2.0f32) - py * (fs * 2.0f32 + 1.0f32) + s1 + s2) * 0.18f32;
+            let h5 = cos_f32(px - py * 2.0f32 + s1 * 0.7f32) * 0.28f32;
+            let h  = h1 + h2 + h3 + h4 + h5;
+            clampf((h - 0.76f32) * 0.62f32, -0.95f32, 0.90f32)
+        }
+    }
+}
+
+// Seed deep-ocean hydrothermal vents into d_env channel 1 (`vent_heat`, stride 3072/tile)
+pub fn seed_env_vents(h_env: &mut Vec<f32>, num_basins: u32, bcols: u32, brows: u32, world_cfg: u32) {
+    if(num_basins > 0u32 and { bcols > 0u32 } and { brows > 0u32 }) {
+        let need = (num_basins as usize) * 3072usize;
+        if(Vec::len(h_env) < need) {
+            Vec::resize(h_env, need, 0.0f32)
+        };
+        for(0usize..need) { i => h_env[i] = 0.0f32 };
+
+        let ww = (bcols * 32u32) as f32;
+        let wh = (brows * 32u32) as f32;
+        let n_vents: usize = if(bcols >= 25u32) { 12usize } else if(bcols >= 15u32) { 7usize } else { 4usize };
+        let mut vx = [0.0f32; 16];
+        let mut vy = [0.0f32; 16];
+        let mut placed = 0usize;
+        let mut seed = int_wrapping_add((world_cfg >> 20u32) ^ 2654435769u32, 31337u32);
+        let mut attempt = 0u32;
+        while({ attempt < 240u32 and { placed < n_vents } }) {
+            seed = pcg32(int_wrapping_add(seed, int_wrapping_mul(attempt, 7919u32)));
+            let rx = (((seed & 65535u32) as f32) / 65536.0f32) * ww;
+            let ry = ((((seed >> 16u32) & 65535u32) as f32) / 65536.0f32) * wh;
+            let el = terrain_eval(rx, ry, world_cfg);
+            if(el < -0.44f32) {
+                vx[placed] = rx;
+                vy[placed] = ry;
+                placed = placed + 1usize
+            };
+            attempt = attempt + 1u32
+        };
+
+        let half_w = ww * 0.5f32;
+        let half_h = wh * 0.5f32;
+        for(0u32..num_basins) { bi =>
+            let bc = bi % bcols;
+            let br = bi / bcols;
+            let tx0 = (bc * 32u32) as f32;
+            let ty0 = (br * 32u32) as f32;
+            let base = (bi as usize) * 3072usize + 1024usize;
+            for(0u32..1024u32) { c =>
+                let wx = tx0 + ((c & 31u32) as f32);
+                let wy = ty0 + ((c >> 5u32) as f32);
+                let mut sum = 0.0f32;
+                for(0usize..placed) { k =>
+                    let mut dx = wx - vx[k];
+                    if(dx > half_w) { dx = dx - ww };
+                    if(dx < (0.0f32 - half_w)) { dx = dx + ww };
+                    let mut dy = wy - vy[k];
+                    if(dy > half_h) { dy = dy - wh };
+                    if(dy < (0.0f32 - half_h)) { dy = dy + wh };
+                    let d2 = dx * dx + dy * dy;
+                    if(d2 < 144.0f32) {
+                        let v = f32::exp((0.0f32 - d2) * 0.045f32);
+                        if(v > sum) { sum = v };
+                    };
+                };
+                h_env[base + (c as usize)] = sum
+            }
+        }
+    };
+}
+
+// =========================================================================
+// Modular 8-Node Body Analysis & Seeding
+// =========================================================================
+
+pub fn analyze_body_arr(body8: &[u32; 8]) -> ([i32; 7], i32) {
+    let mut tis_cnt = [0i32; 7];
+    let mut segs = 0i32;
+    let mut act_mask = 1u32;
+    for(0usize..8usize) { k =>
+        let ku = k as u32;
+        let nd = body8[k];
+        let par = nd & 7u32;
+        let is_act = if(ku == 0u32) { true } else { par < ku and { ((act_mask >> par) & 1u32) != 0u32 } };
+        if(is_act) {
+            act_mask = act_mask | (1u32 << ku);
+            let tis = ((nd >> 3u32) & 7u32) as usize;
+            let mult = if(ku > 0u32 and { ((nd >> 22u32) & 1u32) != 0u32 }) { 2i32 } else { 1i32 };
+            if(tis < TREE_TISSUE_COUNT) {
+                tis_cnt[tis] = tis_cnt[tis] + mult
+            };
+            segs = segs + mult
+        };
+    };
+    (tis_cnt, segs)
+}
+
+pub fn analyze_body_at(body_buf: &Vec<u32>, off: usize) -> ([i32; 7], i32) {
+    if(off + 8usize > Vec::len(body_buf)) {
+        ([0i32; 7], 0i32)
+    } else {
+        let mut tis_cnt = [0i32; 7];
+        let mut segs = 0i32;
+        let mut act_mask = 1u32;
+        for(0usize..8usize) { k =>
+            let ku = k as u32;
+            let nd = body_buf[off + k];
+            let par = nd & 7u32;
+            let is_act = if(ku == 0u32) { true } else { par < ku and { ((act_mask >> par) & 1u32) != 0u32 } };
+            if(is_act) {
+                act_mask = act_mask | (1u32 << ku);
+                let tis = ((nd >> 3u32) & 7u32) as usize;
+                let mult = if(ku > 0u32 and { ((nd >> 22u32) & 1u32) != 0u32 }) { 2i32 } else { 1i32 };
+                if(tis < TREE_TISSUE_COUNT) {
+                    tis_cnt[tis] = tis_cnt[tis] + mult
+                };
+                segs = segs + mult
+            };
+        };
+        (tis_cnt, segs)
+    }
+}
+
+fn analyze_body_segs_at(body_buf: &Vec<u32>, off: usize) -> i32 {
+    if(off + 8usize > Vec::len(body_buf)) {
+        0i32
+    } else {
+        let mut segs = 0i32;
+        let mut act_mask = 1u32;
+        for(0usize..8usize) { k =>
+            let ku = k as u32;
+            let nd = body_buf[off + k];
+            let par = nd & 7u32;
+            let is_act = if(ku == 0u32) { true } else { par < ku and { ((act_mask >> par) & 1u32) != 0u32 } };
+            if(is_act) {
+                act_mask = act_mask | (1u32 << ku);
+                let mult = if(ku > 0u32 and { ((nd >> 22u32) & 1u32) != 0u32 }) { 2i32 } else { 1i32 };
+                segs = segs + mult
+            };
+        };
+        segs
+    }
+}
+
+pub fn analyze_body(body8: &Vec<u32>) -> (Vec<i32>, i32) {
+    let (arr, segs) = analyze_body_at(body8, 0usize);
+    let mut v = Vec::filled(TREE_TISSUE_COUNT, 0i32);
+    for(0usize..TREE_TISSUE_COUNT) { t => v[t] = arr[t] };
+    (v, segs)
+}
+
+// Seeds a neutral primordial modular 8-node body plan at offset, packs deterministic UID,
+// and strictly derives org24 stats [12, 13, 15, 16, 17] matching GPU `compute_body_stats_into_org`.
+pub fn seed_body_plan_at(
+    body_buf: &mut Vec<u32>, body_off: usize,
+    org_buf: &mut Vec<f32>, org_off: usize,
+    seed: u32
+) {
+    if(body_off + 8usize <= Vec::len(body_buf)) {
+        let h = pcg32(seed);
+        let r_tis  = if((h & 3u32) == 0u32) { 1u32 } else { 4u32 }; // Storage or Digestive core
+        let l_tail = 12u32 + ((h >> 4u32) & 11u32);
+        let r_tail = 6u32 + ((h >> 9u32) & 7u32);
+        let r_head = 10u32 + ((h >> 13u32) & 7u32);
+        let l_eye  = 5u32 + ((h >> 17u32) & 7u32);
+        let a_eye  = 37u32 + ((h >> 21u32) & 7u32);
+
+        body_buf[body_off]          = pack_node(0u32, r_tis, 32u32, 10u32, r_head, 0u32, 0u32);
+        body_buf[body_off + 1usize] = pack_node(0u32, 0u32,  0u32,  l_tail, r_tail, 0u32, 0u32);
+        body_buf[body_off + 2usize] = pack_node(0u32, 1u32,  32u32, 9u32,  8u32, 0u32, 1u32);
+        body_buf[body_off + 3usize] = pack_node(0u32, 3u32,  a_eye, l_eye, 5u32, 1u32, 0u32);
+        if(((h >> 25u32) & 1u32) != 0u32) {
+            body_buf[body_off + 4usize] = pack_node(0u32, 0u32, 46u32 + ((h >> 26u32) & 7u32), 9u32 + ((h >> 29u32) & 3u32), 4u32, 1u32, 1u32)
+        } else {
+            body_buf[body_off + 4usize] = pack_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32)
+        };
+        body_buf[body_off + 5usize] = pack_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32);
+        body_buf[body_off + 6usize] = pack_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32);
+        body_buf[body_off + 7usize] = pack_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32);
+
+        body_set_uids_at(body_buf, body_off, h | 1u32, 0u32);
+
+        if(org_off + 24usize <= Vec::len(org_buf)) {
+            let mut tot_v = 0.0f32;
+            let mut v_mus = 0.0f32;
+            let mut v_dig = 0.0f32;
+            let mut v_arm = 0.0f32;
+            let mut v_sen = 0.0f32;
+            let mut v_sto = 0.0f32;
+            let mut v_ven = 0.0f32;
+            let mut act_mask = 1u32;
+            for(0usize..8usize) { k =>
+                let ku = k as u32;
+                let nd = body_buf[body_off + k];
+                let par = nd & 7u32;
+                let is_act = if(ku == 0u32) { true } else { par < ku and { ((act_mask >> par) & 1u32) != 0u32 } };
+                if(is_act) {
+                    act_mask = act_mask | (1u32 << ku);
+                    let tis = (nd >> 3u32) & 7u32;
+                    let len = 0.18f32 + (((nd >> 12u32) & 31u32) as f32) * 0.024f32;
+                    let rad = 0.09f32 + (((nd >> 17u32) & 31u32) as f32) * 0.011f32;
+                    let sym = if(ku > 0u32 and { ((nd >> 22u32) & 1u32) != 0u32 }) { 2.0f32 } else { 1.0f32 };
+                    let vol = len * rad * (rad + 0.12f32) * sym;
+                    tot_v = tot_v + vol;
+                    if(tis == 0u32) { v_mus = v_mus + vol }
+                    else if(tis == 1u32) { v_dig = v_dig + vol }
+                    else if(tis == 2u32) { v_arm = v_arm + vol }
+                    else if(tis == 3u32) { v_sen = v_sen + vol }
+                    else if(tis == 4u32) { v_sto = v_sto + vol }
+                    else if(tis == 5u32) { v_ven = v_ven + vol }
+                    else { () }
+                };
+            };
+            org_buf[org_off + 12usize] = clampf(0.38f32 + tot_v * 1.15f32, 0.42f32, 1.38f32);
+            org_buf[org_off + 13usize] = clampf(0.18f32 + v_mus * 3.80f32, 0.18f32, 1.55f32);
+            org_buf[org_off + 15usize] = clampf((v_arm / (tot_v + 0.05f32)) * 1.85f32, 0.0f32, 1.0f32);
+            org_buf[org_off + 16usize] = clampf(v_dig * 3.60f32, 0.0f32, 1.0f32);
+            org_buf[org_off + 17usize] = clampf(v_ven * 4.20f32, 0.0f32, 1.0f32);
+
+            if(org_buf[org_off + 11usize] > 0.0f32) {
+                if(v_sto > 0.0f32 and { org_buf[org_off + 6usize] > 0.0f32 }) {
+                    org_buf[org_off + 6usize] = clampf(org_buf[org_off + 6usize] + v_sto * 0.40f32, 0.50f32, 2.20f32)
+                };
+                if(v_sen > 0.0f32) {
+                    org_buf[org_off + 11usize] = clampf(org_buf[org_off + 11usize] + v_sen * 0.15f32, 0.50f32, 1.0f32)
+                };
+            };
+        };
+    };
+}
+
+pub fn seed_body_plan(body8: &mut Vec<u32>, org24: &mut Vec<f32>, seed: u32) {
+    seed_body_plan_at(body8, 0usize, org24, 0usize, seed)
+}
+
+// Hand-tuned minimalist 4-segment LUCA primordial ancestor
+pub fn seed_luca_body_plan_at(
+    body_buf: &mut Vec<u32>, body_off: usize,
+    org_buf: &mut Vec<f32>, org_off: usize,
+    seed: u32
+) {
+    if(body_off + 8usize <= Vec::len(body_buf)) {
+        let h = pcg32(seed);
+
+        body_buf[body_off]          = pack_node(0u32, 1u32, 32u32,  8u32, 9u32, 0u32, 0u32);
+        body_buf[body_off + 1usize] = pack_node(0u32, 0u32,  0u32, 13u32, 5u32, 0u32, 0u32);
+        body_buf[body_off + 2usize] = pack_node(0u32, 3u32, 40u32,  5u32, 4u32, 1u32, 0u32);
+        body_buf[body_off + 3usize] = pack_node(7u32, 0u32, 32u32,  8u32, 6u32, 0u32, 0u32);
+        body_buf[body_off + 4usize] = pack_node(7u32, 0u32, 32u32,  8u32, 6u32, 0u32, 0u32);
+        body_buf[body_off + 5usize] = pack_node(7u32, 0u32, 32u32,  8u32, 6u32, 0u32, 0u32);
+        body_buf[body_off + 6usize] = pack_node(7u32, 0u32, 32u32,  8u32, 6u32, 0u32, 0u32);
+        body_buf[body_off + 7usize] = pack_node(7u32, 0u32, 32u32,  8u32, 6u32, 0u32, 0u32);
+
+        body_set_uids_at(body_buf, body_off, h | 1u32, 0u32);
+
+        if(org_off + 24usize <= Vec::len(org_buf)) {
+            let mut tot_v = 0.0f32;
+            let mut v_mus = 0.0f32;
+            let mut act_mask = 1u32;
+            for(0usize..8usize) { k =>
+                let ku = k as u32;
+                let nd = body_buf[body_off + k];
+                let par = nd & 7u32;
+                let is_act = if(ku == 0u32) { true } else { par < ku and { ((act_mask >> par) & 1u32) != 0u32 } };
+                if(is_act) {
+                    act_mask = act_mask | (1u32 << ku);
+                    let tis = (nd >> 3u32) & 7u32;
+                    let ang_rel = ((((nd >> 6u32) & 63u32) as f32) - 32.0f32) * 0.098175f32;
+                    let ca = cos_f32(ang_rel);
+                    let sa = f32::abs(sin_f32(ang_rel));
+                    let len = 0.18f32 + (((nd >> 12u32) & 31u32) as f32) * 0.024f32;
+                    let rad = 0.09f32 + (((nd >> 17u32) & 31u32) as f32) * 0.011f32;
+                    let sym = if(ku > 0u32 and { ((nd >> 22u32) & 1u32) != 0u32 }) { 2.0f32 } else { 1.0f32 };
+                    let vol = len * rad * (rad + 0.12f32) * sym;
+                    tot_v = tot_v + vol;
+                    if(tis == 0u32) {
+                        let rear_w = maxf(0.0f32, 0.0f32 - ca) * 0.65f32 + 0.70f32;
+                        let lat_w  = sa * 0.35f32;
+                        v_mus = v_mus + vol * (rear_w + lat_w)
+                    };
+                };
+            };
+
+            org_buf[org_off + 12usize] = clampf(0.38f32 + tot_v * 1.15f32, 0.42f32, 1.38f32);
+            org_buf[org_off + 13usize] = clampf(0.18f32 + v_mus * 3.45f32, 0.18f32, 1.55f32);
+            org_buf[org_off + 14usize] = 0.08f32;
+            org_buf[org_off + 15usize] = 0.0f32;
+            org_buf[org_off + 16usize] = 0.08f32;
+            org_buf[org_off + 17usize] = 0.0f32;
+
+            let hc = pcg32(h ^ 1367130551u32);
+            let vr = (((hc & 255u32) as f32) / 255.0f32 - 0.5f32) * 0.06f32;
+            let vg = ((((hc >> 8u32) & 255u32) as f32) / 255.0f32 - 0.5f32) * 0.06f32;
+            let vb = ((((hc >> 16u32) & 255u32) as f32) / 255.0f32 - 0.5f32) * 0.06f32;
+            org_buf[org_off + 18usize] = clampf(0.26f32 + vr, 0.18f32, 0.36f32);
+            org_buf[org_off + 19usize] = clampf(0.86f32 + vg, 0.76f32, 0.94f32);
+            org_buf[org_off + 20usize] = clampf(0.72f32 + vb, 0.62f32, 0.82f32)
+        };
+    };
+}
+
+pub fn seed_luca_body_plan(body8: &mut Vec<u32>, org24: &mut Vec<f32>, seed: u32) {
+    seed_luca_body_plan_at(body8, 0usize, org24, 0usize, seed)
+}
+
+// =========================================================================
+// Procedural Latin Binomial Species Naming & Innovation Badges
+// =========================================================================
+
+fn genus_venom(i: u32) -> &'static str {
+    if(i == 0u32) { "Venomys" } else if(i == 1u32) { "Toxodon" }
+    else if(i == 2u32) { "Viperis" } else if(i == 3u32) { "Scorpis" } else { "Cnidara" }
+}
+fn genus_armor(i: u32) -> &'static str {
+    if(i == 0u32) { "Armora" } else if(i == 1u32) { "Carapax" }
+    else if(i == 2u32) { "Loricus" } else if(i == 3u32) { "Scutella" } else { "Ostracon" }
+}
+fn genus_brood(i: u32) -> &'static str {
+    if(i == 0u32) { "Ovipara" } else if(i == 1u32) { "Broodis" }
+    else if(i == 2u32) { "Ootheca" } else if(i == 3u32) { "Natalis" } else { "Embryon" }
+}
+fn genus_hunter(i: u32) -> &'static str {
+    if(i == 0u32) { "Raptora" } else if(i == 1u32) { "Carchara" }
+    else if(i == 2u32) { "Voracis" } else if(i == 3u32) { "Mordax" } else { "Denteon" }
+}
+fn genus_swift(i: u32) -> &'static str {
+    if(i == 0u32) { "Veloxis" } else if(i == 1u32) { "Thalassa" }
+    else if(i == 2u32) { "Dromaeus" } else if(i == 3u32) { "Tachys" } else { "Remaea" }
+}
+fn genus_sensor(i: u32) -> &'static str {
+    if(i == 0u32) { "Oculis" } else if(i == 1u32) { "Specula" }
+    else if(i == 2u32) { "Opticon" } else if(i == 3u32) { "Vigilax" } else { "Lumena" }
+}
+fn genus_storage(i: u32) -> &'static str {
+    if(i == 0u32) { "Globula" } else if(i == 1u32) { "Baleena" }
+    else if(i == 2u32) { "Aurelia" } else if(i == 3u32) { "Vesica" } else { "Physala" }
+}
+fn genus_grazer(i: u32) -> &'static str {
+    if(i == 0u32) { "Pelagis" } else if(i == 1u32) { "Phyton" }
+    else if(i == 2u32) { "Ciliata" } else if(i == 3u32) { "Algaea" }
+    else if(i == 4u32) { "Plankta" } else { "Necton" }
+}
+fn genus_founder(i: u32) -> &'static str {
+    if(i == 0u32) { "Pelagis" } else if(i == 1u32) { "Phyton" }
+    else if(i == 2u32) { "Ciliata" } else if(i == 3u32) { "Algaea" }
+    else if(i == 4u32) { "Aurelia" } else { "Thalassa" }
+}
+
+fn ep_founder(i: u32) -> &'static str {
+    if(i == 0u32) { "reefi" } else if(i == 1u32) { "marina" }
+    else if(i == 2u32) { "aurea" } else if(i == 3u32) { "caerula" }
+    else if(i == 4u32) { "viridis" } else { "lucida" }
+}
+fn ep_pred(i: u32) -> &'static str {
+    if(i == 0u32) { "vorax" } else if(i == 1u32) { "ferox" } else if(i == 2u32) { "rapax" } else { "mordax" }
+}
+fn ep_ven(i: u32) -> &'static str {
+    if(i == 0u32) { "spinosa" } else if(i == 1u32) { "aculea" } else if(i == 2u32) { "noxia" } else { "stygia" }
+}
+fn ep_arm(i: u32) -> &'static str {
+    if(i == 0u32) { "lorica" } else if(i == 1u32) { "cristata" } else if(i == 2u32) { "tecta" } else { "scutata" }
+}
+fn ep_brood(i: u32) -> &'static str {
+    if(i == 0u32) { "fecunda" } else if(i == 1u32) { "ovata" } else if(i == 2u32) { "ovipara" } else { "genita" }
+}
+fn ep_swift(i: u32) -> &'static str {
+    if(i == 0u32) { "rapida" } else if(i == 1u32) { "velox" } else if(i == 2u32) { "bifin" } else { "celer" }
+}
+fn ep_octa(i: u32) -> &'static str {
+    if(i == 0u32) { "octa" } else if(i == 1u32) { "ramosa" } else if(i == 2u32) { "polyfin" } else { "multa" }
+}
+fn ep_large(i: u32) -> &'static str {
+    if(i == 0u32) { "grandis" } else if(i == 1u32) { "magna" } else if(i == 2u32) { "titan" } else { "pelagica" }
+}
+fn ep_small(i: u32) -> &'static str {
+    if(i == 0u32) { "minuta" } else if(i == 1u32) { "parva" } else if(i == 2u32) { "gracilis" } else { "nana" }
+}
+fn ep_tetra(i: u32) -> &'static str {
+    if(i == 0u32) { "tetra" } else if(i == 1u32) { "brevis" } else if(i == 2u32) { "simplex" } else { "monos" }
+}
+fn ep_deep(i: u32) -> &'static str {
+    if(i == 0u32) { "abyssi" } else if(i == 1u32) { "profunda" } else if(i == 2u32) { "ultima" } else { "nova" }
+}
+fn ep_reef(i: u32) -> &'static str {
+    if(i == 0u32) { "reefi" } else if(i == 1u32) { "bifin" }
+    else if(i == 2u32) { "marina" } else if(i == 3u32) { "viva" }
+    else if(i == 4u32) { "aurea" } else if(i == 5u32) { "caerula" }
+    else if(i == 6u32) { "lucida" } else { "viridis" }
+}
+fn ep_fallback(i: u32) -> &'static str {
+    if(i == 0u32) { "vorax" } else if(i == 1u32) { "rapida" }
+    else if(i == 2u32) { "bifin" } else if(i == 3u32) { "spinosa" }
+    else if(i == 4u32) { "grandis" } else if(i == 5u32) { "minuta" }
+    else if(i == 6u32) { "reefi" } else if(i == 7u32) { "abyssi" }
+    else if(i == 8u32) { "octa" } else if(i == 9u32) { "tetra" }
+    else if(i == 10u32) { "marina" } else if(i == 11u32) { "aurea" }
+    else if(i == 12u32) { "viridis" } else if(i == 13u32) { "caerula" }
+    else if(i == 14u32) { "pelagica" } else if(i == 15u32) { "profunda" }
+    else if(i == 16u32) { "gracilis" } else if(i == 17u32) { "cristata" }
+    else if(i == 18u32) { "lucida" } else if(i == 19u32) { "nova" }
+    else if(i == 20u32) { "velox" } else if(i == 21u32) { "ferox" }
+    else if(i == 22u32) { "simplex" } else if(i == 23u32) { "viva" }
+    else if(i == 24u32) { "fecunda" } else { "ovata" }
+}
+
+fn sci_name_in_use(clades: &Vec<Clade>, self_idx: i32, self_id: i32, candidate: &str) -> Bool {
+    let n = Vec::len(clades);
+    let mut found = false;
+    let mut i = 0usize;
+    while({ i < n and { not(found) } }) {
+        if((i as i32) != self_idx and { clades[i].id != self_id }) {
+            let s = String::as_str(&clades[i].sci_name);
+            if(not(String::is_empty(&clades[i].sci_name)) and { s == candidate }) {
+                found = true
+            }
+        };
+        i = i + 1usize
+    };
+    found
+}
+
+fn format_binomial(genus: &str, epithet: &str) -> String {
+    let mut out = String::with_capacity(36usize);
+    String::push_str(&mut out, genus);
+    String::push(&mut out, ' ');
+    String::push_str(&mut out, epithet);
+    out
+}
+
+fn default_mut_badge(c: &Clade) -> String {
+    let b = if(c.depth == 0i32 and { c.spec_tag == 0i32 }) { "Founder" }
+    else if(c.spec_tag == 3i32 or { c.anc_tissues[5] > 0i32 } or { c.anc_tox >= 0.14f32 }) { "+Venom" }
+    else if(c.spec_tag == 2i32 or { c.anc_tissues[2] > 0i32 } or { c.anc_arm >= 0.16f32 }) { "+Armor" }
+    else if(c.spec_tag == 8i32 or { c.anc_tissues[6] > 0i32 }) { "+Brood" }
+    else if(c.spec_tag == 4i32 or { c.anc_diet >= 0.52f32 }) { "+Carn" }
+    else if(c.spec_tag == 5i32) { "+Fin" }
+    else if(c.spec_tag == 6i32) { "+Eye" }
+    else if(c.spec_tag == 1i32) { "+Limb" }
+    else { "Morph" };
+    String::from_str(b)
+}
+
+pub fn compute_mut_badge(par: Option<&Clade>, child: &Clade) -> String {
+    let badge = match(par) {
+        None => "Founder",
+        Some(p) =>
+            if(child.anc_tissues[5] > p.anc_tissues[5] or { child.anc_tox - p.anc_tox > 0.12f32 }) {
+                "+Venom"
+            } else if(child.anc_tissues[2] > p.anc_tissues[2] or { child.anc_arm - p.anc_arm > 0.12f32 }) {
+                "+Armor"
+            } else if(child.anc_tissues[6] > p.anc_tissues[6]) {
+                "+Brood"
+            } else if(child.anc_diet - p.anc_diet > 0.15f32 or {
+                child.anc_tissues[1] > p.anc_tissues[1] and { child.anc_diet >= 0.48f32 }
+            }) {
+                "+Carn"
+            } else if(p.anc_diet - child.anc_diet > 0.15f32) {
+                "+Herb"
+            } else if(child.anc_tissues[0] > p.anc_tissues[0]) {
+                "+Fin"
+            } else if(child.anc_tissues[3] > p.anc_tissues[3]) {
+                "+Eye"
+            } else if(child.anc_tissues[4] > p.anc_tissues[4]) {
+                "+Storage"
+            } else if(child.anc_segs > p.anc_segs) {
+                "+Limb"
+            } else if(child.anc_segs < p.anc_segs) {
+                "-Limb"
+            } else {
+                "Morph"
+            }
+    };
+    String::from_str(badge)
+}
+
+fn clade_choose_genus_epithet(c: &Clade) -> (&'static str, &'static str, u32) {
+    let (tis, segs) = if(c.anc_segs <= 0i32) {
+        analyze_body_arr(&c.anc_body)
+    } else {
+        (c.anc_tissues, c.anc_segs)
+    };
+
+    let id_u: u32 = if(c.id > 0i32) { c.id as u32 } else { 1u32 };
+    let h1 = pcg32(
+        int_wrapping_mul(id_u, 2654435761u32)
+        ^ int_wrapping_mul(c.parent_id as u32, 40503u32)
+        ^ int_wrapping_mul(c.depth as u32, 7919u32)
+    );
+    let h2 = pcg32(
+        h1
+        ^ int_wrapping_mul(segs as u32, 1597u32)
+        ^ int_wrapping_mul(c.spec_tag as u32, 31337u32)
+    );
+
+    let is_plain_founder = c.depth == 0i32 and { c.spec_tag == 0i32 }
+        and { tis[5] == 0i32 } and { tis[2] == 0i32 } and { tis[6] == 0i32 }
+        and { c.anc_diet < 0.50f32 };
+
+    let genus = if(is_plain_founder) {
+        genus_founder((id_u - 1u32) % 6u32)
+    } else if(c.spec_tag == 8i32) {
+        genus_brood(h1 % 5u32)
+    } else if(tis[5] > 0i32 or { c.anc_tox >= 0.14f32 } or { c.spec_tag == 3i32 }) {
+        genus_venom(h1 % 5u32)
+    } else if(tis[2] > 0i32 or { c.anc_arm >= 0.16f32 } or { c.spec_tag == 2i32 }) {
+        genus_armor(h1 % 5u32)
+    } else if(tis[6] > 0i32) {
+        genus_brood(h1 % 5u32)
+    } else if(c.anc_diet >= 0.52f32 or { tis[1] >= 3i32 } or { c.spec_tag == 4i32 }) {
+        genus_hunter(h1 % 5u32)
+    } else if(tis[0] >= 4i32 or { c.spec_tag == 5i32 }) {
+        genus_swift(h1 % 5u32)
+    } else if(tis[3] >= 3i32 or { c.spec_tag == 6i32 }) {
+        genus_sensor(h1 % 5u32)
+    } else if(tis[4] >= 2i32 or { tis[4] >= 1i32 and { c.anc_mass >= 0.82f32 } }) {
+        genus_storage(h1 % 5u32)
+    } else {
+        genus_grazer(h1 % 6u32)
+    };
+
+    let epithet = if(is_plain_founder) {
+        if(segs >= 6i32 and { (h2 & 1u32) != 0u32 }) { "bifin" } else { ep_founder((id_u - 1u32) % 6u32) }
+    } else if(c.spec_tag == 8i32) {
+        ep_brood(h2 & 3u32)
+    } else if(c.anc_diet >= 0.55f32) {
+        ep_pred(h2 & 3u32)
+    } else if(tis[5] > 0i32 or { c.anc_tox >= 0.14f32 }) {
+        ep_ven(h2 & 3u32)
+    } else if(tis[2] > 0i32 or { c.anc_arm >= 0.16f32 }) {
+        ep_arm(h2 & 3u32)
+    } else if(tis[6] > 0i32) {
+        ep_brood(h2 & 3u32)
+    } else if(tis[0] >= 4i32) {
+        ep_swift(h2 & 3u32)
+    } else if(segs >= 8i32) {
+        ep_octa(h2 & 3u32)
+    } else if(c.anc_mass >= 0.92f32) {
+        ep_large(h2 & 3u32)
+    } else if(c.anc_mass <= 0.48f32) {
+        ep_small(h2 & 3u32)
+    } else if(segs <= 4i32) {
+        ep_tetra(h2 & 3u32)
+    } else if(c.depth >= 4i32) {
+        ep_deep(h2 & 3u32)
+    } else {
+        ep_reef(h2 & 7u32)
+    };
+
+    (genus, epithet, h2)
+}
+
+pub fn clade_make_name(c: &mut Clade) {
+    let (genus, epithet, _) = clade_choose_genus_epithet(c);
+    c.sci_name = format_binomial(genus, epithet);
+    if(String::is_empty(&c.mut_badge)) {
+        c.mut_badge = default_mut_badge(c)
+    };
+}
+
+pub fn clade_make_name_in_world(clades: &Vec<Clade>, self_idx: i32, c: &mut Clade) {
+    let (genus, epithet, h2) = clade_choose_genus_epithet(c);
+    let mut cand = format_binomial(genus, epithet);
+    if(sci_name_in_use(clades, self_idx, c.id, String::as_str(&cand))) {
+        let mut resolved = false;
+        let mut k = 0u32;
+        while({ k < 26u32 and { not(resolved) } }) {
+            let ep2 = ep_fallback(int_wrapping_add(h2, k) % 26u32);
+            let trial = format_binomial(genus, ep2);
+            if(not(sci_name_in_use(clades, self_idx, c.id, String::as_str(&trial)))) {
+                cand = trial;
+                resolved = true
+            };
+            k = k + 1u32
+        };
+        if(not(resolved)) {
+            let mut numbered = format_binomial(genus, epithet);
+            String::push(&mut numbered, '-');
+            push_i32_dec(&mut numbered, c.id);
+            cand = numbered
+        }
+    };
+    c.sci_name = cand;
+    if(String::is_empty(&c.mut_badge)) {
+        c.mut_badge = default_mut_badge(c)
+    };
+}
+
+// =========================================================================
+// Speciation Divergence, Classification, Pruning & History Compaction
+// =========================================================================
+
+fn compute_divergence(
+    ref_cl: &Clade,
+    org_buf: &Vec<f32>, o_off: usize,
+    body_buf: &Vec<u32>, b_off: usize,
+    tis: &[i32; 7],
+    segs: i32
+) -> f32 {
+    let d_segs = f32::abs((segs - ref_cl.anc_segs) as f32) * 0.14f32;
+    let mut d_tis = 0.0f32;
+    for(0usize..TREE_TISSUE_COUNT) { t =>
+        d_tis = d_tis + f32::abs((tis[t] - ref_cl.anc_tissues[t]) as f32) * 0.11f32
+    };
+    let mut d_struct = 0.0f32;
+    for(0usize..8usize) { k =>
+        let p1 = ref_cl.anc_body[k] & 7u32;
+        let p2 = body_buf[b_off + k] & 7u32;
+        let t1 = (ref_cl.anc_body[k] >> 3u32) & 7u32;
+        let t2 = (body_buf[b_off + k] >> 3u32) & 7u32;
+        if((p1 == 7u32) != (p2 == 7u32)) { d_struct = d_struct + 0.16f32 }
+        else if(p1 != 7u32 and { t1 != t2 }) { d_struct = d_struct + 0.14f32 }
+        else if(p1 != 7u32 and { p1 != p2 }) { d_struct = d_struct + 0.10f32 }
+        else { () }
+    };
+    let d_diet = f32::abs(org_buf[o_off + 14usize] - ref_cl.anc_diet) * 0.95f32;
+    let d_mass = f32::abs(org_buf[o_off + 12usize] - ref_cl.anc_mass) * 0.65f32;
+    let d_col  = (f32::abs(org_buf[o_off + 18usize] - ref_cl.anc_rgb[0])
+                + f32::abs(org_buf[o_off + 19usize] - ref_cl.anc_rgb[1])
+                + f32::abs(org_buf[o_off + 20usize] - ref_cl.anc_rgb[2])) * 0.18f32;
+    d_segs + d_tis + d_struct + d_diet + d_mass + d_col
+}
+
+fn classify_speciation_tag(par: &Clade, child: &Clade) -> i32 {
+    if(child.anc_tissues[5] > par.anc_tissues[5] or { child.anc_tox - par.anc_tox > 0.12f32 }) { 3i32 }
+    else if(child.anc_tissues[2] > par.anc_tissues[2] or { child.anc_arm - par.anc_arm > 0.12f32 }) { 2i32 }
+    else if(child.anc_tissues[6] > par.anc_tissues[6]) { 8i32 }
+    else if(child.anc_diet - par.anc_diet > 0.16f32 or { child.anc_tissues[1] > par.anc_tissues[1] }) { 4i32 }
+    else if(child.anc_tissues[0] > par.anc_tissues[0] + 1i32) { 5i32 }
+    else if(child.anc_tissues[3] > par.anc_tissues[3]) { 6i32 }
+    else if(child.anc_segs > par.anc_segs) { 1i32 }
+    else { 7i32 }
+}
+
+fn find_prunable_extinct_leaf(clades: &Vec<Clade>) -> i32 {
+    let n = Vec::len(clades);
+    let mut best_micro = -1i32;
+    let mut best_micro_peak = INT32_MAX_VAL;
+    let mut best_micro_depth_pref = -1i32;
+    let mut best_micro_span = 1.0e30f32;
+
+    let mut best_any = -1i32;
+    let mut best_any_peak = INT32_MAX_VAL;
+    let mut best_any_depth_pref = -1i32;
+    let mut best_any_span = 1.0e30f32;
+
+    for(0usize..n) { k =>
+        if(clades[k].live_pop <= 0i32) {
+            let kid = clades[k].id;
+            let mut has_child = false;
+            let mut m = 0usize;
+            while({ m < n and { not(has_child) } }) {
+                if(m != k and { clades[m].parent_id == kid }) {
+                    has_child = true
+                };
+                m = m + 1usize
+            };
+            if(not(has_child)) {
+                let pk = clades[k].peak_pop;
+                let depth_pref = if(clades[k].depth > 0i32) { 1i32 } else { 0i32 };
+                let span = if(clades[k].extinct_min >= clades[k].born_min) {
+                    clades[k].extinct_min - clades[k].born_min
+                } else {
+                    0.0f32
+                };
+
+                if(pk < 25i32) {
+                    let take_m = best_micro < 0i32
+                        or { pk < best_micro_peak }
+                        or { pk == best_micro_peak and { depth_pref > best_micro_depth_pref } }
+                        or { pk == best_micro_peak and { depth_pref == best_micro_depth_pref } and { span < best_micro_span } };
+                    if(take_m) {
+                        best_micro = k as i32;
+                        best_micro_peak = pk;
+                        best_micro_depth_pref = depth_pref;
+                        best_micro_span = span
+                    }
+                };
+
+                let take_a = best_any < 0i32
+                    or { pk < best_any_peak }
+                    or { pk == best_any_peak and { depth_pref > best_any_depth_pref } }
+                    or { pk == best_any_peak and { depth_pref == best_any_depth_pref } and { span < best_any_span } };
+                if(take_a) {
+                    best_any = k as i32;
+                    best_any_peak = pk;
+                    best_any_depth_pref = depth_pref;
+                    best_any_span = span
+                };
+            };
+        };
+    };
+    if(best_micro >= 0i32) { best_micro } else { best_any }
+}
+
+fn compact_pop_history(tw: &mut TreeWorld) {
+    let half = TREE_HIST_SAMPLES / 2usize;
+    let n = Vec::len(&tw.clades);
+    for(0usize..half) { k =>
+        if(k > 0usize) {
+            tw.hist_times[k] = tw.hist_times[2usize * k + 1usize]
+        };
+        for(0usize..n) { i =>
+            let cl = &mut tw.clades[i];
+            let a = cl.pop_hist[2usize * k];
+            let b = cl.pop_hist[2usize * k + 1usize];
+            cl.pop_hist[k] = if(a > b) { a } else { b }
+        }
+    };
+    for(half..TREE_HIST_SAMPLES) { k =>
+        tw.hist_times[k] = 0.0f32;
+        for(0usize..n) { i =>
+            let cl = &mut tw.clades[i];
+            cl.pop_hist[k] = 0u16
+        }
+    };
+    tw.hist_count = half as i32
+}
+
+fn make_clade_from_specimen(
+    id: i32, parent_id: i32, depth: i32, born_min: f32,
+    org_buf: &Vec<f32>, o_off: usize,
+    body_buf: &Vec<u32>, b_off: usize,
+    wx: f32, wy: f32
+) -> Clade {
+    let mut c = Clade::empty();
+    c.id = id;
+    c.parent_id = parent_id;
+    c.depth = depth;
+    c.born_min = born_min;
+    c.extinct_min = -1.0f32;
+    c.extinct_cause = EXTINCT_CAUSE_NONE;
+    c.live_pop = 1i32;
+    c.peak_pop = 1i32;
+    c.max_gen = org_buf[o_off + 21usize] as i32;
+    c.sample_wx = wx;
+    c.sample_wy = wy;
+
+    for(0usize..8usize) { k => c.anc_body[k] = body_buf[b_off + k] };
+    c.anc_diet = org_buf[o_off + 14usize];
+    c.anc_mass = org_buf[o_off + 12usize];
+    c.anc_arm  = org_buf[o_off + 15usize];
+    c.anc_jaw  = org_buf[o_off + 16usize];
+    c.anc_tox  = org_buf[o_off + 17usize];
+    c.anc_rgb[0] = org_buf[o_off + 18usize];
+    c.anc_rgb[1] = org_buf[o_off + 19usize];
+    c.anc_rgb[2] = org_buf[o_off + 20usize];
+    c.anc_gen = org_buf[o_off + 21usize] as i32;
+    let (tis, segs) = analyze_body_arr(&c.anc_body);
+    c.anc_tissues = tis;
+    c.anc_segs = segs;
+
+    c.cur_body = c.anc_body;
+    c.cur_diet = c.anc_diet;
+    c.cur_mass = c.anc_mass;
+    c.cur_arm  = c.anc_arm;
+    c.cur_jaw  = c.anc_jaw;
+    c.cur_tox  = c.anc_tox;
+    c.cur_rgb  = c.anc_rgb;
+    c.cur_tissues = c.anc_tissues;
+    c.cur_segs = c.anc_segs;
+    c
+}
+
+// =========================================================================
+// Tree 3.0 Speciation Tracker, Muller History, Biogeography & Milestones
+// =========================================================================
+
+pub fn tree_find_index_by_id(tw: &TreeWorld, clade_id: i32) -> i32 {
+    let n = Vec::len(&tw.clades);
+    let mut found = -1i32;
+    let mut i = 0usize;
+    while({ i < n and { found < 0i32 } }) {
+        if(tw.clades[i].id == clade_id) { found = i as i32 };
+        i = i + 1usize
+    };
+    found
+}
+
+pub fn tree_clade_count(tw: &TreeWorld) -> i32 {
+    Vec::len(&tw.clades) as i32
+}
+
+pub fn tree_living_count(tw: &TreeWorld) -> i32 {
+    let mut n = 0i32;
+    let cnt = Vec::len(&tw.clades);
+    for(0usize..cnt) { i =>
+        if(tw.clades[i].live_pop > 0i32) { n = n + 1i32 };
+    };
+    n
+}
+
+pub fn tree_max_time(tw: &TreeWorld) -> f32 {
+    if(tw.max_sim_min > 1.0f32) { tw.max_sim_min } else { 1.0f32 }
+}
+
+pub fn tree_get_locate(tw: &TreeWorld, clade_id: i32) -> Option<(f32, f32)> {
+    let idx = tree_find_index_by_id(tw, clade_id);
+    if(idx < 0i32) {
+        None
+    } else {
+        let u = idx as usize;
+        if(tw.clades[u].live_pop <= 0i32) { None }
+        else { Some((tw.clades[u].sample_wx, tw.clades[u].sample_wy)) }
+    }
+}
+
+pub fn tree_reset(
+    tw: &mut TreeWorld,
+    org_buf: &Vec<f32>, body_buf: &Vec<u32>,
+    num_basins: u32, bcols: u32
+) -> i32 {
+    Vec::clear(&mut tw.clades);
+    tw.next_clade_id = 1i32;
+    tw.max_sim_min = 0.0f32;
+    for(0usize..TREE_HIST_SAMPLES) { k => tw.hist_times[k] = 0.0f32 };
+    tw.hist_count = 1i32;
+    tw.hist_times[0] = 0.0f32;
+    milestone_reset(tw);
+    tree_clear_eras(tw);
+    foodweb_reset(tw);
+    hall_reset(tw);
+
+    if(num_basins == 0u32 or { bcols == 0u32 }) {
+        0i32
+    } else {
+        let total = num_basins * 64u32;
+        if(Vec::len(org_buf) < (total as usize) * 24usize or { Vec::len(body_buf) < (total as usize) * 8usize }) {
+            0i32
+        } else {
+            let mut brows = num_basins / bcols;
+            if(brows == 0u32) { brows = 1u32 };
+            let ww = (bcols * 32u32) as f32;
+            let wh = (brows * 32u32) as f32;
+
+            let mut range_acc: Vec<u16> = Vec::new();
+
+            for(0u32..total) { gid =>
+                let o_off = (gid as usize) * 24usize;
+                if(org_buf[o_off + 11usize] > 0.0f32) {
+                    let mut cid = (org_buf[o_off + 23usize] + 0.5f32) as i32;
+                    if(cid <= 0i32) { cid = 1i32 };
+                    let mut idx = tree_find_index_by_id(tw, cid);
+                    let bi = gid >> 6u32;
+                    let wx = ((bi % bcols) * 32u32) as f32 + org_buf[o_off];
+                    let wy = ((bi / bcols) * 32u32) as f32 + org_buf[o_off + 1usize];
+                    if(idx < 0i32) {
+                        if(Vec::len(&tw.clades) < TREE_MAX_CLADES) {
+                            idx = Vec::len(&tw.clades) as i32;
+                            let mut fc = make_clade_from_specimen(
+                                cid, 0i32, 0i32, 0.0f32,
+                                org_buf, o_off, body_buf, (gid as usize) * 8usize,
+                                wx, wy
+                            );
+                            fc.spec_tag = 0i32;
+                            fc.mut_badge = compute_mut_badge(None, &fc);
+                            clade_make_name_in_world(&tw.clades, idx, &mut fc);
+                            Vec::push(&mut tw.clades, fc);
+                            for(0usize..TREE_RANGE_CELLS) { _ => Vec::push(&mut range_acc, 0u16) };
+                            if(cid >= tw.next_clade_id) { tw.next_clade_id = cid + 1i32 };
+                        };
+                    } else {
+                        let u = idx as usize;
+                        tw.clades[u].live_pop = tw.clades[u].live_pop + 1i32;
+                        if(tw.clades[u].live_pop > tw.clades[u].peak_pop) {
+                            tw.clades[u].peak_pop = tw.clades[u].live_pop
+                        };
+                        let gen = org_buf[o_off + 21usize] as i32;
+                        if(gen > tw.clades[u].max_gen) {
+                            tw.clades[u].max_gen = gen
+                        };
+                    };
+                    if(idx >= 0i32) {
+                        let cell = range_cell_index(wx, wy, ww, wh);
+                        let r_off = (idx as usize) * TREE_RANGE_CELLS + cell;
+                        if(range_acc[r_off] < 65535u16) {
+                            range_acc[r_off] = range_acc[r_off] + 1u16
+                        };
+                    };
+                };
+            };
+
+            let n = Vec::len(&tw.clades);
+            let mut init_total_pop = 0i32;
+            for(0usize..n) { i =>
+                let cl = &mut tw.clades[i];
+                init_total_pop = init_total_pop + cl.live_pop;
+                let lp = cl.live_pop;
+                cl.pop_hist[0] = clamp_u16(lp);
+                normalize_range_map_slice(&range_acc, i * TREE_RANGE_CELLS, &mut cl.range_map)
+            };
+            tw.ms_peak_total_pop = init_total_pop;
+            n as i32
+        }
+    }
+}
+
+pub fn tree_update(
+    tw: &mut TreeWorld,
+    sim_min: f32,
+    org_buf: &mut Vec<f32>,
+    body_buf: &Vec<u32>,
+    num_basins: u32,
+    bcols: u32
+) -> i32 {
+    if(num_basins == 0u32 or { bcols == 0u32 }) {
+        0i32
+    } else {
+        let total = num_basins * 64u32;
+        if(Vec::len(org_buf) < (total as usize) * 24usize or { Vec::len(body_buf) < (total as usize) * 8usize }) {
+            0i32
+        } else {
+            if(sim_min > tw.max_sim_min) { tw.max_sim_min = sim_min };
+            if(Vec::is_empty(&tw.clades)) {
+                let _ = tree_reset(tw, org_buf, body_buf, num_basins, bcols);
+                0i32
+            } else {
+                tree_update_inner(tw, sim_min, org_buf, body_buf, num_basins, bcols, total)
+            }
+        }
+    }
+}
+
+fn tree_update_inner(
+    tw: &mut TreeWorld,
+    sim_min: f32,
+    org_buf: &mut Vec<f32>,
+    body_buf: &Vec<u32>,
+    num_basins: u32,
+    bcols: u32,
+    total: u32
+) -> i32 {
+
+    let mut brows = num_basins / bcols;
+    if(brows == 0u32) { brows = 1u32 };
+    let ww = (bcols * 32u32) as f32;
+    let wh = (brows * 32u32) as f32;
+
+    let n0 = Vec::len(&tw.clades);
+    let mut prev_pop      = Vec::filled(n0, 0i32);
+    let mut div_count     = Vec::filled(n0, 0i32);
+    let mut best_div      = Vec::filled(n0, 0.0f32);
+    let mut best_div_gid  = Vec::filled(n0, UINT32_MAX_VAL);
+    let mut sum_diet      = Vec::filled(n0, 0.0f32);
+    let mut sum_mass      = Vec::filled(n0, 0.0f32);
+    let mut sum_arm       = Vec::filled(n0, 0.0f32);
+    let mut sum_jaw       = Vec::filled(n0, 0.0f32);
+    let mut sum_tox       = Vec::filled(n0, 0.0f32);
+    let mut sum_segs      = Vec::filled(n0, 0.0f32);
+    let mut best_med_d2   = Vec::filled(n0, 1.0e30f32);
+    let mut best_med_gid  = Vec::filled(n0, UINT32_MAX_VAL);
+    let mut best_egg_d2   = Vec::filled(n0, 1.0e30f32);
+    let mut best_egg_gid  = Vec::filled(n0, UINT32_MAX_VAL);
+    let mut range_acc     = Vec::filled(n0 * TREE_RANGE_CELLS, 0u16);
+
+    for(0usize..n0) { i =>
+        prev_pop[i] = tw.clades[i].live_pop;
+        tw.clades[i].live_pop = 0i32
+    };
+
+    // Pass 1: accumulate per-clade means, live_pop, max_gen, 20x12 range heatmap, and speciation candidates
+    let mut global_carn_pop = 0i32;
+    let founder_id0 = tw.clades[0].id as f32;
+    for(0u32..total) { gid =>
+        let o_off = (gid as usize) * 24usize;
+        if(org_buf[o_off + 11usize] > 0.0f32) {
+            let cid = (org_buf[o_off + 23usize] + 0.5f32) as i32;
+            let mut idx = tree_find_index_by_id(tw, cid);
+            if(idx < 0i32) {
+                idx = 0i32;
+                org_buf[o_off + 23usize] = founder_id0
+            };
+            let u = idx as usize;
+            tw.clades[u].live_pop = tw.clades[u].live_pop + 1i32;
+            if(org_buf[o_off + 14usize] >= 0.55f32) {
+                global_carn_pop = global_carn_pop + 1i32
+            };
+            let gen = org_buf[o_off + 21usize] as i32;
+            if(gen > tw.clades[u].max_gen) { tw.clades[u].max_gen = gen };
+
+            let b_off = (gid as usize) * 8usize;
+            let (tis, segs) = analyze_body_at(body_buf, b_off);
+
+            sum_diet[u] = sum_diet[u] + org_buf[o_off + 14usize];
+            sum_mass[u] = sum_mass[u] + org_buf[o_off + 12usize];
+            sum_arm[u]  = sum_arm[u]  + org_buf[o_off + 15usize];
+            sum_jaw[u]  = sum_jaw[u]  + org_buf[o_off + 16usize];
+            sum_tox[u]  = sum_tox[u]  + org_buf[o_off + 17usize];
+            sum_segs[u] = sum_segs[u] + (segs as f32);
+
+            let bi = gid >> 6u32;
+            let wx = ((bi % bcols) * 32u32) as f32 + org_buf[o_off];
+            let wy = ((bi / bcols) * 32u32) as f32 + org_buf[o_off + 1usize];
+            let cell = range_cell_index(wx, wy, ww, wh);
+            let r_off = u * TREE_RANGE_CELLS + cell;
+            if(range_acc[r_off] < 65535u16) {
+                range_acc[r_off] = range_acc[r_off] + 1u16
+            };
+
+            // Detect real morphological + trait speciation threshold from hatched adults (ignore eggs o[22] < 0)
+            if(org_buf[o_off + 22usize] >= 0.0f32) {
+                let div = compute_divergence(&tw.clades[u], org_buf, o_off, body_buf, b_off, &tis, segs);
+                if(div >= 0.50f32 and { gen >= tw.clades[u].anc_gen + 2i32 }) {
+                    div_count[u] = div_count[u] + 1i32;
+                    if(div > best_div[u]) {
+                        best_div[u] = div;
+                        best_div_gid[u] = gid
+                    };
+                };
+            };
+        };
+    };
+
+    // Convert per-clade sums into exact clade means
+    let mut total_pop = 0i32;
+    let mut global_max_gen = 0i32;
+    for(0usize..n0) { i =>
+        let lp = tw.clades[i].live_pop;
+        total_pop = total_pop + lp;
+        if(tw.clades[i].max_gen > global_max_gen) { global_max_gen = tw.clades[i].max_gen };
+        if(lp > tw.clades[i].peak_pop) { tw.clades[i].peak_pop = lp };
+        if(lp > 0i32) {
+            let inv = 1.0f32 / (lp as f32);
+            sum_diet[i] = sum_diet[i] * inv;
+            sum_mass[i] = sum_mass[i] * inv;
+            sum_arm[i]  = sum_arm[i]  * inv;
+            sum_jaw[i]  = sum_jaw[i]  * inv;
+            sum_tox[i]  = sum_tox[i]  * inv;
+            sum_segs[i] = sum_segs[i] * inv
+        };
+    };
+
+    // Pass 2: select medoid representative minimizing squared distance to clade mean
+    for(0u32..total) { gid =>
+        let o_off = (gid as usize) * 24usize;
+        if(org_buf[o_off + 11usize] > 0.0f32) {
+            let cid = (org_buf[o_off + 23usize] + 0.5f32) as i32;
+            let idx = tree_find_index_by_id(tw, cid);
+            if(idx >= 0i32) {
+                let u = idx as usize;
+                if(tw.clades[u].live_pop > 0i32) {
+                    let segs = analyze_body_segs_at(body_buf, (gid as usize) * 8usize);
+                    let dd = org_buf[o_off + 14usize] - sum_diet[u];
+                    let da = org_buf[o_off + 15usize] - sum_arm[u];
+                    let dj = org_buf[o_off + 16usize] - sum_jaw[u];
+                    let dt = org_buf[o_off + 17usize] - sum_tox[u];
+                    let ds = ((segs as f32) - sum_segs[u]) * 0.15f32;
+                    let d2 = dd * dd + da * da + dj * dj + dt * dt + ds * ds;
+                    if(org_buf[o_off + 22usize] >= 0.0f32) {
+                        if(d2 < best_med_d2[u]) {
+                            best_med_d2[u] = d2;
+                            best_med_gid[u] = gid
+                        };
+                    } else {
+                        if(d2 < best_egg_d2[u]) {
+                            best_egg_d2[u] = d2;
+                            best_egg_gid[u] = gid
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    // Check if an ocean-wide mass extinction (> 28% drop from peak recently) is active
+    let mass_ext_active =
+        (tw.ms_peak_total_pop >= 40i32 and { (total_pop as f32) < (tw.ms_peak_total_pop as f32) * 0.72f32 })
+        or { tw.ms_last_extinct_min >= 0.0f32 and { (sim_min - tw.ms_last_extinct_min) <= 1.5f32 } };
+
+    // Apply medoid anatomy + clade mean traits + 20x12 range heatmap (frozen on extinction)
+    for(0usize..n0) { i =>
+        let mut fire_carn = false;
+        let mut carn_name = String::new();
+        let mut carn_pop = 0i32;
+        if(tw.clades[i].live_pop > 0i32) {
+            let cl = &mut tw.clades[i];
+            cl.extinct_min = -1.0f32;
+            cl.extinct_cause = EXTINCT_CAUSE_NONE;
+            let rgid = if(best_med_gid[i] != UINT32_MAX_VAL) { best_med_gid[i] } else { best_egg_gid[i] };
+            if(rgid != UINT32_MAX_VAL) {
+                let o_off = (rgid as usize) * 24usize;
+                let b_off = (rgid as usize) * 8usize;
+                let bi = rgid >> 6u32;
+                cl.sample_wx = ((bi % bcols) * 32u32) as f32 + org_buf[o_off];
+                cl.sample_wy = ((bi / bcols) * 32u32) as f32 + org_buf[o_off + 1usize];
+                for(0usize..8usize) { k => cl.cur_body[k] = body_buf[b_off + k] };
+                cl.cur_rgb[0] = org_buf[o_off + 18usize];
+                cl.cur_rgb[1] = org_buf[o_off + 19usize];
+                cl.cur_rgb[2] = org_buf[o_off + 20usize];
+                let (ctis, csegs) = analyze_body_arr(&cl.cur_body);
+                cl.cur_tissues = ctis;
+                cl.cur_segs = csegs
+            };
+            cl.cur_diet = sum_diet[i];
+            cl.cur_mass = sum_mass[i];
+            cl.cur_arm  = sum_arm[i];
+            cl.cur_jaw  = sum_jaw[i];
+            cl.cur_tox  = sum_tox[i];
+            normalize_range_map_slice(&range_acc, i * TREE_RANGE_CELLS, &mut cl.range_map);
+
+            if(not(tw.ms_first_carnivore) and { cl.cur_diet >= 0.60f32 } and { cl.live_pop >= 20i32 }) {
+                fire_carn = true;
+                carn_name = String::from_str(String::as_str(&cl.sci_name));
+                carn_pop = cl.live_pop
+            };
+        };
+        if(fire_carn) {
+            tw.ms_first_carnivore = true;
+            let mut msg = String::from_str("First Carnivore: ");
+            String::push_string(&mut msg, &carn_name);
+            String::push_str(&mut msg, " (pop ");
+            push_i32_dec(&mut msg, carn_pop);
+            String::push(&mut msg, ')');
+            milestone_push(tw, sim_min, 1i32, String::as_str(&msg))
+        };
+    };
+
+    // Infer extinction cause for clades transitioning prev_pop > 0 -> live_pop == 0
+    for(0usize..n0) { i =>
+        if(tw.clades[i].live_pop == 0i32 and { prev_pop[i] > 0i32 } and { tw.clades[i].extinct_min < 0.0f32 }) {
+            tw.clades[i].extinct_min = sim_min;
+            if(mass_ext_active) {
+                tw.clades[i].extinct_cause = EXTINCT_CAUSE_MASS_EXT
+            } else {
+                let cid = tw.clades[i].id;
+                let pid = tw.clades[i].parent_id;
+                let cdiet = tw.clades[i].cur_diet;
+                let mut outcompeted = false;
+                let mut j = 0usize;
+                while({ j < n0 and { not(outcompeted) } }) {
+                    if(j != i and { tw.clades[j].live_pop > 0i32 }) {
+                        if(tw.clades[j].parent_id == cid) {
+                            outcompeted = true
+                        } else if(tw.clades[j].parent_id == pid
+                            and { tw.clades[j].live_pop >= 15i32 }
+                            and { f32::abs(tw.clades[j].cur_diet - cdiet) < 0.25f32 }) {
+                            outcompeted = true
+                        } else { () }
+                    };
+                    j = j + 1usize
+                };
+                if(outcompeted) {
+                    tw.clades[i].extinct_cause = EXTINCT_CAUSE_OUTCOMPETE
+                } else if(global_carn_pop > 40i32 and { cdiet < 0.45f32 } and { tw.clades[i].cur_arm < 0.15f32 }) {
+                    tw.clades[i].extinct_cause = EXTINCT_CAUSE_PREDATED
+                } else {
+                    tw.clades[i].extinct_cause = EXTINCT_CAUSE_STARVED
+                }
+            }
+        };
+    };
+
+    // Record synchronized 48-slice population history (with automatic 48 -> 24 peak-preserving compaction)
+    if(tw.hist_count == 0i32 or { sim_min > tw.hist_times[(tw.hist_count - 1i32) as usize] + 0.01f32 }) {
+        if((tw.hist_count as usize) >= TREE_HIST_SAMPLES) {
+            compact_pop_history(tw)
+        };
+        let s = tw.hist_count as usize;
+        tw.hist_count = tw.hist_count + 1i32;
+        tw.hist_times[s] = sim_min;
+        for(0usize..n0) { i =>
+            let cl = &mut tw.clades[i];
+            let lp = cl.live_pop;
+            cl.pop_hist[s] = clamp_u16(lp)
+        }
+    } else if(tw.hist_count > 0i32) {
+        let s = (tw.hist_count - 1i32) as usize;
+        for(0usize..n0) { i =>
+            let cl = &mut tw.clades[i];
+            let lp = cl.live_pop;
+            cl.pop_hist[s] = clamp_u16(lp)
+        }
+    } else { () };
+
+    // Milestone kind 4: Major generation thresholds
+    while({ tw.ms_next_gen_idx < 6usize and { global_max_gen >= gen_threshold(tw.ms_next_gen_idx) } }) {
+        let mut msg = String::from_str("Generation ");
+        push_i32_dec(&mut msg, gen_threshold(tw.ms_next_gen_idx));
+        String::push_str(&mut msg, " Reached");
+        milestone_push(tw, sim_min, 4i32, String::as_str(&msg));
+        tw.ms_next_gen_idx = tw.ms_next_gen_idx + 1usize
+    };
+
+    // Milestone kind 2: Mass extinction drop (> 35% drop from rolling peak)
+    if(total_pop > tw.ms_peak_total_pop) {
+        tw.ms_peak_total_pop = total_pop
+    } else if(tw.ms_peak_total_pop >= 80i32
+        and { (total_pop as f32) < (tw.ms_peak_total_pop as f32) * 0.65f32 }
+        and { (sim_min - tw.ms_last_extinct_min) >= 2.0f32 }) {
+        let drop_pct = ((((tw.ms_peak_total_pop - total_pop) as f32) / (tw.ms_peak_total_pop as f32)) * 100.0f32 + 0.5f32) as i32;
+        let mut msg = String::from_str("Mass Extinction: -");
+        push_i32_dec(&mut msg, drop_pct);
+        String::push_str(&mut msg, "% Population");
+        milestone_push(tw, sim_min, 2i32, String::as_str(&msg));
+        tw.ms_peak_total_pop = total_pop;
+        tw.ms_last_extinct_min = sim_min
+    } else { () };
+
+    // Mint at most 2 new daughter species per update cycle
+    let mut minted = 0i32;
+    let mut orig_cnt = Vec::len(&tw.clades);
+    let mut i = 0usize;
+    let mut room_ok = true;
+    while({ i < orig_cnt and { minted < 2i32 } and { room_ok } }) {
+        let enough = (div_count[i] >= 5i32) or { div_count[i] >= 2i32 and { best_div[i] >= 0.78f32 } };
+        let can_branch = enough
+            and { best_div_gid[i] != UINT32_MAX_VAL }
+            and { not(sim_min - tw.clades[i].born_min < 0.35f32 and { tw.clades[i].depth > 0i32 }) };
+
+        if(can_branch) {
+            // Smart micro-twig pruning before refusing a new speciation when nearing TREE_MAX_CLADES
+            if(Vec::len(&tw.clades) >= TREE_MAX_CLADES - 2usize) {
+                let victim = find_prunable_extinct_leaf(&tw.clades);
+                if(victim >= 0i32 and { (victim as usize) != i }) {
+                    let vu = victim as usize;
+                    discard(Vec::remove(&mut tw.clades, vu));
+                    if(vu < Vec::len(&div_count)) { discard(Vec::remove(&mut div_count, vu)) };
+                    if(vu < Vec::len(&best_div)) { discard(Vec::remove(&mut best_div, vu)) };
+                    if(vu < Vec::len(&best_div_gid)) { discard(Vec::remove(&mut best_div_gid, vu)) };
+                    if(vu < orig_cnt) { orig_cnt = orig_cnt - 1usize };
+                    if(vu < i) { i = i - 1usize }
+                }
+            };
+
+            if(Vec::len(&tw.clades) >= TREE_MAX_CLADES) {
+                room_ok = false
+            } else {
+                let fgid = best_div_gid[i];
+                let fo_off = (fgid as usize) * 24usize;
+                let fb_off = (fgid as usize) * 8usize;
+                let fbi = fgid >> 6u32;
+                let fwx = ((fbi % bcols) * 32u32) as f32 + org_buf[fo_off];
+                let fwy = ((fbi / bcols) * 32u32) as f32 + org_buf[fo_off + 1usize];
+
+                let new_id = tw.next_clade_id;
+                tw.next_clade_id = tw.next_clade_id + 1i32;
+                let parent_id_val = tw.clades[i].id;
+                let child_depth = tw.clades[i].depth + 1i32;
+
+                let mut child = make_clade_from_specimen(
+                    new_id, parent_id_val, child_depth, sim_min,
+                    org_buf, fo_off, body_buf, fb_off, fwx, fwy
+                );
+                child.div_from_parent = best_div[i];
+                child.spec_tag = classify_speciation_tag(&tw.clades[i], &child);
+                child.mut_badge = compute_mut_badge(Some(&tw.clades[i]), &child);
+                let child_idx = Vec::len(&tw.clades);
+                clade_make_name_in_world(&tw.clades, child_idx as i32, &mut child);
+                Vec::push(&mut tw.clades, child);
+
+                // Reassign individuals in parent clade closer to new species than parent
+                let mut ch_range = Vec::filled(TREE_RANGE_CELLS, 0u16);
+                let mut reassigned = 0i32;
+                for(0u32..total) { gid =>
+                    let o_off = (gid as usize) * 24usize;
+                    if(org_buf[o_off + 11usize] > 0.0f32
+                        and { ((org_buf[o_off + 23usize] + 0.5f32) as i32) == parent_id_val }) {
+                        let b_off = (gid as usize) * 8usize;
+                        let (tis, segs) = analyze_body_at(body_buf, b_off);
+                        let d_par = compute_divergence(&tw.clades[i], org_buf, o_off, body_buf, b_off, &tis, segs);
+                        let d_ch  = compute_divergence(&tw.clades[child_idx], org_buf, o_off, body_buf, b_off, &tis, segs);
+                        if(gid == fgid or { d_par >= 0.44f32 and { d_ch < d_par * 0.92f32 } }) {
+                            org_buf[o_off + 23usize] = new_id as f32;
+                            reassigned = reassigned + 1i32;
+                            let bi = gid >> 6u32;
+                            let wx = ((bi % bcols) * 32u32) as f32 + org_buf[o_off];
+                            let wy = ((bi / bcols) * 32u32) as f32 + org_buf[o_off + 1usize];
+                            let cell = range_cell_index(wx, wy, ww, wh);
+                            if(ch_range[cell] < 65535u16) {
+                                ch_range[cell] = ch_range[cell] + 1u16
+                            };
+                        };
+                    };
+                };
+
+                let c_ref = &mut tw.clades[child_idx];
+                c_ref.live_pop = reassigned;
+                c_ref.peak_pop = reassigned;
+                normalize_range_map_slice(&ch_range, 0usize, &mut c_ref.range_map);
+                if(tw.hist_count > 0i32) {
+                    let s = (tw.hist_count - 1i32) as usize;
+                    c_ref.pop_hist[s] = clamp_u16(reassigned)
+                };
+
+                let p_ref = &mut tw.clades[i];
+                if(p_ref.live_pop >= reassigned) {
+                    p_ref.live_pop = p_ref.live_pop - reassigned
+                } else {
+                    p_ref.live_pop = 0i32
+                };
+                if(tw.hist_count > 0i32) {
+                    let s = (tw.hist_count - 1i32) as usize;
+                    let pcur = p_ref.pop_hist[s] as i32;
+                    p_ref.pop_hist[s] = clamp_u16(pcur - reassigned)
+                };
+                minted = minted + 1i32;
+
+                // Milestone kind 3: First armored/venomous clade & every 10th new clade minted
+                tw.ms_total_minted = tw.ms_total_minted + 1i32;
+                let ch_tag = tw.clades[child_idx].spec_tag;
+                let ch_arm_t = tw.clades[child_idx].anc_tissues[2];
+                let ch_arm_v = tw.clades[child_idx].anc_arm;
+                let ch_ven_t = tw.clades[child_idx].anc_tissues[5];
+                let ch_tox_v = tw.clades[child_idx].anc_tox;
+                let ch_name = String::from_str(String::as_str(&tw.clades[child_idx].sci_name));
+
+                if(not(tw.ms_first_armored) and { ch_tag == 2i32 or { ch_arm_t > 0i32 } or { ch_arm_v >= 0.16f32 } }) {
+                    tw.ms_first_armored = true;
+                    let mut msg = String::from_str("First Armored Species: ");
+                    String::push_string(&mut msg, &ch_name);
+                    milestone_push(tw, sim_min, 3i32, String::as_str(&msg))
+                };
+                if(not(tw.ms_first_venomous) and { ch_tag == 3i32 or { ch_ven_t > 0i32 } or { ch_tox_v >= 0.14f32 } }) {
+                    tw.ms_first_venomous = true;
+                    let mut msg = String::from_str("First Venomous Species: ");
+                    String::push_string(&mut msg, &ch_name);
+                    milestone_push(tw, sim_min, 3i32, String::as_str(&msg))
+                };
+                if((tw.ms_total_minted % 10i32) == 0i32) {
+                    let mut msg = String::from_str("Speciation Wave: ");
+                    push_i32_dec(&mut msg, Vec::len(&tw.clades) as i32);
+                    String::push_str(&mut msg, " Species (");
+                    String::push_string(&mut msg, &ch_name);
+                    String::push(&mut msg, ')');
+                    milestone_push(tw, sim_min, 3i32, String::as_str(&msg))
+                };
+            }
+        };
+        i = i + 1usize
+    };
+
+    minted
+}
+
+// =========================================================================
+// Phylogeny Queries: Leaderboard, Ancestor Chain, Export/Import, Eras & Milestones
+// =========================================================================
+
+pub fn tree_top_living(tw: &TreeWorld, max_k: i32) -> Vec<i32> {
+    if(max_k <= 0i32) {
+        Vec::new()
+    } else {
+        let cap = if((max_k as usize) > TREE_MAX_CLADES) { TREE_MAX_CLADES } else { max_k as usize };
+        let mut out = Vec::with_capacity(cap);
+        let cnt = Vec::len(&tw.clades);
+
+        for(0usize..cnt) { i =>
+            if(tw.clades[i].live_pop > 0i32) {
+                let n = Vec::len(&out);
+                let mut pos = n;
+                let mut scanning = true;
+                while({ pos > 0usize and { scanning } }) {
+                    let prev = out[pos - 1usize] as usize;
+                    let better = if(tw.clades[i].live_pop > tw.clades[prev].live_pop) {
+                        true
+                    } else if(tw.clades[i].live_pop == tw.clades[prev].live_pop) {
+                        if(tw.clades[i].peak_pop > tw.clades[prev].peak_pop) { true }
+                        else { tw.clades[i].peak_pop == tw.clades[prev].peak_pop and { tw.clades[i].id < tw.clades[prev].id } }
+                    } else {
+                        false
+                    };
+                    if(better) { pos = pos - 1usize } else { scanning = false }
+                };
+                if(pos < cap) {
+                    if(n < cap) {
+                        Vec::push(&mut out, 0i32)
+                    };
+                    let last = Vec::len(&out) - 1usize;
+                    let mut j = last;
+                    while({ j > pos }) {
+                        out[j] = out[j - 1usize];
+                        j = j - 1usize
+                    };
+                    out[pos] = i as i32
+                };
+            };
+        };
+        out
+    }
+}
+
+pub fn tree_ancestor_chain(tw: &TreeWorld, clade_id: i32, max_len: i32) -> Vec<i32> {
+    if(max_len <= 0i32 or { clade_id <= 0i32 }) {
+        Vec::new()
+    } else {
+        let mut tmp: Vec<i32> = Vec::with_capacity(32usize);
+        let mut cur_id = clade_id;
+        let mut walking = true;
+        while({ walking and { cur_id > 0i32 } and { Vec::len(&tmp) < TREE_MAX_CLADES } }) {
+            let idx = tree_find_index_by_id(tw, cur_id);
+            if(idx < 0i32) {
+                walking = false
+            } else {
+                let mut seen = false;
+                let tlen = Vec::len(&tmp);
+                for(0usize..tlen) { j =>
+                    if(tmp[j] == cur_id) { seen = true };
+                };
+                if(seen) {
+                    walking = false
+                } else {
+                    Vec::push(&mut tmp, cur_id);
+                    let pid = tw.clades[idx as usize].parent_id;
+                    if(pid <= 0i32 or { pid == cur_id }) {
+                        walking = false
+                    } else {
+                        cur_id = pid
+                    }
+                }
+            }
+        };
+        let len = Vec::len(&tmp);
+        if(len == 0usize) {
+            Vec::new()
+        } else {
+            let mlen = max_len as usize;
+            if(len <= mlen) {
+                let mut out = Vec::with_capacity(len);
+                for(0usize..len) { i =>
+                    Vec::push(&mut out, tmp[len - 1usize - i])
+                };
+                out
+            } else if(mlen == 1usize) {
+                let mut out = Vec::with_capacity(1usize);
+                Vec::push(&mut out, tmp[0]);
+                out
+            } else {
+                let mut out = Vec::with_capacity(mlen);
+                Vec::push(&mut out, tmp[len - 1usize]);
+                for(1usize..mlen) { i =>
+                    Vec::push(&mut out, tmp[mlen - 1usize - i])
+                };
+                out
+            }
+        }
+    }
+}
+
+pub fn tree_pop_milestone(tw: &mut TreeWorld) -> Option<Milestone> {
+    if(Vec::is_empty(&tw.ms_queue)) { None }
+    else { Vec::remove(&mut tw.ms_queue, 0usize) }
+}
+
+pub fn tree_clear_eras(tw: &mut TreeWorld) {
+    Vec::clear(&mut tw.eras)
+}
+
+pub fn tree_era_count(tw: &TreeWorld) -> i32 {
+    Vec::len(&tw.eras) as i32
+}
+
+pub fn tree_push_era(tw: &mut TreeWorld, sim_min: f32, kind: i32, title: &str) {
+    let n = Vec::len(&tw.eras);
+    let mut dup = false;
+    let mut i = 0usize;
+    while({ i < n and { not(dup) } }) {
+        if(tw.eras[i].kind == kind
+            and { f32::abs(tw.eras[i].sim_min - sim_min) < 0.001f32 }
+            and { String::as_str(&tw.eras[i].title) == title }) {
+            dup = true
+        };
+        i = i + 1usize
+    };
+    if(not(dup)) {
+        if(Vec::len(&tw.eras) >= TREE_MAX_ERAS) {
+            let _ = Vec::remove(&mut tw.eras, 0usize);
+        };
+        Vec::push(&mut tw.eras, TreeEra::new(sim_min, kind, title))
+    };
+}
+
+pub fn tree_hist_count(tw: &TreeWorld) -> i32 {
+    tw.hist_count
+}
+
+pub fn tree_hist_time(tw: &TreeWorld, idx: i32) -> f32 {
+    if(idx < 0i32 or { idx >= tw.hist_count }) { 0.0f32 }
+    else { tw.hist_times[idx as usize] }
+}
+
+pub fn tree_export_hist(tw: &TreeWorld, max_n: i32) -> Vec<f32> {
+    if(max_n <= 0i32 or { tw.hist_count <= 0i32 }) {
+        Vec::new()
+    } else {
+        let n = if(tw.hist_count < max_n) { tw.hist_count as usize } else { max_n as usize };
+        let mut out = Vec::with_capacity(n);
+        for(0usize..n) { i => Vec::push(&mut out, tw.hist_times[i]) };
+        out
+    }
+}
+
+pub fn tree_import_hist(tw: &mut TreeWorld, in_times: &Vec<f32>) {
+    for(0usize..TREE_HIST_SAMPLES) { k => tw.hist_times[k] = 0.0f32 };
+    tw.hist_count = 0i32;
+    let cnt = Vec::len(in_times);
+    if(cnt > 0usize) {
+        let n = if(cnt > TREE_HIST_SAMPLES) { TREE_HIST_SAMPLES } else { cnt };
+        for(0usize..n) { i => tw.hist_times[i] = in_times[i] };
+        tw.hist_count = n as i32;
+        if(tw.hist_times[n - 1usize] > tw.max_sim_min) {
+            tw.max_sim_min = tw.hist_times[n - 1usize]
+        };
+    };
+}
+
+pub fn tree_export_all(tw: &TreeWorld, max_count: i32) -> Vec<Clade> {
+    if(max_count <= 0i32 or { Vec::is_empty(&tw.clades) }) {
+        Vec::new()
+    } else {
+        let cnt = Vec::len(&tw.clades);
+        let n = if(cnt < (max_count as usize)) { cnt } else { max_count as usize };
+        let mut out = Vec::with_capacity(n);
+        for(0usize..n) { i => Vec::push(&mut out, Clade::clone_clade(&tw.clades[i])) };
+        out
+    }
+}
+
+pub fn tree_import_all(tw: &mut TreeWorld, in_clades: &Vec<Clade>) -> i32 {
+    Vec::clear(&mut tw.clades);
+    tw.next_clade_id = 1i32;
+    tw.max_sim_min = 0.0f32;
+    for(0usize..TREE_HIST_SAMPLES) { k => tw.hist_times[k] = 0.0f32 };
+    tw.hist_count = 0i32;
+    milestone_reset(tw);
+    tree_clear_eras(tw);
+    foodweb_reset(tw);
+    hall_reset(tw);
+
+    let cnt = Vec::len(in_clades);
+    if(cnt == 0usize) {
+        0i32
+    } else {
+        let n = if(cnt > TREE_MAX_CLADES) { TREE_MAX_CLADES } else { cnt };
+        for(0usize..n) { i => Vec::push(&mut tw.clades, Clade::clone_clade(&in_clades[i])) };
+
+        let mut max_gen_seen = 0i32;
+        let mut total_pop = 0i32;
+        let mut daughter_count = 0i32;
+
+        for(0usize..n) { i =>
+            let (atis, asegs) = analyze_body_arr(&tw.clades[i].anc_body);
+            tw.clades[i].anc_tissues = atis;
+            tw.clades[i].anc_segs = asegs;
+            let (ctis, csegs) = analyze_body_arr(&tw.clades[i].cur_body);
+            tw.clades[i].cur_tissues = ctis;
+            tw.clades[i].cur_segs = csegs;
+
+            if(tw.clades[i].id >= tw.next_clade_id) { tw.next_clade_id = tw.clades[i].id + 1i32 };
+            if(tw.clades[i].born_min > tw.max_sim_min) { tw.max_sim_min = tw.clades[i].born_min };
+            if(tw.clades[i].extinct_min > tw.max_sim_min) { tw.max_sim_min = tw.clades[i].extinct_min };
+
+            if(String::is_empty(&tw.clades[i].sci_name)) {
+                let mut copy_c = Clade::clone_clade(&tw.clades[i]);
+                clade_make_name_in_world(&tw.clades, i as i32, &mut copy_c);
+                tw.clades[i].sci_name = copy_c.sci_name
+            };
+            if(String::is_empty(&tw.clades[i].mut_badge)) {
+                let pid = tw.clades[i].parent_id;
+                let pidx = if(pid > 0i32) { tree_find_index_by_id(tw, pid) } else { -1i32 };
+                let badge = if(pidx >= 0i32) {
+                    compute_mut_badge(Some(&tw.clades[pidx as usize]), &tw.clades[i])
+                } else {
+                    compute_mut_badge(None, &tw.clades[i])
+                };
+                tw.clades[i].mut_badge = badge
+            };
+
+            if(tw.clades[i].max_gen > max_gen_seen) { max_gen_seen = tw.clades[i].max_gen };
+            if(tw.clades[i].live_pop > 0i32) { total_pop = total_pop + tw.clades[i].live_pop };
+            if(tw.clades[i].depth > 0i32 or { tw.clades[i].parent_id > 0i32 }) {
+                daughter_count = daughter_count + 1i32
+            };
+            if(tw.clades[i].cur_diet >= 0.60f32 and { tw.clades[i].peak_pop >= 20i32 }) {
+                tw.ms_first_carnivore = true
+            };
+            if(tw.clades[i].spec_tag == 2i32 or { tw.clades[i].anc_tissues[2] > 0i32 } or { tw.clades[i].anc_arm >= 0.16f32 }) {
+                tw.ms_first_armored = true
+            };
+            if(tw.clades[i].spec_tag == 3i32 or { tw.clades[i].anc_tissues[5] > 0i32 } or { tw.clades[i].anc_tox >= 0.14f32 }) {
+                tw.ms_first_venomous = true
+            };
+        };
+
+        while({ tw.ms_next_gen_idx < 6usize and { max_gen_seen >= gen_threshold(tw.ms_next_gen_idx) } }) {
+            tw.ms_next_gen_idx = tw.ms_next_gen_idx + 1usize
+        };
+        tw.ms_total_minted = daughter_count;
+        tw.ms_peak_total_pop = total_pop;
+        n as i32
+    }
+}
+
+// =========================================================================
+// Pelagic 3.0: Live Food Web ("Who Eats Whom")
+// =========================================================================
+
+pub fn foodweb_reset(tw: &mut TreeWorld) {
+    Vec::clear(&mut tw.fw_edges)
+}
+
+pub fn foodweb_edge_count(tw: &TreeWorld) -> i32 {
+    let n = Vec::len(&tw.fw_edges);
+    if(n > FOODWEB_MAX_EDGES) { FOODWEB_MAX_EDGES as i32 } else { n as i32 }
+}
+
+fn foodweb_find_edge(edges: &Vec<FoodEdge>, pred_id: i32, prey_id: i32) -> i32 {
+    let n = Vec::len(edges);
+    let mut found = -1i32;
+    let mut i = 0usize;
+    while({ i < n and { found < 0i32 } }) {
+        if(edges[i].pred_clade_id == pred_id and { edges[i].prey_clade_id == prey_id }) {
+            found = i as i32
+        };
+        i = i + 1usize
+    };
+    found
+}
+
+fn foodweb_edge_before(a: &FoodEdge, b: &FoodEdge) -> Bool {
+    if(a.bites_per_min > b.bites_per_min) { true }
+    else if(a.bites_per_min < b.bites_per_min) { false }
+    else if(a.total_bites > b.total_bites) { true }
+    else if(a.total_bites < b.total_bites) { false }
+    else if(a.pred_clade_id != b.pred_clade_id) { a.pred_clade_id < b.pred_clade_id }
+    else { a.prey_clade_id < b.prey_clade_id }
+}
+
+pub fn foodweb_ingest(tw: &mut TreeWorld, matrix4096: &Vec<u32>, dt_min_in: f32) {
+    if(Vec::len(matrix4096) >= FOODWEB_MATRIX_N * FOODWEB_MATRIX_N) {
+        foodweb_ingest_inner(tw, matrix4096, dt_min_in)
+    };
+}
+
+fn foodweb_ingest_inner(tw: &mut TreeWorld, matrix4096: &Vec<u32>, dt_min_in: f32) {
+    let dt_min = if(dt_min_in < 0.0001f32) { 0.0001f32 } else { dt_min_in };
+
+    // Map each modulo-64 bucket to its highest-population living clade
+    let mut bucket_cid = [0i32; 64];
+    let mut bucket_pop = [0i32; 64];
+    let n_cl = Vec::len(&tw.clades);
+    for(0usize..n_cl) { i =>
+        let lp = tw.clades[i].live_pop;
+        let cid = tw.clades[i].id;
+        if(lp > 0i32 and { cid > 0i32 }) {
+            let b = (cid as usize) & (FOODWEB_MATRIX_N - 1usize);
+            if(lp > bucket_pop[b] or { lp == bucket_pop[b] and { cid < bucket_cid[b] } }) {
+                bucket_pop[b] = lp;
+                bucket_cid[b] = cid
+            };
+        };
+    };
+
+    // EMA decay for existing edges before ingesting fresh predation matrix
+    let alpha = clampf(1.0f32 - f32::exp((0.0f32 - dt_min) / 0.35f32), 0.10f32, 0.75f32);
+    let keep = 1.0f32 - alpha;
+    let cur_n = Vec::len(&tw.fw_edges);
+    for(0usize..cur_n) { i =>
+        tw.fw_edges[i].bites_per_min = tw.fw_edges[i].bites_per_min * keep
+    };
+
+    // Ingest all non-zero (pred_bucket, prey_bucket) pairs (including cannibalism)
+    for(0usize..FOODWEB_MATRIX_N) { pb =>
+        let pred_id = bucket_cid[pb];
+        if(pred_id > 0i32) {
+            let row_off = pb * FOODWEB_MATRIX_N;
+            for(0usize..FOODWEB_MATRIX_N) { qb =>
+                let bites = matrix4096[row_off + qb];
+                if(bites > 0u32) {
+                    let prey_id = bucket_cid[qb];
+                    if(prey_id > 0i32) {
+                        let inst_rate = (bites as f32) / dt_min;
+                        let idx = foodweb_find_edge(&tw.fw_edges, pred_id, prey_id);
+                        if(idx >= 0i32) {
+                            let u = idx as usize;
+                            tw.fw_edges[u].bites_per_min = tw.fw_edges[u].bites_per_min + alpha * inst_rate;
+                            tw.fw_edges[u].total_bites = tw.fw_edges[u].total_bites + (bites as u64)
+                        } else if(Vec::len(&tw.fw_edges) < FOODWEB_POOL_CAP) {
+                            Vec::push(&mut tw.fw_edges, FoodEdge {
+                                pred_clade_id: pred_id,
+                                prey_clade_id: prey_id,
+                                bites_per_min: inst_rate,
+                                total_bites: bites as u64
+                            })
+                        } else {
+                            let mut worst = 0usize;
+                            let fn_len = Vec::len(&tw.fw_edges);
+                            for(1usize..fn_len) { k =>
+                                if(tw.fw_edges[k].bites_per_min < tw.fw_edges[worst].bites_per_min) {
+                                    worst = k
+                                };
+                            };
+                            if(inst_rate > tw.fw_edges[worst].bites_per_min) {
+                                tw.fw_edges[worst] = FoodEdge {
+                                    pred_clade_id: pred_id,
+                                    prey_clade_id: prey_id,
+                                    bites_per_min: inst_rate,
+                                    total_bites: bites as u64
+                                }
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    // Prune dead (extinct predator or prey) and stale edges
+    let mut w = 0usize;
+    let total_e = Vec::len(&tw.fw_edges);
+    for(0usize..total_e) { i =>
+        let e = tw.fw_edges[i];
+        let pidx = tree_find_index_by_id(tw, e.pred_clade_id);
+        let qidx = tree_find_index_by_id(tw, e.prey_clade_id);
+        let alive = pidx >= 0i32 and { qidx >= 0i32 }
+            and { tw.clades[pidx as usize].live_pop > 0i32 }
+            and { tw.clades[qidx as usize].live_pop > 0i32 }
+            and { e.bites_per_min >= 0.05f32 };
+        if(alive) {
+            if(w != i) { tw.fw_edges[w] = e };
+            w = w + 1usize
+        };
+    };
+    Vec::truncate(&mut tw.fw_edges, w);
+
+    if(Vec::len(&tw.fw_edges) > 1usize) {
+        Vec::sort_by(&mut tw.fw_edges, foodweb_edge_before)
+    };
+    if(Vec::len(&tw.fw_edges) > FOODWEB_MAX_EDGES) {
+        Vec::truncate(&mut tw.fw_edges, FOODWEB_MAX_EDGES)
+    };
+}
+
+// =========================================================================
+// Pelagic 3.0: Live Ocean Hall of Fame & r-vs-K Niche Scatterplot
+// =========================================================================
+
+pub fn hall_reset(tw: &mut TreeWorld) {
+    Vec::clear(&mut tw.hall);
+    for(0usize..HALL_COUNT) { c =>
+        Vec::push(&mut tw.hall, HallRecord::empty(c as i32))
+    };
+    Vec::clear(&mut tw.niche_dots)
+}
+
+pub fn niche_dot_count(tw: &TreeWorld) -> i32 {
+    Vec::len(&tw.niche_dots) as i32
+}
+
+pub fn hall_jump_info(tw: &TreeWorld, category: i32) -> Option<(u32, f32, f32)> {
+    if(category < 0i32 or { (category as usize) >= Vec::len(&tw.hall) }) {
+        None
+    } else {
+        let r = &tw.hall[category as usize];
+        if(not(r.valid)) { None } else { Some((r.entity_uid, r.wx, r.wy)) }
+    }
+}
+
+fn hall_fill_record(
+    tw: &mut TreeWorld,
+    category: usize,
+    gid: u32,
+    value: f32,
+    org_buf: &Vec<f32>,
+    body_buf: &Vec<u32>,
+    bcols: u32
+) {
+    let o_off = (gid as usize) * 24usize;
+    let b_off = (gid as usize) * 8usize;
+    let bi = gid >> 6u32;
+    let cid = (org_buf[o_off + 23usize] + 0.5f32) as i32;
+
+    let mut body_arr = [0u32; 8];
+    for(0usize..8usize) { k => body_arr[k] = body_buf[b_off + k] };
+
+    let cidx = tree_find_index_by_id(tw, cid);
+    let sci_name = if(cidx >= 0i32 and { not(String::is_empty(&tw.clades[cidx as usize].sci_name)) }) {
+        String::from_str(String::as_str(&tw.clades[cidx as usize].sci_name))
+    } else if(cid > 0i32) {
+        let mut s = String::from_str("Clade C");
+        push_i32_dec(&mut s, cid);
+        s
+    } else {
+        String::from_str("Unknown")
+    };
+
+    tw.hall[category] = HallRecord {
+        category: category as i32,
+        valid: true,
+        entity_uid: body_get_uid_at(body_buf, b_off),
+        gid: gid as i32,
+        clade_id: cid,
+        gen: org_buf[o_off + 21usize] as i32,
+        value: value,
+        wx: ((bi % bcols) * 32u32) as f32 + org_buf[o_off],
+        wy: ((bi / bcols) * 32u32) as f32 + org_buf[o_off + 1usize],
+        diet: org_buf[o_off + 14usize],
+        rgb: [org_buf[o_off + 18usize], org_buf[o_off + 19usize], org_buf[o_off + 20usize]],
+        body: body_arr,
+        sci_name: sci_name
+    }
+}
+
+pub fn hall_update(
+    tw: &mut TreeWorld,
+    org_buf: &Vec<f32>,
+    body_buf: &Vec<u32>,
+    stats4_buf: &Vec<u32>,
+    num_basins: u32,
+    bcols: u32
+) {
+    hall_reset(tw);
+    if(num_basins > 0u32 and { bcols > 0u32 }) {
+        let total = num_basins * 64u32;
+        if(Vec::len(org_buf) >= (total as usize) * 24usize and { Vec::len(body_buf) >= (total as usize) * 8usize }) {
+            hall_update_inner(tw, org_buf, body_buf, stats4_buf, total, bcols)
+        };
+    };
+}
+
+fn hall_update_inner(
+    tw: &mut TreeWorld,
+    org_buf: &Vec<f32>,
+    body_buf: &Vec<u32>,
+    stats4_buf: &Vec<u32>,
+    total: u32,
+    bcols: u32
+) {
+    let has_stats = Vec::len(stats4_buf) >= (total as usize) * 4usize;
+
+    // 0: Oldest Survivor
+    let mut best_old_gid = UINT32_MAX_VAL;
+    let mut best_old_age = -1.0f32;
+    let mut best_old_gen = -1i32;
+
+    // 1: Apex Hunter (kills, fallback to highest diet * jaw)
+    let mut best_kill_gid   = UINT32_MAX_VAL;
+    let mut best_kills      = 0u32;
+    let mut best_kill_tie   = -1.0f32;
+    let mut best_pred_gid   = UINT32_MAX_VAL;
+    let mut best_pred_score = -1.0f32;
+    let mut best_pred_diet  = -1.0f32;
+
+    // 2: Prolific Parent (births, fallback to highest gen)
+    let mut best_birth_gid  = UINT32_MAX_VAL;
+    let mut best_births     = 0u32;
+    let mut best_birth_gen  = -1i32;
+    let mut best_gen_gid    = UINT32_MAX_VAL;
+    let mut best_gen_val    = -1i32;
+    let mut best_gen_age    = -1.0f32;
+
+    // 3: Fastest Swimmer
+    let mut best_spd_gid    = UINT32_MAX_VAL;
+    let mut best_spd        = -1.0f32;
+
+    // 4: Largest Giant
+    let mut best_mass_gid   = UINT32_MAX_VAL;
+    let mut best_mass       = -1.0f32;
+
+    // 5: Most Complex Body (segs, tie-break by gen)
+    let mut best_cplx_gid   = UINT32_MAX_VAL;
+    let mut best_cplx_segs  = -1i32;
+    let mut best_cplx_gen   = -1i32;
+
+    let mut live_swimmers = 0u32;
+
+    for(0u32..total) { gid =>
+        let o_off = (gid as usize) * 24usize;
+        if(org_buf[o_off + 11usize] > 0.0f32 and { org_buf[o_off + 22usize] >= 0.0f32 }) {
+            live_swimmers = live_swimmers + 1u32;
+            let gen = org_buf[o_off + 21usize] as i32;
+
+            // 0: Oldest Survivor
+            let age_s = org_buf[o_off + 22usize] * 0.04f32;
+            if(age_s > best_old_age or { age_s == best_old_age and { gen > best_old_gen } }) {
+                best_old_age = age_s;
+                best_old_gen = gen;
+                best_old_gid = gid
+            };
+
+            // 1: Apex Hunter
+            let kills = if(has_stats) { stats4_buf[(gid as usize) * 4usize] } else { 0u32 };
+            let pred_score = org_buf[o_off + 14usize] * org_buf[o_off + 16usize];
+            if(kills > 0u32) {
+                if(kills > best_kills or { kills == best_kills and { pred_score > best_kill_tie } }) {
+                    best_kills = kills;
+                    best_kill_tie = pred_score;
+                    best_kill_gid = gid
+                }
+            };
+            if(pred_score > best_pred_score or { pred_score == best_pred_score and { org_buf[o_off + 14usize] > best_pred_diet } }) {
+                best_pred_score = pred_score;
+                best_pred_diet = org_buf[o_off + 14usize];
+                best_pred_gid = gid
+            };
+
+            // 2: Prolific Parent
+            let births = if(has_stats) { stats4_buf[(gid as usize) * 4usize + 1usize] } else { 0u32 };
+            if(births > 0u32) {
+                if(births > best_births or { births == best_births and { gen > best_birth_gen } }) {
+                    best_births = births;
+                    best_birth_gen = gen;
+                    best_birth_gid = gid
+                }
+            };
+            if(gen > best_gen_val or { gen == best_gen_val and { age_s > best_gen_age } }) {
+                best_gen_val = gen;
+                best_gen_age = age_s;
+                best_gen_gid = gid
+            };
+
+            // 3: Fastest Swimmer
+            let vx = org_buf[o_off + 2usize];
+            let vy = org_buf[o_off + 3usize];
+            let speed = f32::sqrt(vx * vx + vy * vy);
+            if(speed > best_spd) {
+                best_spd = speed;
+                best_spd_gid = gid
+            };
+
+            // 4: Largest Giant
+            let mass = org_buf[o_off + 12usize];
+            if(mass > best_mass) {
+                best_mass = mass;
+                best_mass_gid = gid
+            };
+
+            // 5: Most Complex Body
+            let segs = analyze_body_segs_at(body_buf, (gid as usize) * 8usize);
+            if(segs > best_cplx_segs or { segs == best_cplx_segs and { gen > best_cplx_gen } }) {
+                best_cplx_segs = segs;
+                best_cplx_gen = gen;
+                best_cplx_gid = gid
+            };
+        };
+    };
+
+    if(best_old_gid != UINT32_MAX_VAL) {
+        hall_fill_record(tw, 0usize, best_old_gid, best_old_age, org_buf, body_buf, bcols)
+    };
+    if(best_kill_gid != UINT32_MAX_VAL) {
+        hall_fill_record(tw, 1usize, best_kill_gid, best_kills as f32, org_buf, body_buf, bcols)
+    } else if(best_pred_gid != UINT32_MAX_VAL) {
+        hall_fill_record(tw, 1usize, best_pred_gid, 0.0f32, org_buf, body_buf, bcols)
+    } else { () };
+    if(best_birth_gid != UINT32_MAX_VAL) {
+        hall_fill_record(tw, 2usize, best_birth_gid, best_births as f32, org_buf, body_buf, bcols)
+    } else if(best_gen_gid != UINT32_MAX_VAL) {
+        hall_fill_record(tw, 2usize, best_gen_gid, 0.0f32, org_buf, body_buf, bcols)
+    } else { () };
+    if(best_spd_gid != UINT32_MAX_VAL) {
+        hall_fill_record(tw, 3usize, best_spd_gid, best_spd, org_buf, body_buf, bcols)
+    };
+    if(best_mass_gid != UINT32_MAX_VAL) {
+        hall_fill_record(tw, 4usize, best_mass_gid, best_mass, org_buf, body_buf, bcols)
+    };
+    if(best_cplx_gid != UINT32_MAX_VAL) {
+        hall_fill_record(tw, 5usize, best_cplx_gid, best_cplx_segs as f32, org_buf, body_buf, bcols)
+    };
+
+    // Populate up to NICHE_MAX_DOTS evenly-strided living swimmers for the r-vs-K Niche Atlas
+    if(live_swimmers > 0u32) {
+        let want: usize = if((live_swimmers as usize) < NICHE_MAX_DOTS) { live_swimmers as usize } else { NICHE_MAX_DOTS };
+        let mut seen = 0u64;
+        let mut out_i = 0usize;
+        let mut gid = 0u32;
+        while({ gid < total and { out_i < want } }) {
+            let o_off = (gid as usize) * 24usize;
+            if(org_buf[o_off + 11usize] > 0.0f32 and { org_buf[o_off + 22usize] >= 0.0f32 }) {
+                if(seen * (want as u64) >= (out_i as u64) * (live_swimmers as u64)) {
+                    let (longevity, repro_mat, mut_global) = if(has_stats) {
+                        let mut ls = stats4_buf[(gid as usize) * 4usize + 2usize];
+                        let mut eg = stats4_buf[(gid as usize) * 4usize + 3usize];
+                        if(ls == 0u32) { ls = 436211711u32 };
+                        if(eg == 0u32) { eg = 1246925856u32 };
+                        (
+                            clampf(1.10f32 + (((ls >> 24u32) & 255u32) as f32) * 0.013333334f32, 1.10f32, 4.50f32),
+                            clampf(0.35f32 + ((eg & 63u32) as f32) * 0.00952381f32, 0.35f32, 0.95f32),
+                            clampf(0.15f32 + (((eg >> 6u32) & 63u32) as f32) * 0.053174603f32, 0.15f32, 3.50f32)
+                        )
+                    } else {
+                        (1.45f32, 0.65f32, 1.00f32)
+                    };
+                    Vec::push(&mut tw.niche_dots, NicheDot {
+                        diet: clampf(org_buf[o_off + 14usize], 0.0f32, 1.0f32),
+                        mass: clampf(org_buf[o_off + 12usize], 0.35f32, 1.45f32),
+                        longevity: longevity,
+                        repro_mat: repro_mat,
+                        mut_global: mut_global,
+                        clade_id: (org_buf[o_off + 23usize] + 0.5f32) as i32,
+                        rgb: [
+                            clampf(org_buf[o_off + 18usize], 0.0f32, 1.0f32),
+                            clampf(org_buf[o_off + 19usize], 0.0f32, 1.0f32),
+                            clampf(org_buf[o_off + 20usize], 0.0f32, 1.0f32)
+                        ]
+                    });
+                    out_i = out_i + 1usize
+                };
+                seen = seen + 1u64
+            };
+            gid = gid + 1u32
+        }
+    };
+}
+
+// =========================================================================
+// Minimap RGBA Builder, Persistent UID Tracker & Nearest-Organism Picker
+// =========================================================================
+
+pub fn build_minimap_rgba(
+    out_px: &mut Vec<u32>,
+    org_buf: &Vec<f32>,
+    env_buf: &Vec<f32>,
+    num_basins: u32,
+    bcols: u32,
+    brows: u32,
+    world_cfg: u32,
+    highlight_clade_id: i32
+) {
+    if(bcols > 0u32 and { brows > 0u32 }) {
+        let need_px = MINIMAP_W * MINIMAP_H;
+        if(Vec::len(out_px) < need_px) {
+            Vec::resize(out_px, need_px, 0u32)
+        };
+        let ww = (bcols * 32u32) as f32;
+        let wh = (brows * 32u32) as f32;
+        let has_env = Vec::len(env_buf) >= ((bcols * brows) as usize) * 3072usize;
+
+        for(0usize..MINIMAP_H) { py =>
+            let wy = ((py as f32) + 0.5f32) * (wh / (MINIMAP_H as f32));
+            let wy_u = wy as u32;
+            let ty = (wy_u >> 5u32) % brows;
+            let ly = wy_u & 31u32;
+            for(0usize..MINIMAP_W) { px =>
+                let wx = ((px as f32) + 0.5f32) * (ww / (MINIMAP_W as f32));
+                let wx_u = wx as u32;
+                let tx = (wx_u >> 5u32) % bcols;
+                let lx = wx_u & 31u32;
+                let bi = ty * bcols + tx;
+                let ci = (ly << 5u32) | lx;
+                let env_base = (bi as usize) * 3072usize;
+                let ed = if(has_env) { env_buf[env_base + (ci as usize)] } else { 0.0f32 };
+                let vh = if(has_env) { env_buf[env_base + 1024usize + (ci as usize)] } else { 0.0f32 };
+                let el = terrain_eval(wx, wy, world_cfg) + ed;
+
+                let (r, g, b) = if(el > 0.0f32) {
+                    if(el < 0.05f32) { (178u32, 160u32, 112u32) }
+                    else if(el < 0.21f32) { (46u32, 104u32, 62u32) }
+                    else { (82u32, 80u32, 82u32) }
+                } else {
+                    let sh = clampf(1.0f32 + el * 2.8f32, 0.0f32, 1.0f32);
+                    let mut rv = (10.0f32 + sh * 18.0f32 + vh * 210.0f32) as u32;
+                    let mut gv = (24.0f32 + sh * 72.0f32 + vh * 96.0f32) as u32;
+                    let mut bv = (48.0f32 + sh * 86.0f32 + vh * 20.0f32) as u32;
+                    if(rv > 255u32) { rv = 255u32 };
+                    if(gv > 255u32) { gv = 255u32 };
+                    if(bv > 255u32) { bv = 255u32 };
+                    (rv, gv, bv)
+                };
+                out_px[py * MINIMAP_W + px] = (255u32 << 24u32) | (r << 16u32) | (g << 8u32) | b
+            }
+        };
+
+        let total = num_basins * 64u32;
+        if(Vec::len(org_buf) >= (total as usize) * 24usize) {
+            for(0u32..total) { gid =>
+                let o_off = (gid as usize) * 24usize;
+                if(org_buf[o_off + 11usize] > 0.0f32) {
+                    let bi = gid >> 6u32;
+                    let wx = ((bi % bcols) * 32u32) as f32 + org_buf[o_off];
+                    let wy = ((bi / bcols) * 32u32) as f32 + org_buf[o_off + 1usize];
+                    let mut px = ((wx / ww) * (MINIMAP_W as f32)) as i32;
+                    let mut py = ((wy / wh) * (MINIMAP_H as f32)) as i32;
+                    if(px < 0i32) { px = 0i32 };
+                    if(px >= (MINIMAP_W as i32)) { px = (MINIMAP_W as i32) - 1i32 };
+                    if(py < 0i32) { py = 0i32 };
+                    if(py >= (MINIMAP_H as i32)) { py = (MINIMAP_H as i32) - 1i32 };
+                    let pxu = px as usize;
+                    let pyu = py as usize;
+                    let cid = (org_buf[o_off + 23usize] + 0.5f32) as i32;
+                    if(highlight_clade_id > 0i32) {
+                        if(cid == highlight_clade_id) {
+                            out_px[pyu * MINIMAP_W + pxu] = 4294959168u32; // 0xFFFFE040
+                            if(pxu + 1usize < MINIMAP_W) {
+                                out_px[pyu * MINIMAP_W + pxu + 1usize] = 4282449824u32 // 0xFF40FFA0
+                            };
+                        };
+                    } else {
+                        let diet = org_buf[o_off + 14usize];
+                        if(diet > 0.62f32) { out_px[pyu * MINIMAP_W + pxu] = 4294922840u32 } // 0xFFFF5258
+                        else if(diet > 0.36f32) { out_px[pyu * MINIMAP_W + pxu] = 4294954052u32 } // 0xFFFFCC44
+                        else { out_px[pyu * MINIMAP_W + pxu] = 4282181782u32 } // 0xFF3CE896
+                    }
+                };
+            };
+        };
+    };
+}
+
+pub fn find_entity_by_uid(
+    org_buf: &Vec<f32>,
+    body_buf: &Vec<u32>,
+    num_basins: u32,
+    target_uid: u32,
+    find_child: Bool
+) -> i32 {
+    if(target_uid == 0u32 or { num_basins == 0u32 }) {
+        -1i32
+    } else {
+        let total = num_basins * 64u32;
+        if(Vec::len(org_buf) < (total as usize) * 24usize or { Vec::len(body_buf) < (total as usize) * 8usize }) {
+            -1i32
+        } else {
+            let mut exact_gid = -1i32;
+            let mut child_gid = -1i32;
+            let mut gid = 0u32;
+            while({ gid < total and { exact_gid < 0i32 } }) {
+                let o_off = (gid as usize) * 24usize;
+                let hp = org_buf[o_off + 11usize];
+                if(f32::abs(hp) >= 0.0001f32) {
+                    let b_off = (gid as usize) * 8usize;
+                    if(body_get_uid_at(body_buf, b_off) == target_uid) {
+                        exact_gid = gid as i32
+                    } else if(find_child and { child_gid < 0i32 } and { hp > 0.0f32 }
+                        and { body_get_parent_uid_at(body_buf, b_off) == target_uid }) {
+                        child_gid = gid as i32
+                    } else { () }
+                };
+                gid = gid + 1u32
+            };
+            if(exact_gid >= 0i32) { exact_gid } else { child_gid }
+        }
+    }
+}
+
+pub fn pick_nearest_org(
+    org_buf: &Vec<f32>,
+    body_buf: &Vec<u32>,
+    num_basins: u32,
+    bcols: u32,
+    brows: u32,
+    wx: f32,
+    wy: f32,
+    max_r: f32
+) -> (i32, u32, i32) {
+    if(num_basins == 0u32 or { bcols == 0u32 } or { brows == 0u32 }) {
+        (-1i32, 0u32, 0i32)
+    } else {
+        let total = num_basins * 64u32;
+        if(Vec::len(org_buf) < (total as usize) * 24usize or { Vec::len(body_buf) < (total as usize) * 8usize }) {
+            (-1i32, 0u32, 0i32)
+        } else {
+            let ww = (bcols * 32u32) as f32;
+            let wh = (brows * 32u32) as f32;
+            let half_w = ww * 0.5f32;
+            let half_h = wh * 0.5f32;
+            let cull_r = 22.0f32 + max_r;
+
+            let mut best_live_d2 = max_r * max_r;
+            let mut best_live_gid = -1i32;
+            let mut best_corpse_d2 = max_r * max_r;
+            let mut best_corpse_gid = -1i32;
+
+            for(0u32..num_basins) { bi =>
+                let tx0 = ((bi % bcols) * 32u32) as f32;
+                let ty0 = ((bi / bcols) * 32u32) as f32;
+                let mut dtx = (tx0 + 16.0f32) - wx;
+                if(dtx > half_w) { dtx = dtx - ww };
+                if(dtx < (0.0f32 - half_w)) { dtx = dtx + ww };
+                let mut dty = (ty0 + 16.0f32) - wy;
+                if(dty > half_h) { dty = dty - wh };
+                if(dty < (0.0f32 - half_h)) { dty = dty + wh };
+
+                if(f32::abs(dtx) <= cull_r and { f32::abs(dty) <= cull_r }) {
+                    for(0u32..64u32) { oi =>
+                        let gid = bi * 64u32 + oi;
+                        let o_off = (gid as usize) * 24usize;
+                        let hp = org_buf[o_off + 11usize];
+                        if(f32::abs(hp) >= 0.0001f32) {
+                            let mut dx = (tx0 + org_buf[o_off]) - wx;
+                            if(dx > half_w) { dx = dx - ww };
+                            if(dx < (0.0f32 - half_w)) { dx = dx + ww };
+                            let mut dy = (ty0 + org_buf[o_off + 1usize]) - wy;
+                            if(dy > half_h) { dy = dy - wh };
+                            if(dy < (0.0f32 - half_h)) { dy = dy + wh };
+                            let d2 = dx * dx + dy * dy;
+                            if(hp > 0.0f32) {
+                                if(d2 < best_live_d2) {
+                                    best_live_d2 = d2;
+                                    best_live_gid = gid as i32
+                                };
+                            } else {
+                                if(d2 < best_corpse_d2) {
+                                    best_corpse_d2 = d2;
+                                    best_corpse_gid = gid as i32
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+
+            let best_gid = if(best_live_gid >= 0i32) { best_live_gid } else { best_corpse_gid };
+            if(best_gid >= 0i32) {
+                let b_off = (best_gid as usize) * 8usize;
+                let uid = body_get_uid_at(body_buf, b_off);
+                let segs = analyze_body_segs_at(body_buf, b_off);
+                (best_gid, uid, segs)
+            } else {
+                (-1i32, 0u32, 0i32)
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Packed d_org Codec (48B u32[12] <-> 96B f32[24] host pick buffer)
+// Exact IEEE-754 f32 <-> f16 round-to-nearest-even matching `pelagic_tree.c`
+// =========================================================================
+
+pub fn f16_to_f32(h: u16) -> f32 {
+    let hu = h as u32;
+    let sign = (hu & 32768u32) << 16u32;
+    let mut exp  = (hu >> 10u32) & 31u32;
+    let mut mant = hu & 1023u32;
+    let bits = if(exp == 0u32) {
+        if(mant == 0u32) {
+            sign
+        } else {
+            exp = 113u32; // 127 - 14
+            while({ (mant & 1024u32) == 0u32 }) {
+                mant = mant << 1u32;
+                exp = exp - 1u32
+            };
+            mant = mant & 1023u32;
+            sign | (exp << 23u32) | (mant << 13u32)
+        }
+    } else if(exp == 31u32) {
+        sign | 2139095040u32 | (mant << 13u32)
+    } else {
+        sign | ((exp + 112u32) << 23u32) | (mant << 13u32)
+    };
+    f32::from_bits(bits)
+}
+
+pub fn f32_to_f16(f: f32) -> u16 {
+    let bits = f32::to_bits(f);
+    let sign = (bits >> 16u32) & 32768u32;
+    let abs_bits = bits & 2147483647u32;
+
+    // NaN -> quiet NaN
+    if(abs_bits > 2139095040u32) {
+        (sign | 32256u32) as u16
+    } else if(abs_bits >= 1199566848u32) {
+        // Clamp Inf and values >= 65520.0f (which would round to Inf) to finite f16 max (65504.0f)
+        (sign | 31743u32) as u16
+    } else if(abs_bits < 855638016u32) {
+        // Zero or underflow below 2^-25
+        sign as u16
+    } else if(abs_bits < 947912704u32) {
+        // Subnormal f16 range: [2^-25, 2^-14)
+        let exp = abs_bits >> 23u32;
+        let mant = (abs_bits & 8388607u32) | 8388608u32;
+        let shift = 126u32 - exp; // 14..24
+        let mut q = mant >> shift;
+        let rem = mant & ((1u32 << shift) - 1u32);
+        let half = 1u32 << (shift - 1u32);
+        if(rem > half or { rem == half and { (q & 1u32) != 0u32 } }) {
+            q = q + 1u32
+        };
+        (sign | q) as u16
+    } else {
+        // Normal f16 range: [2^-14, 65520.0f)
+        let exp = (abs_bits >> 23u32) - 112u32;
+        let mant = abs_bits & 8388607u32;
+        let mut h = (exp << 10u32) | (mant >> 13u32);
+        let rem = mant & 8191u32;
+        if(rem > 4096u32 or { rem == 4096u32 and { (h & 1u32) != 0u32 } }) {
+            h = h + 1u32
+        };
+        (sign | h) as u16
+    }
+}
+
+pub fn unpack_packed_orgs(in_pk12: &Vec<u32>, out_org24: &mut Vec<f32>, total_orgs: u32) {
+    if(total_orgs > 0u32) {
+        let max_in  = Vec::len(in_pk12) / 12usize;
+        let max_out = Vec::len(out_org24) / 24usize;
+        let mut n = total_orgs as usize;
+        if(n > max_in) { n = max_in };
+        if(n > max_out) { n = max_out };
+
+        for(0usize..n) { i =>
+            let p_off = i * 12usize;
+            let o_off = i * 24usize;
+            for(0usize..9usize) { w =>
+                let word = in_pk12[p_off + w];
+                out_org24[o_off + w * 2usize]          = f16_to_f32((word & 65535u32) as u16);
+                out_org24[o_off + w * 2usize + 1usize] = f16_to_f32((word >> 16u32) as u16)
+            };
+            let w9  = in_pk12[p_off + 9usize];
+            let w10 = in_pk12[p_off + 10usize];
+            let w11 = in_pk12[p_off + 11usize];
+            // w9 bits 24..31 hold GPU chunk_sz_q + is_healing_bit; mask each RGB byte cleanly with & 255u32
+            out_org24[o_off + 18usize] = ((w9 & 255u32) as f32) / 255.0f32;
+            out_org24[o_off + 19usize] = (((w9 >> 8u32) & 255u32) as f32) / 255.0f32;
+            out_org24[o_off + 20usize] = (((w9 >> 16u32) & 255u32) as f32) / 255.0f32;
+            out_org24[o_off + 21usize] = (w10 & 65535u32) as f32;
+            out_org24[o_off + 22usize] = f32::from_bits(w11);
+            out_org24[o_off + 23usize] = (w10 >> 16u32) as f32
+        }
+    };
+}
+
+pub fn pack_orgs_f32_to_u32(in_org24: &Vec<f32>, out_pk12: &mut Vec<u32>, total_orgs: u32) {
+    if(total_orgs > 0u32) {
+        let max_in  = Vec::len(in_org24) / 24usize;
+        let max_out = Vec::len(out_pk12) / 12usize;
+        let mut n = total_orgs as usize;
+        if(n > max_in) { n = max_in };
+        if(n > max_out) { n = max_out };
+
+        for(0usize..n) { i =>
+            let o_off = i * 24usize;
+            let p_off = i * 12usize;
+            for(0usize..9usize) { w =>
+                let lo = f32_to_f16(in_org24[o_off + w * 2usize]) as u32;
+                let hi = f32_to_f16(in_org24[o_off + w * 2usize + 1usize]) as u32;
+                out_pk12[p_off + w] = lo | (hi << 16u32)
+            };
+            let r8 = (clampf(in_org24[o_off + 18usize], 0.0f32, 1.0f32) * 255.0f32 + 0.5f32) as u32;
+            let g8 = (clampf(in_org24[o_off + 19usize], 0.0f32, 1.0f32) * 255.0f32 + 0.5f32) as u32;
+            let b8 = (clampf(in_org24[o_off + 20usize], 0.0f32, 1.0f32) * 255.0f32 + 0.5f32) as u32;
+            // Leave w9 bits 24..31 cleanly 0 on host pack to avoid stale bit leaks across resets
+            out_pk12[p_off + 9usize] = (r8 & 255u32) | ((g8 & 255u32) << 8u32) | ((b8 & 255u32) << 16u32);
+
+            let gen_u16   = clampf(in_org24[o_off + 21usize] + 0.5f32, 0.0f32, 65535.0f32) as u32;
+            let clade_u16 = clampf(in_org24[o_off + 23usize] + 0.5f32, 0.0f32, 65535.0f32) as u32;
+            out_pk12[p_off + 10usize] = (gen_u16 & 65535u32) | ((clade_u16 & 65535u32) << 16u32);
+
+            out_pk12[p_off + 11usize] = f32::to_bits(in_org24[o_off + 22usize])
+        }
+    };
+}

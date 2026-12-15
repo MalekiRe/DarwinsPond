@@ -1,0 +1,1334 @@
+// Pelagic Observatory — Complete UI Constants, State, Layout & 1:1 Responsive `compute_layout`
+
+use std::vec::{Vec};
+use std::text::{String};
+use covey_ui::layout::{Rect};
+use super::ctx::{pt_in, min_f32, max_f32};
+
+// ---------------------------------------------------------------- Dimension & Capacity Constants
+
+pub const TREE_MAX_CLADES: usize   = 512usize;
+pub const TREE_HIST_SAMPLES: usize = 48usize;
+pub const TREE_RANGE_W: usize      = 20usize;
+pub const TREE_RANGE_H: usize      = 12usize;
+pub const TREE_RANGE_CELLS: usize  = 240usize;
+pub const TREE_MAX_ERAS: usize     = 32usize;
+pub const TREE_TISSUE_COUNT: usize = 7usize;
+pub const HALL_COUNT: usize        = 6usize;
+
+pub const UI_MAX_HISTORY: usize    = 240usize;
+pub const UI_HIST_STRIDE: usize    = 8usize;
+pub const MINIMAP_W: usize         = 160usize;
+pub const MINIMAP_H: usize         = 96usize;
+
+// ---------------------------------------------------------------- Simulation Rule Bitmask (`SIM_FLAG_*`)
+
+pub const SIM_FLAG_DAY_NIGHT: u32   = 1u32;   // 1 << 0: Solar Day/Night cycle
+pub const SIM_FLAG_CLIMATE: u32     = 2u32;   // 1 << 1: Slow Climate Eras (Boom / Drought / Ice Age)
+pub const SIM_FLAG_BIOMES: u32      = 4u32;   // 1 << 2: Regional Biomes (Polar / Equatorial / Deep Trench)
+pub const SIM_FLAG_VENTS: u32       = 8u32;   // 1 << 3: Hydrothermal Vents active
+pub const SIM_FLAG_PLASTICITY: u32  = 16u32;  // 1 << 4: Bounded Sensory Hebbian Plasticity
+pub const SIM_FLAG_ABIOGENESIS: u32 = 32u32;  // 1 << 5: Spontaneous Abiogenesis if pop collapses
+pub const SIM_FLAG_EGGS: u32        = 64u32;  // 1 << 6: Tissue 6 Brood/Egg Sac + Physical Drifting Eggs
+pub const SIM_FLAG_NUTRIENTS: u32   = 128u32; // 1 << 7: Local Nutrient Depletion & Corpse/Vent Upwelling
+pub const SIM_FLAG_SEXUAL: u32      = 256u32; // 1 << 8: Mutual N4 Contact + Gamete Energy-Share Sexual Selection
+pub const SIM_FLAG_DEFAULT: u32     = 489u32; // DAY_NIGHT | VENTS | ABIOGENESIS | EGGS | NUTRIENTS | SEXUAL
+
+// Genesis seeding modes in Start Menu
+pub const GENESIS_LUCA: i32        = 0i32;
+pub const GENESIS_RANDOM_SOUP: i32 = 1i32;
+pub const GENESIS_CUSTOM_ZOO: i32  = 2i32;
+
+// Inferred extinction cause tags
+pub const EXTINCT_CAUSE_NONE: i32       = 0i32;
+pub const EXTINCT_CAUSE_STARVED: i32    = 1i32;
+pub const EXTINCT_CAUSE_PREDATED: i32   = 2i32;
+pub const EXTINCT_CAUSE_OUTCOMPETE: i32 = 3i32;
+pub const EXTINCT_CAUSE_MASS_EXT: i32   = 4i32;
+
+// ---------------------------------------------------------------- Action IDs (`UI_ACT_*`, verbatim 0..90)
+
+pub const UI_ACT_NONE: i32             = 0i32;
+pub const UI_ACT_CONSUMED: i32         = 1i32;
+pub const UI_ACT_TOGGLE_PAUSE: i32     = 2i32;
+pub const UI_ACT_SET_SPEED: i32        = 3i32;
+pub const UI_ACT_TOOL_1: i32           = 4i32;  // 1 Inspect / Pan
+pub const UI_ACT_TOOL_2: i32           = 5i32;  // 2 Stir Fluid
+pub const UI_ACT_TOOL_3: i32           = 6i32;  // 3 Brush Algae
+pub const UI_ACT_TOOL_4: i32           = 7i32;  // 4 Drop Meat
+pub const UI_ACT_TOOL_5: i32           = 8i32;  // 5 Spawn Spore
+pub const UI_ACT_OVERLAY_0: i32        = 9i32;
+pub const UI_ACT_OVERLAY_1: i32        = 10i32;
+pub const UI_ACT_OVERLAY_2: i32        = 11i32;
+pub const UI_ACT_OVERLAY_3: i32        = 12i32;
+pub const UI_ACT_TOGGLE_CHARTS: i32    = 13i32;
+pub const UI_ACT_TOGGLE_PLAST: i32     = 14i32;
+pub const UI_ACT_TOGGLE_HELP: i32      = 15i32;
+pub const UI_ACT_HIDE_UI: i32          = 16i32;
+pub const UI_ACT_BOOKMARK: i32         = 17i32;
+pub const UI_ACT_REWIND: i32           = 18i32;
+pub const UI_ACT_FORWARD: i32          = 19i32;
+pub const UI_ACT_TOGGLE_FOLLOW: i32    = 20i32;
+pub const UI_ACT_CLOSE_INSPECT: i32    = 21i32;
+pub const UI_ACT_TOGGLE_LAB: i32       = 22i32;
+pub const UI_ACT_LAB_SLIDER: i32       = 23i32;
+pub const UI_ACT_CYCLE_VSYNC: i32      = 24i32;
+pub const UI_ACT_TOGGLE_FULLSCR: i32   = 25i32;
+pub const UI_ACT_TOGGLE_CAUSTICS: i32  = 26i32;
+pub const UI_ACT_EVENT_BLOOM: i32      = 27i32;
+pub const UI_ACT_EVENT_CULL: i32       = 28i32;
+pub const UI_ACT_EVENT_PREDS: i32      = 29i32;
+pub const UI_ACT_EVENT_HERBS: i32      = 30i32;
+pub const UI_ACT_RESET_LAB: i32        = 31i32;
+pub const UI_ACT_NEW_OCEAN: i32        = 32i32;
+pub const UI_ACT_TOGGLE_ABIO: i32      = 33i32;
+pub const UI_ACT_TOGGLE_TREE: i32      = 34i32;
+pub const UI_ACT_SET_WSIZE_0: i32      = 35i32;
+pub const UI_ACT_SET_WSIZE_1: i32      = 36i32;
+pub const UI_ACT_SET_WSIZE_2: i32      = 37i32;
+pub const UI_ACT_SET_WSTYLE_0: i32     = 38i32;
+pub const UI_ACT_SET_WSTYLE_1: i32     = 39i32;
+pub const UI_ACT_SET_WSTYLE_2: i32     = 40i32;
+pub const UI_ACT_LOCATE_CLADE: i32     = 41i32;
+
+// Phase 8+ Observatory 2.0 Actions
+pub const UI_ACT_TOOL_6: i32           = 42i32; // 6 Sculpt Land (LMB=Raise, RMB=Carve)
+pub const UI_ACT_TOOL_7: i32           = 43i32; // 7 Mutagen Brush
+pub const UI_ACT_TOOL_8: i32           = 44i32; // 8 Grab & Transplant Creature
+pub const UI_ACT_SPEED_PRESET_0: i32   = 45i32; // 1x
+pub const UI_ACT_SPEED_PRESET_1: i32   = 46i32; // 10x
+pub const UI_ACT_SPEED_PRESET_2: i32   = 47i32; // 100x
+pub const UI_ACT_SPEED_PRESET_3: i32   = 48i32; // MAX (4500x)
+pub const UI_ACT_MINIMAP_JUMP: i32     = 49i32;
+pub const UI_ACT_HIGHLIGHT_CLADE: i32  = 50i32;
+pub const UI_ACT_OPEN_TREE_CLADE: i32  = 51i32;
+pub const UI_ACT_INSPECT_CLONE: i32    = 52i32;
+pub const UI_ACT_INSPECT_MUTATE: i32   = 53i32;
+pub const UI_ACT_INSPECT_FEED: i32     = 54i32;
+pub const UI_ACT_INSPECT_KILL: i32     = 55i32;
+pub const UI_ACT_INSPECT_SAVEZOO: i32  = 56i32;
+pub const UI_ACT_TOGGLE_AUTOCHILD: i32 = 57i32;
+pub const UI_ACT_TOGGLE_DESIGNER: i32  = 58i32;
+pub const UI_ACT_TOGGLE_RUNS: i32      = 59i32;
+pub const UI_ACT_DESIGNER_SPAWN: i32   = 60i32;
+pub const UI_ACT_ZOO_SPAWN: i32        = 61i32;
+pub const UI_ACT_ZOO_DELETE: i32       = 62i32;
+pub const UI_ACT_RUN_LOAD: i32         = 63i32;
+pub const UI_ACT_RUN_FORK: i32         = 64i32;
+pub const UI_ACT_RUN_EXPORT_CSV: i32   = 65i32;
+pub const UI_ACT_EVENT_JUMP: i32       = 66i32;
+pub const UI_ACT_TOGGLE_LEADERS: i32   = 67i32;
+pub const UI_ACT_LEADER_LOCATE: i32    = 68i32;
+pub const UI_ACT_TOGGLE_MINIMAP: i32   = 69i32;
+
+// Tree of Life 3.0 Actions
+pub const UI_ACT_TREE_RESURRECT: i32   = 70i32;
+pub const UI_ACT_TREE_SAVE_ZOO: i32    = 71i32;
+
+// Pelagic 3.0 Start Menu, Collapsible Panes, Hall of Fame, Food Web & PNG Export
+pub const UI_ACT_START_RESUME: i32     = 72i32;
+pub const UI_ACT_START_NEW: i32        = 73i32;
+pub const UI_ACT_START_DELETE: i32     = 74i32;
+pub const UI_ACT_TOGGLE_START: i32     = 75i32;
+pub const UI_ACT_TREE_EXPORT_PNG: i32  = 76i32;
+pub const UI_ACT_HALL_JUMP: i32        = 77i32;
+pub const UI_ACT_SIM_FLAG_CHANGED: i32 = 78i32;
+pub const UI_ACT_TOGGLE_HALL: i32      = 79i32;
+
+// Wave 4 Actions: Extra GPU Overlays (Biomes & Scent) + Mega 65k World Size
+pub const UI_ACT_OVERLAY_4: i32        = 80i32; // Temp & Biomes heatmap overlay
+pub const UI_ACT_OVERLAY_5: i32        = 81i32; // Pheromones & Scent overlay
+pub const UI_ACT_SET_WSIZE_3: i32      = 82i32; // Mega 65k (40x26 = 1,040 tiles, 66,560 max swimmers!)
+
+// ---------------------------------------------------------------- Lab Slider Constants
+
+pub const LAB_ALGAE_GROW: usize = 0usize;
+pub const LAB_MUT_RATE: usize   = 1usize;
+pub const LAB_UPKEEP: usize     = 2usize;
+pub const LAB_CURRENTS: usize   = 3usize;
+pub const LAB_PREDATION: usize  = 4usize;
+pub const LAB_BRUSH_SZ: usize   = 5usize;
+
+pub const LAB_MIN: [f32; 6] = [0.20f32, 0.25f32, 0.30f32, 0.00f32, 0.00f32, 0.02f32];
+pub const LAB_MAX: [f32; 6] = [3.00f32, 4.00f32, 2.50f32, 2.50f32, 2.00f32, 0.18f32];
+pub const LAB_DEF: [f32; 6] = [1.00f32, 1.00f32, 1.00f32, 1.00f32, 1.00f32, 0.065f32];
+
+// ---------------------------------------------------------------- UiLayout
+
+pub struct UiLayout {
+    pub top_bar: Rect,
+    pub btn_menu: Rect,
+    pub btn_lab: Rect,
+    pub btn_tree: Rect,
+    pub btn_design: Rect,
+    pub btn_runs: Rect,
+    pub btn_hall: Rect,
+    pub btn_charts: Rect,
+    pub btn_plast: Rect,
+    pub btn_fullscr: Rect,
+    pub btn_help: Rect,
+    pub btn_hide: Rect,
+
+    pub dock: Rect,
+    pub btn_play: Rect,
+    pub slider_track: Rect,
+    pub btn_spd: [Rect; 4],
+    pub btn_tool: [Rect; 8],
+    pub btn_ov: [Rect; 6],
+    pub btn_f5: Rect,
+    pub btn_f9: Rect,
+    pub btn_f10: Rect,
+
+    pub lab_card: Rect,
+    pub btn_lab_min: Rect,
+    pub lab_slider: [Rect; 6],
+    pub btn_lab_flag: [Rect; 9],
+    pub btn_vsync: Rect,
+    pub btn_caust: Rect,
+    pub btn_abio: Rect,
+    pub btn_lab_reset: Rect,
+    pub btn_new_ocean: Rect,
+    pub btn_ev_bloom: Rect,
+    pub btn_ev_cull: Rect,
+    pub btn_ev_preds: Rect,
+    pub btn_ev_herbs: Rect,
+    pub btn_lab_ev: [Rect; 4], // [0]=bloom, [1]=cull, [2]=preds, [3]=herbs
+    pub btn_wsize: [Rect; 4],
+    pub btn_wstyle: [Rect; 3],
+
+    pub charts_card: Rect,
+    pub btn_charts_min: Rect,
+    pub btn_charts_max: Rect,
+    pub btn_chart_mode: [Rect; 2],
+    pub btn_niche_axis: [Rect; 3],
+    pub minimap_card: Rect,
+    pub btn_minimap_min: Rect,
+    pub minimap_img: Rect,
+    pub leaders_card: Rect,
+    pub btn_leaders_min: Rect,
+    pub leader_row: [Rect; 5],
+    pub hall_card: Rect,
+    pub btn_hall_min: Rect,
+    pub hall_row: [Rect; 6],
+
+    pub inspect_card: Rect,
+    pub btn_ins_min: Rect,
+    pub btn_ins_max: Rect,
+    pub btn_follow: Rect,
+    pub btn_close_ins: Rect,
+    pub btn_autochild: Rect,
+    pub btn_ins_tree: Rect,
+    pub btn_ins_zoo: Rect,
+    pub btn_ins_clone: Rect,
+    pub btn_ins_mut: Rect,
+    pub btn_ins_feed: Rect,
+    pub btn_ins_kill: Rect,
+
+    pub help_card: Rect,
+
+    pub tree_card: Rect,
+    pub tree_plot: Rect,
+    pub tree_side: Rect,
+    pub btn_tree_close: Rect,
+    pub btn_tree_filter: Rect,
+    pub btn_tree_sort: Rect,
+    pub btn_tree_cmp: Rect,
+    pub btn_tree_locate: Rect,
+    pub btn_tree_hilite: Rect,
+    pub btn_tree_zoom_in: Rect,
+    pub btn_tree_zoom_out: Rect,
+    pub btn_tree_reset_view: Rect,
+    pub btn_tree_view: [Rect; 4],
+    pub btn_tree_export_png: Rect,
+    pub btn_tree_color: Rect,
+    pub btn_tree_scale: Rect,
+    pub btn_tree_muller_norm: Rect,
+    pub btn_tree_resurrect: Rect,
+    pub btn_tree_zoo: Rect,
+    pub btn_tree_morph_play: Rect,
+    pub tree_morph_track: Rect,
+    pub tree_range_map: Rect,
+
+    pub design_card: Rect,
+    pub btn_design_close: Rect,
+    pub btn_design_spawn: Rect,
+    pub btn_design_reset: Rect,
+    pub btn_design_node: [Rect; 8],
+    pub btn_design_tis: [Rect; 7],
+    pub btn_design_sym: Rect,
+    pub btn_design_add: Rect,
+    pub btn_design_del: Rect,
+    pub btn_design_par_prev: Rect,
+    pub btn_design_par_next: Rect,
+    pub design_slider: [Rect; 7],
+    pub zoo_list_rect: Rect,
+    pub btn_zoo_spawn: Rect,
+    pub btn_zoo_del: Rect,
+
+    pub runs_card: Rect,
+    pub btn_runs_close: Rect,
+    pub btn_runs_fork: Rect,
+    pub btn_runs_csv: Rect,
+    pub runs_list_rect: Rect,
+    pub events_list_rect: Rect,
+
+    pub start_card: Rect,
+    pub btn_start_close: Rect,
+    pub start_runs_rect: Rect,
+    pub btn_start_resume: Rect,
+    pub btn_start_delete: Rect,
+    pub btn_start_wsize: [Rect; 4],
+    pub btn_start_wstyle: [Rect; 3],
+    pub btn_start_genesis: [Rect; 3],
+    pub start_pop_slider: Rect,
+    pub btn_start_flag: [Rect; 9],
+    pub btn_start_launch: Rect
+}
+
+impl UiLayout {
+    pub fn zero() -> UiLayout {
+        let z = Rect::zero();
+        UiLayout {
+            top_bar: z,
+            btn_menu: z, btn_lab: z, btn_tree: z, btn_design: z, btn_runs: z, btn_hall: z,
+            btn_charts: z, btn_plast: z, btn_fullscr: z, btn_help: z, btn_hide: z,
+            dock: z, btn_play: z, slider_track: z,
+            btn_spd: [z; 4], btn_tool: [z; 8], btn_ov: [z; 6],
+            btn_f5: z, btn_f9: z, btn_f10: z,
+            lab_card: z, btn_lab_min: z,
+            lab_slider: [z; 6], btn_lab_flag: [z; 9],
+            btn_vsync: z, btn_caust: z, btn_abio: z, btn_lab_reset: z, btn_new_ocean: z,
+            btn_ev_bloom: z, btn_ev_cull: z, btn_ev_preds: z, btn_ev_herbs: z,
+            btn_lab_ev: [z; 4], btn_wsize: [z; 4], btn_wstyle: [z; 3],
+            charts_card: z, btn_charts_min: z, btn_charts_max: z,
+            btn_chart_mode: [z; 2], btn_niche_axis: [z; 3],
+            minimap_card: z, btn_minimap_min: z, minimap_img: z,
+            leaders_card: z, btn_leaders_min: z, leader_row: [z; 5],
+            hall_card: z, btn_hall_min: z, hall_row: [z; 6],
+            inspect_card: z, btn_ins_min: z, btn_ins_max: z,
+            btn_follow: z, btn_close_ins: z, btn_autochild: z,
+            btn_ins_tree: z, btn_ins_zoo: z, btn_ins_clone: z, btn_ins_mut: z,
+            btn_ins_feed: z, btn_ins_kill: z,
+            help_card: z,
+            tree_card: z, tree_plot: z, tree_side: z,
+            btn_tree_close: z, btn_tree_filter: z, btn_tree_sort: z, btn_tree_cmp: z,
+            btn_tree_locate: z, btn_tree_hilite: z, btn_tree_zoom_in: z, btn_tree_zoom_out: z,
+            btn_tree_reset_view: z, btn_tree_view: [z; 4], btn_tree_export_png: z,
+            btn_tree_color: z, btn_tree_scale: z, btn_tree_muller_norm: z,
+            btn_tree_resurrect: z, btn_tree_zoo: z, btn_tree_morph_play: z,
+            tree_morph_track: z, tree_range_map: z,
+            design_card: z, btn_design_close: z, btn_design_spawn: z, btn_design_reset: z,
+            btn_design_node: [z; 8], btn_design_tis: [z; 7],
+            btn_design_sym: z, btn_design_add: z, btn_design_del: z,
+            btn_design_par_prev: z, btn_design_par_next: z,
+            design_slider: [z; 7], zoo_list_rect: z, btn_zoo_spawn: z, btn_zoo_del: z,
+            runs_card: z, btn_runs_close: z, btn_runs_fork: z, btn_runs_csv: z,
+            runs_list_rect: z, events_list_rect: z,
+            start_card: z, btn_start_close: z, start_runs_rect: z,
+            btn_start_resume: z, btn_start_delete: z,
+            btn_start_wsize: [z; 4], btn_start_wstyle: [z; 3], btn_start_genesis: [z; 3],
+            start_pop_slider: z, btn_start_flag: [z; 9], btn_start_launch: z
+        }
+    }
+}
+
+// ---------------------------------------------------------------- UiState
+
+pub struct UiState {
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub ui_scale: u32,
+    pub width: u32,
+    pub height: u32,
+    pub layout: UiLayout,
+
+    // Live simulation metrics
+    pub fps: i32,
+    pub sim_x: i32,
+    pub speed_target_x: f32,
+    pub speed_norm: f32,
+    pub paused: i32,
+    pub sim_min: f32,
+    pub pop: i32,
+    pub herbs: i32,
+    pub omnis: i32,
+    pub carns: i32,
+    pub corpses: i32,
+    pub max_gen: i32,
+    pub avg_arm: f32,
+    pub avg_jaw: f32,
+    pub avg_tox: f32,
+    pub plasticity: i32,
+    pub abiogenesis: i32,
+    pub active_tool: i32,
+    pub overlay: i32,
+    pub show_charts: i32,
+    pub show_lab: i32,
+    pub show_tree: i32,
+    pub show_help: i32,
+    pub show_designer: i32,
+    pub show_runs: i32,
+    pub show_minimap: i32,
+    pub show_leaders: i32,
+    pub show_hall: i32,
+    pub show_start_menu: i32,
+    pub hide_ui: i32,
+
+    // Collapsible / Minimizable / Maximizable Pane States
+    pub min_charts: i32,
+    pub min_leaders: i32,
+    pub min_minimap: i32,
+    pub min_inspect: i32,
+    pub min_lab: i32,
+    pub min_hall: i32,
+    pub max_pane: i32,
+    pub chart_mode: i32,
+    pub niche_axes: i32,
+    pub solar_winter_rem_min: f32,
+
+    // Pelagic 3.0 Optional Rules & Start Menu Setup
+    pub sim_flags: u32,
+    pub start_sim_flags: u32,
+    pub start_genesis: i32,
+    pub start_pop: i32,
+    pub start_sel_run_idx: i32,
+    pub hall_clicked_cat: i32,
+    pub env_sun_cyc: f32,
+    pub env_climate_val: f32,
+    pub follow_cam: i32,
+    pub auto_follow_child: i32,
+    pub vsync_mode: i32,
+    pub is_fullscreen: i32,
+    pub show_caustics: i32,
+    pub cur_world_size: i32,
+    pub cur_world_style: i32,
+    pub next_world_size: i32,
+    pub next_world_style: i32,
+    pub world_cfg: u32,
+    pub highlight_clade_id: i32,
+    pub db_run_id: i64,
+    pub db_snap_id: i64,
+    pub db_snap_count: i32,
+    pub cam_zoom: f32,
+    pub cam_u: f32,
+    pub cam_v: f32,
+    pub view_du: f32,
+    pub view_dv: f32,
+    pub brush_radius_px: f32,
+    pub mouse_dx: f32,
+    pub mouse_dy: f32,
+    pub total_births: u64,
+    pub total_bites: u64,
+    pub anim_time_s: f32,
+
+    // 6 Lab parameters
+    pub lab_val: [f32; 6],
+
+    // Selected creature state
+    pub has_selected: i32,
+    pub sel_alive: i32,
+    pub sel_global_id: i32,
+    pub sel_uid: u32,
+    pub sel_gen: i32,
+    pub sel_lineage: i32,
+    pub sel_age_s: f32,
+    pub sel_size: f32,
+    pub sel_energy_frac: f32,
+    pub sel_plant_gut: f32,
+    pub sel_meat_gut: f32,
+    pub sel_diet: f32,
+    pub sel_arm: f32,
+    pub sel_jaw: f32,
+    pub sel_tox: f32,
+    pub sel_brain: Vec<f32>,
+    pub sel_body: Vec<u32>,
+    pub sel_weights: Vec<u32>,
+    pub sel_has_weights: i32,
+    pub sel_chunk_sz: f32,
+    pub sel_is_healing: i32,
+    pub sel_has_life: i32,
+    pub sel_cur_mat: f32,
+    pub sel_wear: f32,
+    pub sel_longevity: f32,
+    pub sel_repro_mat_min: f32,
+    pub sel_mut_global: f32,
+    pub sel_mut_bw: f32,
+    pub sel_mut_bc: f32,
+    pub sel_mut_bg: f32,
+    pub sel_mut_bs: f32,
+
+    // Hover creature mini-tag
+    pub hover_active: i32,
+    pub hover_sx: f32,
+    pub hover_sy: f32,
+    pub hover_gid: i32,
+    pub hover_clade: i32,
+    pub hover_gen: i32,
+    pub hover_alive: i32,
+    pub hover_diet: f32,
+    pub hover_energy: f32,
+    pub hover_segs: i32,
+
+    // Minimap pixel buffer (MINIMAP_W x MINIMAP_H ARGB32)
+    pub minimap_px: Vec<u32>,
+    pub minimap_ready: i32,
+    pub minimap_click_u: f32,
+    pub minimap_click_v: f32,
+
+    // Top-5 Leaderboard click state
+    pub leader_clade_ids: [i32; 5],
+    pub leader_clicked_clade: i32,
+
+    // Tree of Life 3.0 interactive state
+    pub tree_sel_clade_id: i32,
+    pub tree_cmp_clade_id: i32,
+    pub tree_filter_mode: i32,
+    pub tree_view_mode: i32,
+    pub tree_color_mode: i32,
+    pub tree_time_scale: i32,
+    pub tree_muller_norm: i32,
+    pub tree_cmp_root: i32,
+    pub tree_morph_playing: i32,
+    pub tree_morph_t: f32,
+    pub tree_zoom: f32,
+    pub tree_pan_x: f32,
+    pub tree_pan_y: f32,
+    pub tree_dragging: i32,
+    pub tree_drag_start_x: f32,
+    pub tree_drag_start_y: f32,
+    pub tree_node_x: Vec<f32>,
+    pub tree_node_y: Vec<f32>,
+    pub tree_node_vis: Vec<i32>,
+
+    // Creature Designer & Specimen Zoo state
+    pub design_body: Vec<u32>,
+    pub design_diet: f32,
+    pub design_rgb: [f32; 3],
+    pub des_longevity: f32,
+    pub des_repro_mat: f32,
+    pub des_mut_global: f32,
+    pub design_sel_node: i32,
+    pub zoo_sel_idx: i32,
+
+    // Runs & Events Manager state + modal scroll offsets
+    pub runs_sel_idx: i32,
+    pub events_sel_idx: i32,
+    pub req_run_id: i64,
+    pub req_event_snap_id: i64,
+    pub zoo_scroll: i32,
+    pub runs_scroll: i32,
+    pub events_scroll: i32,
+    pub start_runs_scroll: i32,
+
+    // Toast & Hover Tooltip
+    pub toast: String,
+    pub toast_active: i32,
+    pub tooltip: String,
+
+    // Live evolution chart ring buffers
+    pub history: Vec<f32>,
+    pub hist_count: i32,
+    pub history_life: Vec<f32>,
+    pub hist_life_count: i32,
+
+    // Pointer / slider drag state (-1=none, 0=speed, 1..6=lab, 7=minimap, 10..16=designer, 20=morph, 21=start pop)
+    pub mouse_x: f32,
+    pub mouse_y: f32,
+    pub prev_buttons: u32,
+    pub dragging_id: i32
+}
+
+pub fn pack_body_node(
+    par: u32, tis: u32, aq: u32, lq: u32, rq: u32, sym: u32, jch: u32
+) -> u32 {
+    (par & 7u32)
+        | ((tis & 7u32) << 3u32)
+        | ((aq & 63u32) << 6u32)
+        | ((lq & 31u32) << 12u32)
+        | ((rq & 31u32) << 17u32)
+        | ((sym & 1u32) << 22u32)
+        | ((jch & 1u32) << 23u32)
+}
+
+pub fn default_design_body() -> Vec<u32> {
+    let mut b: Vec<u32> = Vec::with_capacity(8usize);
+    Vec::push(&mut b, pack_body_node(0u32, 4u32, 32u32, 10u32, 13u32, 0u32, 0u32));
+    Vec::push(&mut b, pack_body_node(0u32, 0u32,  0u32, 18u32,  9u32, 0u32, 0u32));
+    Vec::push(&mut b, pack_body_node(0u32, 1u32, 32u32,  9u32,  8u32, 0u32, 1u32));
+    Vec::push(&mut b, pack_body_node(0u32, 3u32, 40u32,  8u32,  5u32, 1u32, 0u32));
+    Vec::push(&mut b, pack_body_node(0u32, 0u32, 49u32, 11u32,  5u32, 1u32, 1u32));
+    Vec::push(&mut b, pack_body_node(7u32, 2u32, 24u32,  9u32,  7u32, 1u32, 0u32));
+    Vec::push(&mut b, pack_body_node(7u32, 5u32, 54u32, 10u32,  5u32, 1u32, 0u32));
+    Vec::push(&mut b, pack_body_node(7u32, 0u32, 12u32, 10u32,  5u32, 1u32, 1u32));
+    b
+}
+
+pub fn compute_ui_scale(fb_w: u32, fb_h: u32) -> (u32, u32, u32) {
+    let mut sc = 1u32;
+    if(fb_w > 3200u32 or { fb_h > 1500u32 }) { sc = 2u32; };
+    if(fb_w > 7800u32 or { fb_h > 3600u32 }) { sc = 3u32; };
+    let mut uw = fb_w / sc;
+    let mut uh = fb_h / sc;
+    if(uw < 320u32) { uw = 320u32; };
+    if(uh < 240u32) { uh = 240u32; };
+    (sc, uw, uh)
+}
+
+impl UiState {
+    pub fn new(fb_w: u32, fb_h: u32) -> UiState {
+        let (sc, uw, uh) = compute_ui_scale(fb_w, fb_h);
+        let mut st = UiState {
+            fb_width: fb_w,
+            fb_height: fb_h,
+            ui_scale: sc,
+            width: uw,
+            height: uh,
+            layout: UiLayout::zero(),
+
+            fps: 0i32,
+            sim_x: 1i32,
+            speed_target_x: 1.0f32,
+            speed_norm: 0.14f32,
+            paused: 0i32,
+            sim_min: 0.0f32,
+            pop: 0i32,
+            herbs: 0i32,
+            omnis: 0i32,
+            carns: 0i32,
+            corpses: 0i32,
+            max_gen: 0i32,
+            avg_arm: 0.0f32,
+            avg_jaw: 0.0f32,
+            avg_tox: 0.0f32,
+            plasticity: 0i32,
+            abiogenesis: 1i32,
+            active_tool: 1i32,
+            overlay: 0i32,
+            show_charts: 1i32,
+            show_lab: 0i32,
+            show_tree: 0i32,
+            show_help: 0i32,
+            show_designer: 0i32,
+            show_runs: 0i32,
+            show_minimap: 1i32,
+            show_leaders: 1i32,
+            show_hall: 0i32,
+            show_start_menu: 0i32,
+            hide_ui: 0i32,
+
+            min_charts: 1i32,
+            min_leaders: 1i32,
+            min_minimap: 0i32,
+            min_inspect: 0i32,
+            min_lab: 0i32,
+            min_hall: 0i32,
+            max_pane: 0i32,
+            chart_mode: 0i32,
+            niche_axes: 0i32,
+            solar_winter_rem_min: 0.0f32,
+
+            sim_flags: SIM_FLAG_DEFAULT,
+            start_sim_flags: SIM_FLAG_DEFAULT,
+            start_genesis: GENESIS_RANDOM_SOUP,
+            start_pop: 4096i32,
+            start_sel_run_idx: 0i32,
+            hall_clicked_cat: -1i32,
+            env_sun_cyc: 0.85f32,
+            env_climate_val: 0.0f32,
+            follow_cam: 0i32,
+            auto_follow_child: 1i32,
+            vsync_mode: 0i32,
+            is_fullscreen: 0i32,
+            show_caustics: 1i32,
+            cur_world_size: 1i32,
+            cur_world_style: 0i32,
+            next_world_size: 1i32,
+            next_world_style: 0i32,
+            world_cfg: 0u32,
+            highlight_clade_id: 0i32,
+            db_run_id: 0i64,
+            db_snap_id: 0i64,
+            db_snap_count: 0i32,
+            cam_zoom: 1.0f32,
+            cam_u: 0.5f32,
+            cam_v: 0.5f32,
+            view_du: 0.25f32,
+            view_dv: 0.25f32,
+            brush_radius_px: 42.0f32,
+            mouse_dx: 0.0f32,
+            mouse_dy: 0.0f32,
+            total_births: 0u64,
+            total_bites: 0u64,
+            anim_time_s: 0.0f32,
+
+            lab_val: LAB_DEF,
+
+            has_selected: 0i32,
+            sel_alive: 0i32,
+            sel_global_id: 0i32,
+            sel_uid: 0u32,
+            sel_gen: 0i32,
+            sel_lineage: 0i32,
+            sel_age_s: 0.0f32,
+            sel_size: 0.0f32,
+            sel_energy_frac: 0.0f32,
+            sel_plant_gut: 0.0f32,
+            sel_meat_gut: 0.0f32,
+            sel_diet: 0.0f32,
+            sel_arm: 0.0f32,
+            sel_jaw: 0.0f32,
+            sel_tox: 0.0f32,
+            sel_brain: Vec::filled(16usize, 0.0f32),
+            sel_body: Vec::filled(8usize, 0u32),
+            sel_weights: Vec::filled(128usize, 0u32),
+            sel_has_weights: 0i32,
+            sel_chunk_sz: 0.0f32,
+            sel_is_healing: 0i32,
+            sel_has_life: 0i32,
+            sel_cur_mat: 1.0f32,
+            sel_wear: 0.0f32,
+            sel_longevity: 1.45f32,
+            sel_repro_mat_min: 0.65f32,
+            sel_mut_global: 1.0f32,
+            sel_mut_bw: 1.0f32,
+            sel_mut_bc: 1.0f32,
+            sel_mut_bg: 1.0f32,
+            sel_mut_bs: 1.0f32,
+
+            hover_active: 0i32,
+            hover_sx: 0.0f32,
+            hover_sy: 0.0f32,
+            hover_gid: 0i32,
+            hover_clade: 0i32,
+            hover_gen: 0i32,
+            hover_alive: 0i32,
+            hover_diet: 0.0f32,
+            hover_energy: 0.0f32,
+            hover_segs: 0i32,
+
+            minimap_px: Vec::filled(MINIMAP_W * MINIMAP_H, 0u32),
+            minimap_ready: 0i32,
+            minimap_click_u: 0.5f32,
+            minimap_click_v: 0.5f32,
+
+            leader_clade_ids: [0i32; 5],
+            leader_clicked_clade: 0i32,
+
+            tree_sel_clade_id: 1i32,
+            tree_cmp_clade_id: 0i32,
+            tree_filter_mode: 0i32,
+            tree_view_mode: 0i32,
+            tree_color_mode: 0i32,
+            tree_time_scale: 0i32,
+            tree_muller_norm: 1i32,
+            tree_cmp_root: 0i32,
+            tree_morph_playing: 0i32,
+            tree_morph_t: 1.0f32,
+            tree_zoom: 1.0f32,
+            tree_pan_x: 0.0f32,
+            tree_pan_y: 0.0f32,
+            tree_dragging: 0i32,
+            tree_drag_start_x: 0.0f32,
+            tree_drag_start_y: 0.0f32,
+            tree_node_x: Vec::filled(TREE_MAX_CLADES, 0.0f32),
+            tree_node_y: Vec::filled(TREE_MAX_CLADES, 0.0f32),
+            tree_node_vis: Vec::filled(TREE_MAX_CLADES, 0i32),
+
+            design_body: default_design_body(),
+            design_diet: 0.25f32,
+            design_rgb: [0.28f32, 0.88f32, 0.96f32],
+            des_longevity: 1.45f32,
+            des_repro_mat: 0.65f32,
+            des_mut_global: 1.00f32,
+            design_sel_node: 1i32,
+            zoo_sel_idx: 0i32,
+
+            runs_sel_idx: 0i32,
+            events_sel_idx: 0i32,
+            req_run_id: 0i64,
+            req_event_snap_id: 0i64,
+            zoo_scroll: 0i32,
+            runs_scroll: 0i32,
+            events_scroll: 0i32,
+            start_runs_scroll: 0i32,
+
+            toast: String::new(),
+            toast_active: 0i32,
+            tooltip: String::new(),
+
+            history: Vec::filled(UI_MAX_HISTORY * UI_HIST_STRIDE, 0.0f32),
+            hist_count: 0i32,
+            history_life: Vec::filled(UI_MAX_HISTORY * 3usize, 0.0f32),
+            hist_life_count: 0i32,
+
+            mouse_x: 0.0f32,
+            mouse_y: 0.0f32,
+            prev_buttons: 0u32,
+            dragging_id: -1i32
+        };
+        compute_layout(&mut st);
+        st
+    }
+}
+
+pub fn set_tooltip_if_hovered(st: &mut UiState, r: Rect, tip: &str) {
+    if(tip.as_bytes().len() > 0usize and { pt_in(r, st.mouse_x, st.mouse_y) }) {
+        st.tooltip = String::from_str(tip);
+    };
+}
+
+// =========================================================================
+// RESPONSIVE, COLLISION-FREE LAYOUT (1:1 port of `pelagic_ui.c:compute_layout`)
+// =========================================================================
+
+pub fn compute_layout(st: &mut UiState) {
+    let w_f = st.width as f32;
+    let h_f = st.height as f32;
+    let mut l = UiLayout::zero();
+
+    // ---- 1. Top Status Bar (11 Observatory Pills + Left Telemetry) ----
+    let tb_w = min_f32(w_f - 24.0f32, 1416.0f32);
+    l.top_bar = Rect::new((w_f - tb_w) * 0.5f32, 10.0f32, tb_w, 40.0f32);
+    let mut rx = l.top_bar.x + l.top_bar.width - 8.0f32;
+    let by = l.top_bar.y + 6.0f32;
+    let bh = 28.0f32;
+    let bgap = 4.0f32;
+    l.btn_hide    = Rect::new(rx - 42.0f32, by, 42.0f32, bh); rx = rx - (42.0f32 + bgap);
+    l.btn_help    = Rect::new(rx - 54.0f32, by, 54.0f32, bh); rx = rx - (54.0f32 + bgap);
+    l.btn_fullscr = Rect::new(rx - 40.0f32, by, 40.0f32, bh); rx = rx - (40.0f32 + bgap);
+    l.btn_plast   = Rect::new(rx - 60.0f32, by, 60.0f32, bh); rx = rx - (60.0f32 + bgap);
+    l.btn_charts  = Rect::new(rx - 50.0f32, by, 50.0f32, bh); rx = rx - (50.0f32 + bgap);
+    l.btn_hall    = Rect::new(rx - 46.0f32, by, 46.0f32, bh); rx = rx - (46.0f32 + bgap);
+    l.btn_runs    = Rect::new(rx - 58.0f32, by, 58.0f32, bh); rx = rx - (58.0f32 + bgap);
+    l.btn_design  = Rect::new(rx - 66.0f32, by, 66.0f32, bh); rx = rx - (66.0f32 + bgap);
+    l.btn_tree    = Rect::new(rx - 56.0f32, by, 56.0f32, bh); rx = rx - (56.0f32 + bgap);
+    l.btn_lab     = Rect::new(rx - 52.0f32, by, 52.0f32, bh); rx = rx - (52.0f32 + bgap);
+    l.btn_menu    = Rect::new(rx - 48.0f32, by, 48.0f32, bh);
+
+    // ---- 2. Bottom Interactive Dock (Play + Speed + 4 Presets + 8 Tools + 6 Overlays + Save/<</>>) ----
+    let dk_w = min_f32(w_f - 20.0f32, 1368.0f32);
+    let dk_h = 56.0f32;
+    l.dock = Rect::new((w_f - dk_w) * 0.5f32, h_f - dk_h - 10.0f32, dk_w, dk_h);
+
+    let base_var = 182.0f32 + 530.0f32 + 368.0f32;
+    let fixed_w  = 52.0f32 + 12.0f32 + 40.0f32 + 32.0f32 + 148.0f32;
+    let mut sc = (dk_w - fixed_w) / base_var;
+    if(sc > 1.0f32) { sc = 1.0f32; };
+    if(sc < 0.62f32) { sc = 0.62f32; };
+
+    let mut dx = l.dock.x + 10.0f32;
+    let dy = l.dock.y + 11.0f32;
+    l.btn_play = Rect::new(dx, l.dock.y + 10.0f32, 34.0f32, 36.0f32);
+    dx = dx + 42.0f32;
+
+    let s_w = 182.0f32 * sc;
+    l.slider_track = Rect::new(dx, l.dock.y + 3.0f32, s_w, 28.0f32);
+    let sp_gap = 3.0f32;
+    let sp_w = (s_w - sp_gap * 3.0f32) * 0.25f32;
+    for(0usize..4usize) {
+        i =>
+            l.btn_spd[i] = Rect::new(dx + (sp_w + sp_gap) * (i as f32), l.dock.y + 33.0f32, sp_w, 18.0f32);
+    };
+    dx = dx + s_w + 12.0f32;
+
+    let base_tw: [f32; 8] = [78.0f32, 58.0f32, 64.0f32, 60.0f32, 70.0f32, 68.0f32, 72.0f32, 60.0f32];
+    for(0usize..8usize) {
+        i =>
+            let w = base_tw[i] * sc;
+            l.btn_tool[i] = Rect::new(dx, dy, w, 34.0f32);
+            dx = dx + w + 4.0f32;
+    };
+    dx = dx + 8.0f32;
+
+    let base_ow: [f32; 6] = [60.0f32, 68.0f32, 54.0f32, 58.0f32, 68.0f32, 60.0f32];
+    for(0usize..6usize) {
+        i =>
+            let w = base_ow[i] * sc;
+            l.btn_ov[i] = Rect::new(dx, dy, w, 34.0f32);
+            dx = dx + w + 4.0f32;
+    };
+
+    let mut drx = l.dock.x + l.dock.width - 10.0f32;
+    l.btn_f10 = Rect::new(drx - 36.0f32, dy, 36.0f32, 34.0f32); drx = drx - 40.0f32;
+    l.btn_f9  = Rect::new(drx - 36.0f32, dy, 36.0f32, 34.0f32); drx = drx - 40.0f32;
+    l.btn_f5  = Rect::new(drx - 58.0f32, dy, 58.0f32, 34.0f32);
+
+    // ---- 3. Lab Settings & Sandbox Drawer ----
+    if(st.min_lab != 0i32) {
+        l.lab_card    = Rect::new(14.0f32, 60.0f32, 164.0f32, 28.0f32);
+        l.btn_lab_min = l.lab_card;
+    } else {
+        let lab_w = 336.0f32;
+        let spitch = if(h_f >= 800.0f32) { 31.0f32 } else { 29.0f32 };
+        let lab_x = 14.0f32;
+        let lab_y = 60.0f32;
+        let lx = lab_x + 14.0f32;
+        let mut ly = lab_y + 34.0f32;
+        let lw = lab_w - 28.0f32;
+        for(0usize..6usize) {
+            i =>
+                l.lab_slider[i] = Rect::new(lx, ly, lw, 29.0f32);
+                ly = ly + spitch;
+        };
+        ly = ly + 4.0f32;
+        let bw2 = (lw - 8.0f32) * 0.5f32;
+        let bw3 = (lw - 12.0f32) / 3.0f32;
+        l.btn_vsync = Rect::new(lx,             ly, bw2, 24.0f32);
+        l.btn_caust = Rect::new(lx + bw2 + 8.0f32, ly, bw2, 24.0f32);
+        ly = ly + 44.0f32;
+        for(0usize..9usize) {
+            i =>
+                let col = (i % 3usize) as f32;
+                let row = (i / 3usize) as f32;
+                l.btn_lab_flag[i] = Rect::new(lx + (bw3 + 6.0f32) * col, ly + row * 28.0f32, bw3, 24.0f32);
+        };
+        ly = ly + 84.0f32 + 20.0f32;
+        l.btn_ev_bloom = Rect::new(lx,             ly, bw2, 24.0f32);
+        l.btn_ev_cull  = Rect::new(lx + bw2 + 8.0f32, ly, bw2, 24.0f32);
+        ly = ly + 29.0f32;
+        l.btn_ev_preds = Rect::new(lx,             ly, bw2, 24.0f32);
+        l.btn_ev_herbs = Rect::new(lx + bw2 + 8.0f32, ly, bw2, 24.0f32);
+        l.btn_lab_ev[0] = l.btn_ev_bloom;
+        l.btn_lab_ev[1] = l.btn_ev_cull;
+        l.btn_lab_ev[2] = l.btn_ev_preds;
+        l.btn_lab_ev[3] = l.btn_ev_herbs;
+        ly = ly + 44.0f32;
+        let bw4 = (lw - 12.0f32) * 0.25f32;
+        for(0usize..4usize) {
+            i =>
+                l.btn_wsize[i] = Rect::new(lx + (bw4 + 4.0f32) * (i as f32), ly, bw4, 24.0f32);
+        };
+        ly = ly + 29.0f32;
+        for(0usize..3usize) {
+            i =>
+                l.btn_wstyle[i] = Rect::new(lx + (bw3 + 6.0f32) * (i as f32), ly, bw3, 24.0f32);
+        };
+        ly = ly + 32.0f32;
+        l.btn_lab_reset = Rect::new(lx,             ly, bw2, 26.0f32);
+        l.btn_new_ocean = Rect::new(lx + bw2 + 8.0f32, ly, bw2, 26.0f32);
+        let lab_h = (ly + 26.0f32 + 24.0f32) - lab_y;
+        l.lab_card    = Rect::new(lab_x, lab_y, lab_w, lab_h);
+        l.btn_lab_min = Rect::new(lab_x + lab_w - 30.0f32, lab_y + 7.0f32, 22.0f32, 19.0f32);
+    };
+
+    // ---- 4. Live Evolution Charts Card ----
+    if(st.min_charts != 0i32) {
+        let ch_w = 174.0f32;
+        let ch_h = 28.0f32;
+        let ch_y = l.dock.y - ch_h - 10.0f32;
+        let ch_x = if(st.show_lab != 0i32 and { st.min_lab == 0i32 }
+            and { ch_y < l.lab_card.y + l.lab_card.height + 10.0f32 }) {
+            l.lab_card.x + l.lab_card.width + 10.0f32
+        } else {
+            14.0f32
+        };
+        l.charts_card    = Rect::new(ch_x, ch_y, ch_w, ch_h);
+        l.btn_charts_min = l.charts_card;
+    } else if(st.max_pane == 1i32) {
+        let ch_w = min_f32(w_f - 80.0f32, 1180.0f32);
+        let ch_h = min_f32(h_f - 140.0f32, 640.0f32);
+        let ch_x = (w_f - ch_w) * 0.5f32;
+        let ch_y = (h_f - ch_h) * 0.5f32;
+        l.charts_card       = Rect::new(ch_x, ch_y, ch_w, ch_h);
+        l.btn_charts_max    = Rect::new(ch_x + ch_w - 30.0f32,        ch_y + 9.0f32, 22.0f32, 20.0f32);
+        l.btn_charts_min    = Rect::new(l.btn_charts_max.x - 26.0f32, ch_y + 9.0f32, 22.0f32, 20.0f32);
+        l.btn_chart_mode[0] = Rect::new(ch_x + 18.0f32, ch_y + 8.0f32, 68.0f32, 22.0f32);
+        l.btn_chart_mode[1] = Rect::new(ch_x + 92.0f32, ch_y + 8.0f32, 94.0f32, 22.0f32);
+        if(st.chart_mode == 1i32) {
+            let ax = ch_x + 202.0f32;
+            l.btn_niche_axis[0] = Rect::new(ax,            ch_y + 8.0f32, 108.0f32, 22.0f32);
+            l.btn_niche_axis[1] = Rect::new(ax + 114.0f32, ch_y + 8.0f32, 118.0f32, 22.0f32);
+            l.btn_niche_axis[2] = Rect::new(ax + 238.0f32, ch_y + 8.0f32, 102.0f32, 22.0f32);
+        };
+    } else {
+        let ch_w = 396.0f32;
+        let ch_h = if(h_f >= 760.0f32) { 314.0f32 } else { 292.0f32 };
+        let ch_y = l.dock.y - ch_h - 10.0f32;
+        let ch_x = if(st.show_lab != 0i32 and { st.min_lab == 0i32 }
+            and { ch_y < l.lab_card.y + l.lab_card.height + 10.0f32 }) {
+            l.lab_card.x + l.lab_card.width + 10.0f32
+        } else {
+            14.0f32
+        };
+        l.charts_card       = Rect::new(ch_x, ch_y, ch_w, ch_h);
+        l.btn_charts_max    = Rect::new(ch_x + ch_w - 28.0f32,        ch_y + 7.0f32, 21.0f32, 19.0f32);
+        l.btn_charts_min    = Rect::new(l.btn_charts_max.x - 24.0f32, ch_y + 7.0f32, 21.0f32, 19.0f32);
+        l.btn_chart_mode[0] = Rect::new(ch_x + 14.0f32, ch_y + 7.0f32, 56.0f32, 19.0f32);
+        l.btn_chart_mode[1] = Rect::new(ch_x + 74.0f32, ch_y + 7.0f32, 82.0f32, 19.0f32);
+        if(st.chart_mode == 1i32) {
+            let ay = ch_y + 30.0f32;
+            let aw = (ch_w - 28.0f32 - 10.0f32) / 3.0f32;
+            for(0usize..3usize) {
+                i =>
+                    l.btn_niche_axis[i] = Rect::new(ch_x + 14.0f32 + (aw + 5.0f32) * (i as f32), ay, aw, 19.0f32);
+            };
+        };
+    };
+
+    // ---- 5. Minimap / Ocean Radar Card ----
+    let ins_exp = st.max_pane == 2i32;
+    let ins_w_est = if(ins_exp) { min_f32(w_f - 48.0f32, 560.0f32) } else { 344.0f32 };
+    let shift_mm_left = st.has_selected != 0i32 and { st.min_inspect == 0i32 } and { not(ins_exp) }
+        and { st.min_minimap == 0i32 } and { h_f < 820.0f32 };
+    if(st.min_minimap != 0i32) {
+        let mm_w = 132.0f32;
+        let mm_h = 28.0f32;
+        l.minimap_card    = Rect::new(w_f - mm_w - 14.0f32, l.dock.y - mm_h - 10.0f32, mm_w, mm_h);
+        l.btn_minimap_min = l.minimap_card;
+    } else {
+        let mm_w = 176.0f32;
+        let mm_h = 128.0f32;
+        let mut mm_x = if(shift_mm_left) {
+            w_f - ins_w_est - 14.0f32 - mm_w - 10.0f32
+        } else {
+            w_f - mm_w - 14.0f32
+        };
+        if(mm_x < 14.0f32) { mm_x = 14.0f32; };
+        let mm_y = l.dock.y - mm_h - 10.0f32;
+        l.minimap_card    = Rect::new(mm_x, mm_y, mm_w, mm_h);
+        l.btn_minimap_min = Rect::new(mm_x + mm_w - 26.0f32, mm_y + 4.0f32, 19.0f32, 17.0f32);
+        l.minimap_img     = Rect::new(mm_x + 8.0f32, mm_y + 24.0f32, MINIMAP_W as f32, MINIMAP_H as f32);
+    };
+
+    // ---- 6. Creature Inspector Card ----
+    if(st.min_inspect != 0i32) {
+        l.inspect_card = Rect::new(w_f - 210.0f32 - 14.0f32, 60.0f32, 210.0f32, 28.0f32);
+        l.btn_ins_min  = l.inspect_card;
+    } else {
+        let ins_w = ins_w_est;
+        let max_ins_bottom = if(st.show_minimap != 0i32 and { not(ins_exp) } and { not(shift_mm_left) }) {
+            l.minimap_card.y - 10.0f32
+        } else {
+            l.dock.y - 10.0f32
+        };
+        let ins_h = if(ins_exp) {
+            min_f32(min_f32(h_f - 136.0f32, 760.0f32), max_f32(440.0f32, l.dock.y - 70.0f32))
+        } else {
+            min_f32(660.0f32, max_f32(420.0f32, max_ins_bottom - 60.0f32))
+        };
+        l.inspect_card  = Rect::new(w_f - ins_w - 14.0f32, 60.0f32, ins_w, ins_h);
+        let ins_rx      = l.inspect_card.x + l.inspect_card.width - 10.0f32;
+        let ins_hy      = l.inspect_card.y + 10.0f32;
+        let fw          = if(ins_exp) { 72.0f32 } else { 58.0f32 };
+        let cw          = if(ins_exp) { 62.0f32 } else { 46.0f32 };
+        l.btn_close_ins = Rect::new(ins_rx - 22.0f32,              ins_hy, 22.0f32, 21.0f32);
+        l.btn_ins_max   = Rect::new(l.btn_close_ins.x - 25.0f32,   ins_hy, 22.0f32, 21.0f32);
+        l.btn_ins_min   = Rect::new(l.btn_ins_max.x - 25.0f32,     ins_hy, 22.0f32, 21.0f32);
+        l.btn_follow    = Rect::new(l.btn_ins_min.x - fw - 4.0f32, ins_hy, fw,      21.0f32);
+        l.btn_autochild = Rect::new(l.btn_follow.x - cw - 4.0f32,  ins_hy, cw,      21.0f32);
+
+        let ix = l.inspect_card.x + 12.0f32;
+        let iw = l.inspect_card.width - 24.0f32;
+        let ins_row2_y = l.inspect_card.y + l.inspect_card.height - 34.0f32;
+        let ins_row1_y = ins_row2_y - 30.0f32;
+        let iw2 = (iw - 6.0f32) * 0.5f32;
+        l.btn_ins_tree  = Rect::new(ix,              ins_row1_y, iw2, 24.0f32);
+        l.btn_ins_zoo   = Rect::new(ix + iw2 + 6.0f32, ins_row1_y, iw2, 24.0f32);
+        let iw4 = (iw - 15.0f32) * 0.25f32;
+        l.btn_ins_clone = Rect::new(ix,                          ins_row2_y, iw4, 24.0f32);
+        l.btn_ins_mut   = Rect::new(ix + (iw4 + 5.0f32) * 1.0f32, ins_row2_y, iw4, 24.0f32);
+        l.btn_ins_feed  = Rect::new(ix + (iw4 + 5.0f32) * 2.0f32, ins_row2_y, iw4, 24.0f32);
+        l.btn_ins_kill  = Rect::new(ix + (iw4 + 5.0f32) * 3.0f32, ins_row2_y, iw4, 24.0f32);
+    };
+
+    // ---- 7. Top-5 Living Species Leaderboard Card ----
+    if(st.min_leaders != 0i32) {
+        let ld_w = 176.0f32;
+        let ld_h = 28.0f32;
+        let mut ld_x = w_f - ld_w - 14.0f32;
+        let mut ld_y = if(st.show_minimap != 0i32) {
+            l.minimap_card.y - ld_h - 8.0f32
+        } else {
+            l.dock.y - ld_h - 10.0f32
+        };
+        if(st.has_selected != 0i32 and { st.min_inspect == 0i32 }
+            and { ld_y < l.inspect_card.y + l.inspect_card.height + 10.0f32 }) {
+            let lim_x = if(st.show_minimap != 0i32) {
+                min_f32(l.inspect_card.x, l.minimap_card.x)
+            } else {
+                l.inspect_card.x
+            };
+            ld_x = lim_x - ld_w - 10.0f32;
+            ld_y = l.dock.y - ld_h - 10.0f32;
+            if(ld_x < 14.0f32) { ld_x = 14.0f32; };
+        };
+        l.leaders_card    = Rect::new(ld_x, ld_y, ld_w, ld_h);
+        l.btn_leaders_min = l.leaders_card;
+    } else {
+        let ld_w = 220.0f32;
+        let ld_h = 152.0f32;
+        let mut ld_x = w_f - ld_w - 14.0f32;
+        let mut ld_y = if(st.show_minimap != 0i32) {
+            l.minimap_card.y - ld_h - 10.0f32
+        } else {
+            l.dock.y - ld_h - 10.0f32
+        };
+        if(st.has_selected != 0i32 and { st.min_inspect == 0i32 }
+            and { ld_y < l.inspect_card.y + l.inspect_card.height + 10.0f32 }) {
+            ld_x = l.inspect_card.x - ld_w - 10.0f32;
+            ld_y = l.dock.y - ld_h - 10.0f32;
+            if(st.show_minimap != 0i32 and { ld_x + ld_w > l.minimap_card.x - 10.0f32 }) {
+                ld_x = l.minimap_card.x - ld_w - 10.0f32;
+            };
+            if(ld_x < 14.0f32) { ld_x = 14.0f32; };
+        };
+        l.leaders_card    = Rect::new(ld_x, ld_y, ld_w, ld_h);
+        l.btn_leaders_min = Rect::new(ld_x + ld_w - 26.0f32, ld_y + 4.0f32, 19.0f32, 18.0f32);
+        for(0usize..5usize) {
+            i =>
+                l.leader_row[i] = Rect::new(ld_x + 8.0f32, ld_y + 26.0f32 + (i as f32) * 24.0f32, ld_w - 16.0f32, 22.0f32);
+        };
+    };
+
+    // ---- 7b. Ocean Hall of Fame Floating Card ----
+    let hl_w = if(st.min_hall != 0i32) { 156.0f32 } else { 256.0f32 };
+    let hl_h = if(st.min_hall != 0i32) { 28.0f32 } else { 206.0f32 };
+    let mut hl_x = 14.0f32;
+    let mut hl_y = l.dock.y - hl_h - 10.0f32;
+    let right_lim = if(st.show_leaders != 0i32) {
+        l.leaders_card.x - 10.0f32
+    } else if(st.show_minimap != 0i32) {
+        l.minimap_card.x - 10.0f32
+    } else {
+        w_f - 14.0f32
+    };
+    if(st.show_charts != 0i32 and { st.min_charts != 0i32 } and { st.max_pane != 1i32 }) {
+        hl_x = l.charts_card.x;
+        hl_y = l.charts_card.y - hl_h - 10.0f32;
+        if(st.show_lab != 0i32 and { st.min_lab == 0i32 }
+            and { hl_x < l.lab_card.x + l.lab_card.width + 10.0f32 }
+            and { hl_y < l.lab_card.y + l.lab_card.height + 10.0f32 }) {
+            hl_x = l.lab_card.x + l.lab_card.width + 10.0f32;
+            hl_y = l.dock.y - hl_h - 10.0f32;
+            if(hl_x < l.charts_card.x + l.charts_card.width + 10.0f32) {
+                hl_y = l.charts_card.y - hl_h - 10.0f32;
+            };
+        };
+        if(hl_y < 60.0f32) { hl_y = 60.0f32; };
+    } else if(st.show_charts != 0i32 and { st.max_pane != 1i32 }) {
+        hl_x = l.charts_card.x + l.charts_card.width + 10.0f32;
+        if(hl_x + hl_w > right_lim) {
+            hl_x = l.charts_card.x;
+            hl_y = l.charts_card.y - hl_h - 10.0f32;
+            if(st.show_lab != 0i32 and { st.min_lab == 0i32 }
+                and { hl_x < l.lab_card.x + l.lab_card.width + 10.0f32 }
+                and { hl_y < l.lab_card.y + l.lab_card.height + 10.0f32 }) {
+                hl_x = l.lab_card.x + l.lab_card.width + 10.0f32;
+            };
+            if(hl_y < 60.0f32) { hl_y = 60.0f32; };
+        };
+    } else if(st.show_lab != 0i32 and { st.min_lab == 0i32 }
+        and { hl_y < l.lab_card.y + l.lab_card.height + 10.0f32 }) {
+        hl_x = l.lab_card.x + l.lab_card.width + 10.0f32;
+    } else {
+        ()
+    };
+    l.hall_card = Rect::new(hl_x, hl_y, hl_w, hl_h);
+    if(st.min_hall != 0i32) {
+        l.btn_hall_min = l.hall_card;
+    } else {
+        l.btn_hall_min = Rect::new(hl_x + hl_w - 26.0f32, hl_y + 4.0f32, 19.0f32, 18.0f32);
+        for(0usize..HALL_COUNT) {
+            i =>
+                l.hall_row[i] = Rect::new(hl_x + 8.0f32, hl_y + 28.0f32 + (i as f32) * 28.5f32, hl_w - 16.0f32, 26.0f32);
+        };
+    };
+
+    // ---- 8. Help Modal (centered) ----
+    let hw = min_f32(w_f - 60.0f32, 920.0f32);
+    let hh = min_f32(h_f - 100.0f32, 620.0f32);
+    l.help_card = Rect::new((w_f - hw) * 0.5f32, (h_f - hh) * 0.5f32, hw, hh);
+
+    // ---- 9. Phylogenetic Tree of Life 3.0 Modal ----
+    let tw_m = min_f32(w_f - 36.0f32, 1380.0f32);
+    let th_m = min_f32(h_f - 76.0f32, 770.0f32);
+    l.tree_card = Rect::new((w_f - tw_m) * 0.5f32, (h_f - th_m) * 0.5f32, tw_m, th_m);
+    let tpad = 16.0f32;
+    let side_w = min_f32(436.0f32, max_f32(368.0f32, tw_m * 0.33f32));
+    let plot_w = max_f32(300.0f32, tw_m - side_w - 48.0f32);
+    l.tree_plot = Rect::new(l.tree_card.x + tpad, l.tree_card.y + 78.0f32, plot_w, max_f32(220.0f32, th_m - 94.0f32));
+    l.tree_side = Rect::new(l.tree_plot.x + l.tree_plot.width + tpad, l.tree_card.y + 44.0f32, side_w, max_f32(260.0f32, th_m - 60.0f32));
+
+    let r1_y = l.tree_card.y + 12.0f32;
+    let mut trx = l.tree_card.x + tw_m - tpad;
+    l.btn_tree_close   = Rect::new(trx - 60.0f32, r1_y, 60.0f32, 26.0f32); trx = trx - 70.0f32;
+    l.btn_tree_view[3] = Rect::new(trx - 80.0f32, r1_y, 80.0f32, 26.0f32); trx = trx - 84.0f32;
+    l.btn_tree_view[2] = Rect::new(trx - 70.0f32, r1_y, 70.0f32, 26.0f32); trx = trx - 74.0f32;
+    l.btn_tree_view[1] = Rect::new(trx - 68.0f32, r1_y, 68.0f32, 26.0f32); trx = trx - 72.0f32;
+    l.btn_tree_view[0] = Rect::new(trx - 60.0f32, r1_y, 60.0f32, 26.0f32);
+
+    let r2_y = l.tree_card.y + 44.0f32;
+    let mut zrx = l.tree_plot.x + l.tree_plot.width;
+    l.btn_tree_export_png = Rect::new(zrx - 48.0f32, r2_y, 48.0f32, 26.0f32); zrx = zrx - 52.0f32;
+    l.btn_tree_reset_view = Rect::new(zrx - 42.0f32, r2_y, 42.0f32, 26.0f32); zrx = zrx - 46.0f32;
+    l.btn_tree_zoom_in    = Rect::new(zrx - 26.0f32, r2_y, 26.0f32, 26.0f32); zrx = zrx - 30.0f32;
+    l.btn_tree_zoom_out   = Rect::new(zrx - 26.0f32, r2_y, 26.0f32, 26.0f32); zrx = zrx - 34.0f32;
+
+    let avail_r2 = max_f32(220.0f32, zrx - l.tree_plot.x);
+    let mut r2_sc = avail_r2 / 476.0f32;
+    if(r2_sc > 1.0f32) { r2_sc = 1.0f32; };
+    let mut r2x = l.tree_plot.x;
+    let wf = 134.0f32 * r2_sc;
+    let wc = 124.0f32 * r2_sc;
+    let ws = 106.0f32 * r2_sc;
+    let wm = 92.0f32  * r2_sc;
+    let r2g = 6.0f32 * r2_sc;
+    l.btn_tree_filter      = Rect::new(r2x, r2_y, wf, 26.0f32); r2x = r2x + wf + r2g;
+    l.btn_tree_color       = Rect::new(r2x, r2_y, wc, 26.0f32); r2x = r2x + wc + r2g;
+    l.btn_tree_scale       = Rect::new(r2x, r2_y, ws, 26.0f32); r2x = r2x + ws + r2g;
+    l.btn_tree_muller_norm = Rect::new(r2x, r2_y, wm, 26.0f32);
+
+    let tsx = l.tree_side.x + 12.0f32;
+    let tsw = l.tree_side.width - 24.0f32;
+    l.btn_tree_morph_play = Rect::new(tsx, l.tree_side.y + 98.0f32, 68.0f32, 22.0f32);
+    l.tree_morph_track    = Rect::new(tsx + 74.0f32, l.tree_side.y + 98.0f32, max_f32(80.0f32, tsw - 74.0f32), 22.0f32);
+
+    let side_bot = l.tree_side.y + l.tree_side.height;
+    let act_r2_y = side_bot - 36.0f32;
+    let act_r1_y = act_r2_y - 32.0f32;
+    let tbw3 = (tsw - 12.0f32) / 3.0f32;
+    l.btn_tree_cmp    = Rect::new(tsx,                        act_r1_y, tbw3, 26.0f32);
+    l.btn_tree_locate = Rect::new(tsx + tbw3 + 6.0f32,        act_r1_y, tbw3, 26.0f32);
+    l.btn_tree_hilite = Rect::new(tsx + (tbw3 + 6.0f32) * 2.0f32, act_r1_y, tbw3, 26.0f32);
+
+    let tbw2 = (tsw - 8.0f32) * 0.5f32;
+    l.btn_tree_resurrect = Rect::new(tsx,              act_r2_y, tbw2, 26.0f32);
+    l.btn_tree_zoo       = Rect::new(tsx + tbw2 + 8.0f32, act_r2_y, tbw2, 26.0f32);
+
+    let rmap_h = min_f32(138.0f32, max_f32(76.0f32, l.tree_side.height * 0.195f32));
+    let rmap_y = act_r1_y - 10.0f32 - rmap_h;
+    l.tree_range_map = Rect::new(tsx, rmap_y, tsw, rmap_h);
+
+    // ---- 10. Modular Creature Designer & Specimen Zoo Modal ----
+    let dw = min_f32(w_f - 48.0f32, 1180.0f32);
+    let dh = min_f32(h_f - 86.0f32, 680.0f32);
+    l.design_card = Rect::new((w_f - dw) * 0.5f32, (h_f - dh) * 0.5f32, dw, dh);
+    let d_hy = l.design_card.y + 14.0f32;
+    l.btn_design_close = Rect::new(l.design_card.x + dw - 80.0f32,  d_hy, 64.0f32,  28.0f32);
+    l.btn_design_reset = Rect::new(l.btn_design_close.x - 94.0f32,  d_hy, 86.0f32,  28.0f32);
+    l.btn_design_spawn = Rect::new(l.btn_design_reset.x - 146.0f32, d_hy, 138.0f32, 28.0f32);
+
+    let d_by = l.design_card.y + 56.0f32;
+    let d_bh = dh - 72.0f32;
+    let d_pad = 16.0f32;
+    let d_inner = dw - d_pad * 4.0f32;
+    let prev_w = d_inner * 0.34f32;
+    let edit_w = d_inner * 0.36f32;
+    let zoo_w  = d_inner - prev_w - edit_w;
+
+    let ex = l.design_card.x + d_pad + prev_w + d_pad;
+    let nw = (edit_w - 18.0f32) * 0.25f32;
+    for(0usize..8usize) {
+        i =>
+            let col = (i % 4usize) as f32;
+            let row = (i / 4usize) as f32;
+            l.btn_design_node[i] = Rect::new(ex + (nw + 6.0f32) * col, d_by + 20.0f32 + row * 30.0f32, nw, 25.0f32);
+    };
+    let e3 = (edit_w - 12.0f32) / 3.0f32;
+    l.btn_design_add = Rect::new(ex,                      d_by + 83.0f32, e3, 24.0f32);
+    l.btn_design_del = Rect::new(ex + e3 + 6.0f32,        d_by + 83.0f32, e3, 24.0f32);
+    l.btn_design_sym = Rect::new(ex + (e3 + 6.0f32) * 2.0f32, d_by + 83.0f32, e3, 24.0f32);
+
+    l.btn_design_par_prev = Rect::new(ex,                  d_by + 113.0f32, 42.0f32, 24.0f32);
+    l.btn_design_par_next = Rect::new(ex + edit_w - 42.0f32, d_by + 113.0f32, 42.0f32, 24.0f32);
+
+    let e4 = (edit_w - 18.0f32) * 0.25f32;
+    for(0usize..4usize) {
+        i =>
+            l.btn_design_tis[i] = Rect::new(ex + (e4 + 6.0f32) * (i as f32), d_by + 147.0f32, e4, 25.0f32);
+    };
+    for(4usize..TREE_TISSUE_COUNT) {
+        i =>
+            l.btn_design_tis[i] = Rect::new(ex + (e3 + 6.0f32) * ((i - 4usize) as f32), d_by + 177.0f32, e3, 25.0f32);
+    };
+
+    let s_pitch = if(d_bh >= 590.0f32) { 40.0f32 } else if(d_bh >= 530.0f32) { 37.0f32 } else { 34.0f32 };
+    let s_h     = if(d_bh >= 590.0f32) { 33.0f32 } else if(d_bh >= 530.0f32) { 31.0f32 } else { 29.0f32 };
+    let s0_y    = d_by + 214.0f32;
+    for(0usize..4usize) {
+        i =>
+            l.design_slider[i] = Rect::new(ex, s0_y + (i as f32) * s_pitch, edit_w, s_h);
+    };
+    let s4_y = s0_y + 3.0f32 * s_pitch + s_h + 32.0f32;
+    for(0usize..3usize) {
+        i =>
+            l.design_slider[4usize + i] = Rect::new(ex, s4_y + (i as f32) * s_pitch, edit_w, s_h);
+    };
+
+    let zx = ex + edit_w + d_pad;
+    l.zoo_list_rect = Rect::new(zx, d_by + 24.0f32, zoo_w, max_f32(120.0f32, d_bh - 72.0f32));
+    let zby = l.zoo_list_rect.y + l.zoo_list_rect.height + 10.0f32;
+    let z_sp_w = (zoo_w - 8.0f32) * 0.62f32;
+    l.btn_zoo_spawn = Rect::new(zx, zby, z_sp_w, 30.0f32);
+    l.btn_zoo_del   = Rect::new(zx + z_sp_w + 8.0f32, zby, zoo_w - z_sp_w - 8.0f32, 30.0f32);
+
+    // ---- 11. Runs & Milestones Manager Modal ----
+    let rw = min_f32(w_f - 48.0f32, 1120.0f32);
+    let rh = min_f32(h_f - 86.0f32, 640.0f32);
+    l.runs_card = Rect::new((w_f - rw) * 0.5f32, (h_f - rh) * 0.5f32, rw, rh);
+    let r_hy = l.runs_card.y + 14.0f32;
+    l.btn_runs_close = Rect::new(l.runs_card.x + rw - 80.0f32,  r_hy, 64.0f32,  28.0f32);
+    l.btn_runs_csv   = Rect::new(l.btn_runs_close.x - 118.0f32, r_hy, 110.0f32, 28.0f32);
+    l.btn_runs_fork  = Rect::new(l.btn_runs_csv.x - 126.0f32,   r_hy, 118.0f32, 28.0f32);
+
+    let r_col_w = (rw - 48.0f32) * 0.5f32;
+    let r_ly = l.runs_card.y + 76.0f32;
+    let r_lh = rh - 92.0f32;
+    l.runs_list_rect   = Rect::new(l.runs_card.x + 16.0f32, r_ly, r_col_w, r_lh);
+    l.events_list_rect = Rect::new(l.runs_card.x + 32.0f32 + r_col_w, r_ly, r_col_w, r_lh);
+
+    // ---- 12. Pelagic 3.0 Start / Scenario Setup Menu Modal ----
+    let sw_m = min_f32(w_f - 48.0f32, 1140.0f32);
+    let sh_m = min_f32(h_f - 80.0f32, 670.0f32);
+    l.start_card      = Rect::new((w_f - sw_m) * 0.5f32, (h_f - sh_m) * 0.5f32, sw_m, sh_m);
+    l.btn_start_close = Rect::new(l.start_card.x + sw_m - 82.0f32, l.start_card.y + 16.0f32, 66.0f32, 28.0f32);
+
+    let s_pad = 20.0f32;
+    let s_top = l.start_card.y + 68.0f32;
+    let s_ch  = sh_m - 86.0f32;
+    let sl_x  = l.start_card.x + s_pad;
+    let sl_w  = (sw_m - s_pad * 3.0f32) * 0.42f32;
+    l.start_runs_rect  = Rect::new(sl_x, s_top + 22.0f32, sl_w, max_f32(160.0f32, s_ch - 68.0f32));
+    let s_bot_y        = l.start_runs_rect.y + l.start_runs_rect.height + 10.0f32;
+    let s_res_w        = (sl_w - 8.0f32) * 0.66f32;
+    l.btn_start_resume = Rect::new(sl_x, s_bot_y, s_res_w, 34.0f32);
+    l.btn_start_delete = Rect::new(sl_x + s_res_w + 8.0f32, s_bot_y, sl_w - s_res_w - 8.0f32, 34.0f32);
+
+    let sr_x = sl_x + sl_w + s_pad;
+    let sr_w = sw_m - s_pad * 3.0f32 - sl_w;
+    let sw3  = (sr_w - 12.0f32) / 3.0f32;
+    let sw4  = (sr_w - 18.0f32) * 0.25f32;
+    let mut sry = s_top + 22.0f32;
+    let gap_sc = if(s_ch < 480.0f32) { 0.86f32 } else { 1.0f32 };
+
+    for(0usize..4usize) {
+        i =>
+            l.btn_start_wsize[i] = Rect::new(sr_x + (sw4 + 6.0f32) * (i as f32), sry, sw4, 30.0f32);
+    };
+    sry = sry + 54.0f32 * gap_sc;
+    for(0usize..3usize) {
+        i =>
+            l.btn_start_wstyle[i] = Rect::new(sr_x + (sw3 + 6.0f32) * (i as f32), sry, sw3, 30.0f32);
+    };
+    sry = sry + 56.0f32 * gap_sc;
+    for(0usize..3usize) {
+        i =>
+            l.btn_start_genesis[i] = Rect::new(sr_x + (sw3 + 6.0f32) * (i as f32), sry, sw3, 46.0f32);
+    };
+    sry = sry + 72.0f32 * gap_sc;
+    l.start_pop_slider = Rect::new(sr_x, sry, sr_w, 36.0f32);
+    sry = sry + 62.0f32 * gap_sc;
+    for(0usize..9usize) {
+        i =>
+            let col = (i % 3usize) as f32;
+            let row = (i / 3usize) as f32;
+            l.btn_start_flag[i] = Rect::new(sr_x + (sw3 + 6.0f32) * col, sry + row * 36.0f32, sw3, 30.0f32);
+    };
+    let mut launch_y = max_f32(sry + 114.0f32, s_bot_y - 4.0f32);
+    if(launch_y + 38.0f32 > l.start_card.y + sh_m - 12.0f32) {
+        launch_y = l.start_card.y + sh_m - 50.0f32;
+    };
+    l.btn_start_launch = Rect::new(sr_x, launch_y, sr_w, 38.0f32);
+
+    st.layout = l;
+}
