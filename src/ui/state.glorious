@@ -552,12 +552,13 @@ pub fn pack_body_node(
 
 pub fn default_design_body() -> Vec<u32> {
     let mut b: Vec<u32> = Vec::with_capacity(8usize);
-    Vec::push(&mut b, pack_body_node(0u32, 4u32, 32u32, 10u32, 13u32, 0u32, 0u32)); // Storage core
-    Vec::push(&mut b, pack_body_node(0u32, 0u32,  0u32, 18u32,  9u32, 0u32, 0u32)); // Muscle tail
-    Vec::push(&mut b, pack_body_node(0u32, 1u32, 32u32,  9u32,  8u32, 0u32, 1u32)); // Front Digestive mouth
-    Vec::push(&mut b, pack_body_node(0u32, 3u32, 40u32,  8u32,  5u32, 1u32, 0u32)); // Bilateral Sensor eyes
-    Vec::push(&mut b, pack_body_node(0u32, 0u32, 49u32, 11u32,  5u32, 1u32, 1u32)); // Pectoral Muscle fins
-    Vec::push(&mut b, pack_body_node(0u32, 6u32, 10u32,  6u32,  6u32, 0u32, 0u32)); // Brood / Egg Sac
+    // Segmented body plan (max 4 physical connections/joint, bilateral pair = 2):
+    Vec::push(&mut b, pack_body_node(0u32, 4u32, 32u32, 10u32, 13u32, 0u32, 0u32)); // N0 Storage core (3/4)
+    Vec::push(&mut b, pack_body_node(0u32, 0u32,  0u32, 18u32,  9u32, 0u32, 0u32)); // N1 Muscle tail on N0 (3/4)
+    Vec::push(&mut b, pack_body_node(0u32, 1u32, 32u32,  9u32,  8u32, 0u32, 1u32)); // N2 Front Digestive head on N0 (3/4)
+    Vec::push(&mut b, pack_body_node(2u32, 3u32, 40u32,  8u32,  5u32, 1u32, 0u32)); // N3 Bilateral Sensor eyes on N2 Head (1/4)
+    Vec::push(&mut b, pack_body_node(1u32, 0u32, 46u32, 11u32,  5u32, 1u32, 1u32)); // N4 Bilateral Pectoral fins on N1 Tail (1/4)
+    Vec::push(&mut b, pack_body_node(0u32, 6u32, 10u32,  6u32,  6u32, 0u32, 0u32)); // N5 Brood / Egg Sac on N0 (1/4)
     Vec::push(&mut b, pack_body_node(7u32, 2u32, 24u32,  9u32,  7u32, 1u32, 0u32));
     Vec::push(&mut b, pack_body_node(7u32, 5u32, 54u32, 10u32,  5u32, 1u32, 0u32));
     b

@@ -735,14 +735,17 @@ pub fn seed_body_plan_at(
         let l_eye  = 5u32 + ((h >> 17u32) & 7u32);
         let a_eye  = 37u32 + ((h >> 21u32) & 7u32);
 
+        // Segmented primordial body (max 4 physical connections/joint, bilateral pair = 2):
+        // Core (3/4) -> Tail (par=0), Front Digestive Head (par=0), Brood Sac (par=0);
+        // Eyes sprout from Head (par=2), optional Pectoral Fins sprout from Tail (par=1)!
         body_buf[body_off]          = pack_node(0u32, r_tis, 32u32, 10u32, r_head, 0u32, 0u32);
         body_buf[body_off + 1usize] = pack_node(0u32, 0u32,  0u32,  l_tail, r_tail, 0u32, 0u32);
         body_buf[body_off + 2usize] = pack_node(0u32, 1u32,  32u32, 9u32,  8u32, 0u32, 1u32);
-        body_buf[body_off + 3usize] = pack_node(0u32, 3u32,  a_eye, l_eye, 5u32, 1u32, 0u32);
-        // Starter Brood/Egg Sac (Tissue 6) so primordial lineages can actually reproduce!
+        body_buf[body_off + 3usize] = pack_node(2u32, 3u32,  a_eye, l_eye, 5u32, 1u32, 0u32);
+        // Starter Brood/Egg Sac (Tissue 6) on Core (Node 0: 3/4 sockets)
         body_buf[body_off + 4usize] = pack_node(0u32, 6u32,  10u32 + ((h >> 25u32) & 7u32), 4u32 + ((h >> 28u32) & 5u32), 4u32 + ((h >> 22u32) & 4u32), 0u32, 0u32);
         if(((h >> 24u32) & 1u32) != 0u32) {
-            body_buf[body_off + 5usize] = pack_node(0u32, 0u32, 46u32 + ((h >> 26u32) & 7u32), 9u32 + ((h >> 29u32) & 3u32), 4u32, 1u32, 1u32)
+            body_buf[body_off + 5usize] = pack_node(1u32, 0u32, 44u32 + ((h >> 26u32) & 7u32), 9u32 + ((h >> 29u32) & 3u32), 4u32, 1u32, 1u32)
         } else {
             body_buf[body_off + 5usize] = pack_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32)
         };

@@ -501,6 +501,24 @@ fn apply_designer_slider(st: &mut UiState, si: usize, t_in: f32) {
     };
 }
 
+// Compute physical connection degree for each active node (max 4/joint: parent = 1, unpaired child = 1, bilateral pair = 2).
+fn compute_node_degrees(body: &Vec<u32>) -> [i32; 8] {
+    let active = compute_active_nodes(body);
+    let mut deg: [i32; 8] = [0i32; 8];
+    let n = Vec::len(body);
+    for(1usize..8usize) {
+        k =>
+            if(k < n and { active[k] != 0i32 }) {
+                let nd = *Vec::index(body, k);
+                let par = (nd & 7u32) as usize;
+                let cost = if(((nd >> 22u32) & 1u32) != 0u32) { 2i32 } else { 1i32 };
+                deg[k] = deg[k] + 1i32;
+                if(par < k) { deg[par] = deg[par] + cost };
+            };
+    };
+    deg
+}
+
 fn designer_set_tissue(st: &mut UiState, new_tis_in: u32) {
     let new_tis = if((new_tis_in as usize) >= TREE_TISSUE_COUNT) { 0u32 } else { new_tis_in };
     let k = clamp_sel_node(st);
@@ -512,14 +530,37 @@ fn designer_set_tissue(st: &mut UiState, new_tis_in: u32) {
         let aq  = (nd >> 6u32) & 63u32;
         let mut lq  = (nd >> 12u32) & 31u32;
         let mut rq  = (nd >> 17u32) & 31u32;
-        let sym = (nd >> 22u32) & 1u32;
+        let mut sym = (nd >> 22u32) & 1u32;
         let jch = (nd >> 23u32) & 1u32;
+        let mut can_place = true;
         if(active[k] == 0i32 and { k > 0usize }) {
-            par = 0u32;
-            if(lq < 4u32) { lq = 10u32; };
-            if(rq < 3u32) { rq = 6u32; };
+            let deg = compute_node_degrees(&st.design_body);
+            let want_cost = if(sym != 0u32) { 2i32 } else { 1i32 };
+            let mut best_p = -1i32;
+            for(0usize..k) { p =>
+                if(best_p < 0i32 and { active[p] != 0i32 } and { deg[p] + want_cost <= 4i32 }) {
+                    best_p = p as i32
+                };
+            };
+            if(best_p < 0i32 and { sym != 0u32 }) {
+                for(0usize..k) { p =>
+                    if(best_p < 0i32 and { active[p] != 0i32 } and { deg[p] + 1i32 <= 4i32 }) {
+                        best_p = p as i32;
+                        sym = 0u32
+                    };
+                };
+            };
+            if(best_p >= 0i32) {
+                par = best_p as u32;
+                if(lq < 4u32) { lq = 10u32; };
+                if(rq < 3u32) { rq = 6u32; };
+            } else {
+                can_place = false
+            };
         };
-        *Vec::index_mut(&mut st.design_body, k) = hi | pack_body_node(par, new_tis, aq, lq, rq, sym, jch);
+        if(can_place) {
+            *Vec::index_mut(&mut st.design_body, k) = hi | pack_body_node(par, new_tis, aq, lq, rq, sym, jch);
+        };
     };
 }
 
@@ -528,19 +569,21 @@ fn designer_cycle_parent(st: &mut UiState, dir: i32) {
     if(k == 0usize or { k >= Vec::len(&st.design_body) }) { () } else {
         let active = compute_active_nodes(&st.design_body);
         if(active[k] == 0i32) { () } else {
+            let deg = compute_node_degrees(&st.design_body);
+            let nd  = *Vec::index(&st.design_body, k);
+            let hi  = nd & 4278190080u32;
+            let par = nd & 7u32;
+            let my_cost = if(((nd >> 22u32) & 1u32) != 0u32) { 2i32 } else { 1i32 };
             let mut valid: [u32; 8] = [0u32; 8];
             let mut vcnt = 0usize;
             for(0usize..k) {
                 p =>
-                    if(active[p] != 0i32) {
+                    if(active[p] != 0i32 and { (p as u32) == par or { deg[p] + my_cost <= 4i32 } }) {
                         valid[vcnt] = p as u32;
                         vcnt = vcnt + 1usize;
                     };
             };
             if(vcnt > 1usize) {
-                let nd  = *Vec::index(&st.design_body, k);
-                let hi  = nd & 4278190080u32;
-                let par = nd & 7u32;
                 let mut cur_i = 0i32;
                 let mut idx = 0usize;
                 let mut found = false;
@@ -567,13 +610,20 @@ fn designer_toggle_sym(st: &mut UiState) {
         let active = compute_active_nodes(&st.design_body);
         if(active[k] != 0i32) {
             let cur = *Vec::index(&st.design_body, k);
-            *Vec::index_mut(&mut st.design_body, k) = cur ^ (1u32 << 22u32);
+            let is_sym = ((cur >> 22u32) & 1u32) != 0u32;
+            let par = (cur & 7u32) as usize;
+            let deg = compute_node_degrees(&st.design_body);
+            // Turning Mirror ON costs +1 extra socket on parent (total 2 sockets); enforce max 4!
+            if(is_sym or { par < k and { deg[par] + 1i32 <= 4i32 } }) {
+                *Vec::index_mut(&mut st.design_body, k) = cur ^ (1u32 << 22u32);
+            };
         };
     };
 }
 
 fn designer_add_node(st: &mut UiState) {
     let active = compute_active_nodes(&st.design_body);
+    let deg = compute_node_degrees(&st.design_body);
     let sel = clamp_sel_node(st);
 
     let mut target = -1i32;
@@ -589,16 +639,42 @@ fn designer_add_node(st: &mut UiState) {
 
     if(target >= 1i32 and { (target as usize) < Vec::len(&st.design_body) }) {
         let t = target as usize;
-        let par = if(sel < t and { active[sel] != 0i32 }) { sel as u32 } else { 0u32 };
         let def_tis: [u32; 8] = [4u32, 0u32, 1u32, 3u32, 0u32, 2u32, 5u32, 0u32];
         let def_ang: [u32; 8] = [32u32, 0u32, 32u32, 40u32, 49u32, 22u32, 54u32, 12u32];
         let tis = def_tis[t];
         let aq  = def_ang[t];
-        let sym = if(t >= 3usize) { 1u32 } else { 0u32 };
+        let mut sym = if(t >= 3usize) { 1u32 } else { 0u32 };
         let jch = if(tis == 0u32) { 1u32 } else { 0u32 };
-        let hi  = (*Vec::index(&st.design_body, t)) & 4278190080u32;
-        *Vec::index_mut(&mut st.design_body, t) = hi | pack_body_node(par, tis, aq, 10u32, 6u32, sym, jch);
-        st.design_sel_node = target;
+        let want_cost = if(sym != 0u32) { 2i32 } else { 1i32 };
+        let mut best_p = -1i32;
+        if(sel < t and { active[sel] != 0i32 } and { deg[sel] + want_cost <= 4i32 }) {
+            best_p = sel as i32;
+        };
+        if(best_p < 0i32) {
+            for(0usize..t) { p =>
+                if(best_p < 0i32 and { active[p] != 0i32 } and { deg[p] + want_cost <= 4i32 }) {
+                    best_p = p as i32
+                };
+            };
+        };
+        if(best_p < 0i32 and { sym != 0u32 }) {
+            if(sel < t and { active[sel] != 0i32 } and { deg[sel] + 1i32 <= 4i32 }) {
+                best_p = sel as i32;
+                sym = 0u32;
+            } else {
+                for(0usize..t) { p =>
+                    if(best_p < 0i32 and { active[p] != 0i32 } and { deg[p] + 1i32 <= 4i32 }) {
+                        best_p = p as i32;
+                        sym = 0u32
+                    };
+                };
+            };
+        };
+        if(best_p >= 0i32) {
+            let hi = (*Vec::index(&st.design_body, t)) & 4278190080u32;
+            *Vec::index_mut(&mut st.design_body, t) = hi | pack_body_node(best_p as u32, tis, aq, 10u32, 6u32, sym, jch);
+            st.design_sel_node = target;
+        };
     };
 }
 
@@ -1119,17 +1195,25 @@ pub fn draw_designer_modal(ctx: &mut DrawCtx, st: &mut UiState, pdb: &PelagicDb)
                 if(hov) {
                     let mut tip = String::from_str("Node N");
                     String::push_str(&mut tip, String::as_str(&ks));
+                    let degs = compute_node_degrees(&st.design_body);
                     if(k == 0usize) {
                         String::push_str(&mut tip, " (Root Core · ");
                         String::push_str(&mut tip, tis_full_name(tis));
-                        String::push_str(&mut tip, ") — click to edit");
+                        String::push_str(&mut tip, ", ");
+                        let ds = fmt_i32(degs[0]);
+                        String::push_str(&mut tip, String::as_str(&ds));
+                        String::push_str(&mut tip, "/4 joints) — click to edit");
                     } else if(active[k] != 0i32) {
                         String::push_str(&mut tip, " (");
                         String::push_str(&mut tip, tis_full_name(tis));
                         String::push_str(&mut tip, ", Parent N");
                         let ps = fmt_i32((nd & 7u32) as i32);
                         String::push_str(&mut tip, String::as_str(&ps));
-                        if(((nd >> 22u32) & 1u32) != 0u32) { String::push_str(&mut tip, ", Mirrored"); };
+                        String::push_str(&mut tip, ", ");
+                        let ds = fmt_i32(degs[k]);
+                        String::push_str(&mut tip, String::as_str(&ds));
+                        String::push_str(&mut tip, "/4 joints");
+                        if(((nd >> 22u32) & 1u32) != 0u32) { String::push_str(&mut tip, ", Mirrored=2"); };
                         String::push_str(&mut tip, ") — click to edit");
                     } else {
                         String::push_str(&mut tip, " (Empty slot) — click then Add Node or pick a tissue");
@@ -1172,15 +1256,15 @@ pub fn draw_designer_modal(ctx: &mut DrawCtx, st: &mut UiState, pdb: &PelagicDb)
             ctx, l.btn_design_par_next, par_next_lbl, false,
             pt_in(l.btn_design_par_next, st.mouse_x, st.mouse_y), rgb(0.34f32, 0.88f32, 1.00f32), 10.5f32
         );
-        set_tooltip_if_hovered(st, l.btn_design_par_prev, "Attach selected node to previous active parent (0..k-1)");
-        set_tooltip_if_hovered(st, l.btn_design_par_next, "Attach selected node to next active parent (0..k-1)");
+        set_tooltip_if_hovered(st, l.btn_design_par_prev, "Attach to previous active parent with free joint socket (max 4/joint)");
+        set_tooltip_if_hovered(st, l.btn_design_par_next, "Attach to next active parent with free joint socket (max 4/joint)");
 
         let sym_lbl = if(sel == 0usize) { "Mirror: Root" } else if(sel_sym) { "Mirror: ON" } else { "Mirror: OFF" };
         draw_pill_btn_sized(
             ctx, l.btn_design_sym, sym_lbl, sel > 0usize and { active[sel] != 0i32 } and { sel_sym },
             pt_in(l.btn_design_sym, st.mouse_x, st.mouse_y), rgb(0.30f32, 0.92f32, 0.82f32), 10.5f32
         );
-        set_tooltip_if_hovered(st, l.btn_design_sym, "Toggle bilateral symmetry (paired left/right limbs)");
+        set_tooltip_if_hovered(st, l.btn_design_sym, "Toggle bilateral symmetry (paired limbs use 2 of parent's 4 joint sockets)");
 
         draw_pill_btn_sized(
             ctx, l.btn_design_add, "Add Node", false,
