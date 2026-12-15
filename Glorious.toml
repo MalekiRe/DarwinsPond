@@ -6,6 +6,8 @@ description = "High-speed GPU-resident coupled-fluid artificial life & evolution
 
 [build]
 opt = 3
+lto = "thin"
+cpu = "native"
 sm = "sm_86"
 
 [dependencies]

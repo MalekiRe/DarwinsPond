@@ -565,8 +565,8 @@ pub fn default_design_body() -> Vec<u32> {
 
 pub fn compute_ui_scale(fb_w: u32, fb_h: u32) -> (u32, u32, u32) {
     let mut sc = 1u32;
-    if(fb_w > 3200u32 or { fb_h > 1500u32 }) { sc = 2u32; };
-    if(fb_w > 7800u32 or { fb_h > 3600u32 }) { sc = 3u32; };
+    if(fb_w > 2600u32 or { fb_h > 1400u32 }) { sc = 2u32; };
+    if(fb_w > 5200u32 or { fb_h > 2400u32 }) { sc = 3u32; };
     let mut uw = fb_w / sc;
     let mut uh = fb_h / sc;
     if(uw < 320u32) { uw = 320u32; };

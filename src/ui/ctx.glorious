@@ -721,9 +721,9 @@ pub fn glass_border_default() -> Color {
 pub fn draw_glass_panel_alpha(
     ctx: &mut DrawCtx, rect: Rect, rad: f32, alpha: f32, border_col: Color
 ) {
-    // 1. Soft drop shadow
+    // 1. Soft outer drop-shadow rim (border-only -> zero hidden interior overdraw!)
     let shadow = Rect::new(rect.x - 1.5f32, rect.y + 2.0f32, rect.width + 3.0f32, rect.height + 3.0f32);
-    fill_rrect(ctx, shadow, rad + 1.5f32, rgba(0.01f32, 0.03f32, 0.06f32, 0.44f32));
+    stroke_rrect(ctx, shadow, rad + 1.5f32, 2.5f32, rgba(0.01f32, 0.03f32, 0.06f32, 0.44f32));
 
     // 2. Obsidian-glass vertical linear gradient fill
     let a_top = clamp_f32(alpha, 0.0f32, 0.98f32);
