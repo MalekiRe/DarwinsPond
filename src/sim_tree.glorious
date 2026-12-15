@@ -7,6 +7,7 @@
 
 use std::vec::{Vec};
 use std::text::{String};
+use std::num::{FastF16x2, FastF32};
 use std::intrinsics::{int_wrapping_add, int_wrapping_mul};
 
 // =========================================================================
@@ -2861,17 +2862,18 @@ pub fn unpack_packed_orgs(in_pk12: &Vec<u32>, out_org24: &mut Vec<f32>, total_or
             let p_off = i * 12usize;
             let o_off = i * 24usize;
             for(0usize..9usize) { w =>
-                let word = in_pk12[p_off + w];
-                out_org24[o_off + w * 2usize]          = f16_to_f32((word & 65535u32) as u16);
-                out_org24[o_off + w * 2usize + 1usize] = f16_to_f32((word >> 16u32) as u16)
+                let pair = FastF16x2::from_bits(in_pk12[p_off + w]);
+                out_org24[o_off + w * 2usize]          = pair.lo();
+                out_org24[o_off + w * 2usize + 1usize] = pair.hi()
             };
             let w9  = in_pk12[p_off + 9usize];
             let w10 = in_pk12[p_off + 10usize];
             let w11 = in_pk12[p_off + 11usize];
             // w9 bits 24..31 hold GPU chunk_sz_q + is_healing_bit; mask each RGB byte cleanly with & 255u32
-            out_org24[o_off + 18usize] = ((w9 & 255u32) as f32) / 255.0f32;
-            out_org24[o_off + 19usize] = (((w9 >> 8u32) & 255u32) as f32) / 255.0f32;
-            out_org24[o_off + 20usize] = (((w9 >> 16u32) & 255u32) as f32) / 255.0f32;
+            let inv255 = FastF32::new(0.0039215686f32);
+            out_org24[o_off + 18usize] = (FastF32::new((w9 & 255u32) as f32) * inv255).get();
+            out_org24[o_off + 19usize] = (FastF32::new(((w9 >> 8u32) & 255u32) as f32) * inv255).get();
+            out_org24[o_off + 20usize] = (FastF32::new(((w9 >> 16u32) & 255u32) as f32) * inv255).get();
             out_org24[o_off + 21usize] = (w10 & 65535u32) as f32;
             out_org24[o_off + 22usize] = f32::from_bits(w11);
             out_org24[o_off + 23usize] = (w10 >> 16u32) as f32
@@ -2891,9 +2893,10 @@ pub fn pack_orgs_f32_to_u32(in_org24: &Vec<f32>, out_pk12: &mut Vec<u32>, total_
             let o_off = i * 24usize;
             let p_off = i * 12usize;
             for(0usize..9usize) { w =>
-                let lo = f32_to_f16(in_org24[o_off + w * 2usize]) as u32;
-                let hi = f32_to_f16(in_org24[o_off + w * 2usize + 1usize]) as u32;
-                out_pk12[p_off + w] = lo | (hi << 16u32)
+                out_pk12[p_off + w] = FastF16x2::new(
+                    in_org24[o_off + w * 2usize],
+                    in_org24[o_off + w * 2usize + 1usize]
+                ).to_bits()
             };
             let r8 = (clampf(in_org24[o_off + 18usize], 0.0f32, 1.0f32) * 255.0f32 + 0.5f32) as u32;
             let g8 = (clampf(in_org24[o_off + 19usize], 0.0f32, 1.0f32) * 255.0f32 + 0.5f32) as u32;

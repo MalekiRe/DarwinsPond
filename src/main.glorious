@@ -29,6 +29,7 @@ use std::gpu::{
     gpu_ld_shared_u32, gpu_st_shared_u32, gpu_ld_shared_f32, gpu_ld_global_u32, gpu_clz_u32
 };
 use std::cuda::DeviceBuf;
+use std::num::{FastF16, FastF16x2, FastF32};
 use std::intrinsics::{
     ptr_const, ptr_address,
     int_wrapping_add, int_wrapping_mul, int_and, int_shr, f32_bits
@@ -106,6 +107,22 @@ fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 #[inline(always)]
+fn f32f(x: f32) -> FastF32 { FastF32::new(x) }
+
+#[inline(always)]
+fn f16f(x: f32) -> FastF16 { FastF16::new(x) }
+
+// Zero-SFU C1-smooth periodic wave in [-1, 1] (replaces expensive sin/cos SFU stalls in 16M-pixel caustics!)
+#[inline(always)]
+fn fast_wave(x: FastF32) -> FastF32 {
+    let shifted = x.fma(f32f(0.15915494f32), f32f(64.0f32));
+    let fl = gpu_f32_from_u32(gpu_f32_to_u32(shifted.get()));
+    let frac = shifted - f32f(fl);
+    let tri = (frac - f32f(0.5f32)).abs() * f32f(4.0f32) - f32f(1.0f32);
+    tri * (f32f(2.0f32) - tri.abs())
+}
+
+#[inline(always)]
 fn wrap_f32(mut v: f32, span: f32) -> f32 {
     if(v < 0.0f32) { v = gpu_f32_add(v, span) };
     if(v >= span) { v = gpu_f32_sub(v, span) };
@@ -144,26 +161,26 @@ fn sample_bilerp_smem(field: SmemSlice<f32>, fx: f32, fy: f32) -> f32 {
     let cy = clamp_f32(fy, 0.0f32, 30.999f32);
     let ix = gpu_f32_to_u32(cx);
     let iy = gpu_f32_to_u32(cy);
-    let tx = gpu_f32_sub(cx, gpu_f32_from_u32(ix));
-    let ty = gpu_f32_sub(cy, gpu_f32_from_u32(iy));
+    let tx = f32f(cx) - f32f(gpu_f32_from_u32(ix));
+    let ty = f32f(cy) - f32f(gpu_f32_from_u32(iy));
     let ix1 = if(ix < 31u32) { ix + 1u32 } else { 31u32 };
     let iy1 = if(iy < 31u32) { iy + 1u32 } else { 31u32 };
     let base = field.base_off();
     // SAFETY: ix, ix1, iy, iy1 in [0..31] -> cell_idx < 1024 inside 4096-byte SMEM slice!
     let (v00, v10, v01, v11) = unsafe {
         (
-            gpu_ld_shared_f32(base + (cell_idx(ix, iy) << 2u32)),
-            gpu_ld_shared_f32(base + (cell_idx(ix1, iy) << 2u32)),
-            gpu_ld_shared_f32(base + (cell_idx(ix, iy1) << 2u32)),
-            gpu_ld_shared_f32(base + (cell_idx(ix1, iy1) << 2u32))
+            f32f(gpu_ld_shared_f32(base + (cell_idx(ix, iy) << 2u32))),
+            f32f(gpu_ld_shared_f32(base + (cell_idx(ix1, iy) << 2u32))),
+            f32f(gpu_ld_shared_f32(base + (cell_idx(ix, iy1) << 2u32))),
+            f32f(gpu_ld_shared_f32(base + (cell_idx(ix1, iy1) << 2u32)))
         )
     };
-    let a = gpu_f32_fma(tx, gpu_f32_sub(v10, v00), v00);
-    let b = gpu_f32_fma(tx, gpu_f32_sub(v11, v01), v01);
-    gpu_f32_fma(ty, gpu_f32_sub(b, a), a)
+    let a = v00.lerp(v10, tx);
+    let b = v01.lerp(v11, tx);
+    a.lerp(b, ty).get()
 }
 
-// Seamless toroidal smoothstep-bilinear sampling for packed f16x2 ocean fields (2 channels per 4-byte load!)
+// Seamless toroidal smoothstep-bilinear sampling in native 2-lane `FastF16x2` hardware SIMD!
 // chan_off: 0 = (u, v), GRID_CELLS = (algae, detritus/blood). Returns packed f16x2 u32 (single-register PTX ABI!).
 #[inline(never)]
 fn sample_ocean_pair(fluid_u: GpuSlice<u32>, chan_off: u32, wx_in: f32, wy_in: f32, bcols: u32, brows: u32) -> u32 {
@@ -173,10 +190,10 @@ fn sample_ocean_pair(fluid_u: GpuSlice<u32>, chan_off: u32, wx_in: f32, wy_in: f
     let wy = wrap_f32(wy_in, gpu_f32_from_u32(wh_u));
     let ix0 = gpu_f32_to_u32(wx);
     let iy0 = gpu_f32_to_u32(wy);
-    let fx = gpu_f32_sub(wx, gpu_f32_from_u32(ix0));
-    let fy = gpu_f32_sub(wy, gpu_f32_from_u32(iy0));
-    let tx = gpu_f32_mul(gpu_f32_mul(fx, fx), gpu_f32_sub(3.0f32, gpu_f32_mul(fx, 2.0f32)));
-    let ty = gpu_f32_mul(gpu_f32_mul(fy, fy), gpu_f32_sub(3.0f32, gpu_f32_mul(fy, 2.0f32)));
+    let fx = f32f(wx) - f32f(gpu_f32_from_u32(ix0));
+    let fy = f32f(wy) - f32f(gpu_f32_from_u32(iy0));
+    let tx = (fx * fx) * (f32f(3.0f32) - fx * f32f(2.0f32));
+    let ty = (fy * fy) * (f32f(3.0f32) - fy * f32f(2.0f32));
     let ix1 = if(ix0 + 1u32 < ww_u) { ix0 + 1u32 } else { 0u32 };
     let iy1 = if(iy0 + 1u32 < wh_u) { iy0 + 1u32 } else { 0u32 };
 
@@ -190,19 +207,15 @@ fn sample_ocean_pair(fluid_u: GpuSlice<u32>, chan_off: u32, wx_in: f32, wy_in: f
     let b01 = (ty1 * bcols + tx0) * FLUID_STRIDE + chan_off + ((ly1 << 5u32) | lx0);
     let b11 = (ty1 * bcols + tx1) * FLUID_STRIDE + chan_off + ((ly1 << 5u32) | lx1);
 
-    let p00 = fluid_u.get(b00);
-    let p10 = fluid_u.get(b10);
-    let p01 = fluid_u.get(b01);
-    let p11 = fluid_u.get(b11);
-    let lo00 = gpu_unpack_f16x2_lo(p00); let hi00 = gpu_unpack_f16x2_hi(p00);
-    let lo10 = gpu_unpack_f16x2_lo(p10); let hi10 = gpu_unpack_f16x2_hi(p10);
-    let lo01 = gpu_unpack_f16x2_lo(p01); let hi01 = gpu_unpack_f16x2_hi(p01);
-    let lo11 = gpu_unpack_f16x2_lo(p11); let hi11 = gpu_unpack_f16x2_hi(p11);
-    let a_lo = gpu_f32_fma(tx, gpu_f32_sub(lo10, lo00), lo00);
-    let b_lo = gpu_f32_fma(tx, gpu_f32_sub(lo11, lo01), lo01);
-    let a_hi = gpu_f32_fma(tx, gpu_f32_sub(hi10, hi00), hi00);
-    let b_hi = gpu_f32_fma(tx, gpu_f32_sub(hi11, hi01), hi01);
-    gpu_pack_f16x2(gpu_f32_fma(ty, gpu_f32_sub(b_lo, a_lo), a_lo), gpu_f32_fma(ty, gpu_f32_sub(b_hi, a_hi), a_hi))
+    let p00 = FastF16x2::from_bits(fluid_u.get(b00));
+    let p10 = FastF16x2::from_bits(fluid_u.get(b10));
+    let p01 = FastF16x2::from_bits(fluid_u.get(b01));
+    let p11 = FastF16x2::from_bits(fluid_u.get(b11));
+    let vtx = FastF16x2::splat(tx.get());
+    let vty = FastF16x2::splat(ty.get());
+    let a = p00.lerp(p10, vtx);
+    let b = p01.lerp(p11, vtx);
+    a.lerp(b, vty).to_bits()
 }
 
 // Seamless toroidal smoothstep-bilinear sampling of 3-channel env field (`ENV_STRIDE = 3072`)!
@@ -397,9 +410,9 @@ fn eval_quad_neuron(
     acc = gpu_dp4a_s32(w5, pi1, acc);
     acc = gpu_dp4a_s32(w6, pi2, acc);
     acc = gpu_dp4a_s32(w7, pi3, acc);
-    let s = gpu_f32_mul(gpu_f32_from_i32(acc), 0.000244140625f32);
-    let act = gpu_f32_tanh(s);
-    gpu_f32_fma(0.28f32, gpu_f32_sub(act, old_val), old_val)
+    let s = (f32f(gpu_f32_from_i32(acc)) * f32f(0.000244140625f32)).get();
+    let act = f16f(gpu_f32_tanh(s));
+    f16f(old_val).lerp(act, f16f(0.28f32)).to_f32()
 }
 
 // Procedural C-infinity periodic Archipelago / Atoll / Open Ocean elevation field!
@@ -561,33 +574,37 @@ fn step_swimmer_kinematics(
     let agil = if((sim_flags & SIM_FLAG_BIOMES) != 0u32) {
         gpu_unpack_f16x2_hi(biome_tax_agil(gpu_f32_add(tile_y0, oy0), gpu_f32_from_u32(brows * GRID_H), sim_flags))
     } else { 1.0f32 };
-    let flex = gpu_f32_sub(1.0f32, gpu_f32_mul(armor, 0.55f32));
-    let mass_inv = gpu_f32_div(1.0f32, gpu_f32_mul(gpu_f32_add(0.45f32, body_scale), gpu_f32_fma(armor, 0.85f32, 1.0f32)));
+    let flex = f32f(1.0f32) - f32f(armor) * f32f(0.55f32);
+    let mass_inv = f32f(1.0f32) / ((f32f(0.45f32) + f32f(body_scale)) * f32f(armor).fma(f32f(0.85f32), f32f(1.0f32)));
 
     // Unified dt=0.08 kinematics step (equivalent to two 0.04 sub-steps -> 2x faster kinematics!)
-    let nj0 = gpu_f32_fma(0.52f32, gpu_f32_sub(gpu_f32_mul(a0, gpu_f32_mul(0.82f32, flex)), prev_j0), prev_j0);
-    let nj1 = gpu_f32_fma(0.60f32, gpu_f32_sub(prev_j0, prev_j1), prev_j1);
+    let nj0 = f32f(prev_j0).lerp(f32f(a0) * f32f(0.82f32) * flex, f32f(0.52f32)).get();
+    let nj1 = f32f(prev_j1).lerp(f32f(prev_j0), f32f(0.60f32)).get();
 
-    let stroke = gpu_f32_add(gpu_f32_abs(gpu_f32_sub(nj0, prev_j0)), gpu_f32_mul(gpu_f32_abs(gpu_f32_sub(nj1, prev_j1)), 1.5f32));
-    let thrust = gpu_f32_mul(gpu_f32_mul(gpu_f32_fma(gpu_f32_abs(a2), gpu_f32_mul(fin_size, 0.48f32), gpu_f32_mul(stroke, 4.1f32)), gpu_f32_mul(gpu_f32_add(0.6f32, body_scale), mass_inv)), agil);
+    let stroke = (f32f(nj0) - f32f(prev_j0)).abs() + (f32f(nj1) - f32f(prev_j1)).abs() * f32f(1.5f32);
+    let thrust = (f32f(a2).abs().fma(f32f(fin_size) * f32f(0.48f32), stroke * f32f(4.1f32))
+        * (f32f(0.6f32) + f32f(body_scale)) * mass_inv * f32f(agil)).get();
 
-    let rel_u = gpu_f32_sub(vx0, fl_u);
-    let rel_v = gpu_f32_sub(vy0, fl_v);
-    let v_fwd = gpu_f32_fma(rel_u, ch, gpu_f32_mul(rel_v, sh));
-    let v_lat = gpu_f32_sub(gpu_f32_mul(rel_v, ch), gpu_f32_mul(rel_u, sh));
+    let rel_u = f32f(vx0) - f32f(fl_u);
+    let rel_v = f32f(vy0) - f32f(fl_v);
+    let ch_f = f32f(ch);
+    let sh_f = f32f(sh);
+    let v_fwd = rel_u.fma(ch_f, rel_v * sh_f);
+    let v_lat = rel_v * ch_f - rel_u * sh_f;
     // Hydrodynamic open-jaw drag + full-belly inertia/drag (post-meal food coma for giant gulpers!)
-    let jaw_drag = gpu_f32_mul(jaw_open, gpu_f32_mul(jaw, gpu_f32_mul(jaw, 0.28f32)));
-    let drag_c = gpu_f32_mul(
-        gpu_f32_add(gpu_f32_fma(jaw, 0.04f32, 0.085f32), jaw_drag),
-        gpu_f32_fma(gut_full_frac, 0.16f32, 1.0f32)
-    );
-    let ax = gpu_f32_sub(gpu_f32_mul(gpu_f32_fma(v_fwd, gpu_f32_sub(0.0f32, drag_c), thrust), ch), gpu_f32_mul(gpu_f32_mul(v_lat, -0.82f32), sh));
-    let ay = gpu_f32_add(gpu_f32_mul(gpu_f32_fma(v_fwd, gpu_f32_sub(0.0f32, drag_c), thrust), sh), gpu_f32_mul(gpu_f32_mul(v_lat, -0.82f32), ch));
+    let jaw_f = f32f(jaw);
+    let jaw_drag = f32f(jaw_open) * jaw_f * jaw_f * f32f(0.28f32);
+    let drag_c = (jaw_f.fma(f32f(0.04f32), f32f(0.085f32)) + jaw_drag) * f32f(gut_full_frac).fma(f32f(0.16f32), f32f(1.0f32));
+    let f_fwd = v_fwd.fma(-drag_c, f32f(thrust));
+    let f_lat = v_lat * f32f(-0.82f32);
+    let ax = (f_fwd * ch_f - f_lat * sh_f).get();
+    let ay = (f_fwd * sh_f + f_lat * ch_f).get();
 
-    let mut nvx = clamp_f32(gpu_f32_fma(ax, dt, vx0), -4.5f32, 4.5f32);
-    let mut nvy = clamp_f32(gpu_f32_fma(ay, dt, vy0), -4.5f32, 4.5f32);
-    let mut nox = clamp_f32(gpu_f32_fma(nvx, dt, ox0), 0.05f32, 31.95f32);
-    let mut noy = clamp_f32(gpu_f32_fma(nvy, dt, oy0), 0.05f32, 31.95f32);
+    let dt_f = f32f(dt);
+    let mut nvx = clamp_f32(f32f(ax).fma(dt_f, f32f(vx0)).get(), -4.5f32, 4.5f32);
+    let mut nvy = clamp_f32(f32f(ay).fma(dt_f, f32f(vy0)).get(), -4.5f32, 4.5f32);
+    let mut nox = clamp_f32(f32f(nvx).fma(dt_f, f32f(ox0)).get(), 0.05f32, 31.95f32);
+    let mut noy = clamp_f32(f32f(nvy).fma(dt_f, f32f(oy0)).get(), 0.05f32, 31.95f32);
 
     // Fast-path L1 nearest-cell terrain check (skips 4-tap bilinear in open ocean >85% of time!)
     let tci = cell_idx(gpu_f32_to_u32(nox), gpu_f32_to_u32(noy));
@@ -597,25 +614,26 @@ fn step_swimmer_kinematics(
         let wy = gpu_f32_add(tile_y0, noy);
         let elev = sample_terrain_field(terrain_ro, wx, wy, bcols, brows);
         if(elev > -0.025f32) {
-            let gx = gpu_f32_sub(sample_terrain_field(terrain_ro, gpu_f32_add(wx, 0.35f32), wy, bcols, brows), sample_terrain_field(terrain_ro, gpu_f32_sub(wx, 0.35f32), wy, bcols, brows));
-            let gy = gpu_f32_sub(sample_terrain_field(terrain_ro, wx, gpu_f32_add(wy, 0.35f32), bcols, brows), sample_terrain_field(terrain_ro, wx, gpu_f32_sub(wy, 0.35f32), bcols, brows));
-            let inv_g = gpu_f32_div(-1.0f32, gpu_f32_sqrt(gpu_f32_add(gpu_f32_fma(gx, gx, gpu_f32_mul(gy, gy)), 0.0001f32)));
-            let cnx = gpu_f32_mul(gx, inv_g);
-            let cny = gpu_f32_mul(gy, inv_g);
-            let push = gpu_f32_fma(gpu_f32_max(0.0f32, elev), 1.4f32, 0.32f32);
-            nox = clamp_f32(gpu_f32_fma(cnx, push, nox), 0.05f32, 31.95f32);
-            noy = clamp_f32(gpu_f32_fma(cny, push, noy), 0.05f32, 31.95f32);
-            let vn = gpu_f32_fma(nvx, cnx, gpu_f32_mul(nvy, cny));
-            if(vn < 0.0f32) {
-                nvx = gpu_f32_sub(nvx, gpu_f32_mul(cnx, gpu_f32_mul(vn, 1.45f32)));
-                nvy = gpu_f32_sub(nvy, gpu_f32_mul(cny, gpu_f32_mul(vn, 1.45f32)))
+            let gx = f32f(sample_terrain_field(terrain_ro, gpu_f32_add(wx, 0.35f32), wy, bcols, brows)) - f32f(sample_terrain_field(terrain_ro, gpu_f32_sub(wx, 0.35f32), wy, bcols, brows));
+            let gy = f32f(sample_terrain_field(terrain_ro, wx, gpu_f32_add(wy, 0.35f32), bcols, brows)) - f32f(sample_terrain_field(terrain_ro, wx, gpu_f32_sub(wy, 0.35f32), bcols, brows));
+            let inv_g = f32f(-1.0f32) / (gx.fma(gx, gy * gy) + f32f(0.0001f32)).sqrt();
+            let cnx = gx * inv_g;
+            let cny = gy * inv_g;
+            let push = f32f(gpu_f32_max(0.0f32, elev)).fma(f32f(1.4f32), f32f(0.32f32));
+            nox = clamp_f32(cnx.fma(push, f32f(nox)).get(), 0.05f32, 31.95f32);
+            noy = clamp_f32(cny.fma(push, f32f(noy)).get(), 0.05f32, 31.95f32);
+            let vn = f32f(nvx).fma(cnx, f32f(nvy) * cny);
+            if(vn.get() < 0.0f32) {
+                let bnc = vn * f32f(1.45f32);
+                nvx = (f32f(nvx) - cnx * bnc).get();
+                nvy = (f32f(nvy) - cny * bnc).get()
             };
         };
     };
 
-    let turn_pow = gpu_f32_mul(gpu_f32_mul(gpu_f32_add(1.8f32, gpu_f32_mul(fin_size, 1.1f32)), flex), agil);
-    let navel = gpu_f32_mul(gpu_f32_fma(a1, turn_pow, gpu_f32_mul(nj0, 0.5f32)), 0.80f32);
-    let nhdg = gpu_f32_fma(navel, dt, hdg0);
+    let turn_pow = (f32f(1.8f32) + f32f(fin_size) * f32f(1.1f32)) * flex * f32f(agil);
+    let navel = (f32f(a1).fma(turn_pow, f32f(nj0) * f32f(0.5f32)) * f32f(0.80f32)).get();
+    let nhdg = f32f(navel).fma(dt_f, f32f(hdg0)).get();
 
     vt_buf.store(kb, nox); vt_buf.store(kb + 1u32, noy);
     vt_buf.store(kb + 2u32, nvx); vt_buf.store(kb + 3u32, nvy);
@@ -1479,10 +1497,13 @@ fn fluid_pass_advect(
                 )
             } else { (0.0f32, 0.0f32, 0.0f32) };
             let damp = if(elev > -0.10f32) { damp_shoal } else { damp_deep };
-            let fu_tot = gpu_f32_mul(gpu_f32_fma(bfu, cur_m, plume_u), k_vel);
-            let fv_tot = gpu_f32_mul(gpu_f32_fma(bfv, cur_m, plume_v), k_vel);
-            ut_buf.store(c, clamp_f32(gpu_f32_fma(damp, su, fu_tot), -5.0f32, 5.0f32));
-            vt_buf.store(c, clamp_f32(gpu_f32_fma(damp, sv, fv_tot), -5.0f32, 5.0f32));
+            let cur_m_f = f32f(cur_m);
+            let k_vel_f = f32f(k_vel);
+            let fu_tot = (f32f(bfu).fma(cur_m_f, f32f(plume_u)) * k_vel_f).get();
+            let fv_tot = (f32f(bfv).fma(cur_m_f, f32f(plume_v)) * k_vel_f).get();
+            let uv_adv = FastF16x2::new(su, sv).fma(FastF16x2::splat(damp), FastF16x2::new(fu_tot, fv_tot));
+            ut_buf.store(c, clamp_f32(uv_adv.lo(), -5.0f32, 5.0f32));
+            vt_buf.store(c, clamp_f32(uv_adv.hi(), -5.0f32, 5.0f32));
             let (na, nb) = if(nutrients_on) {
                 // Closed-Loop Nutrient Depletion & Corpse/Vent-to-Bloom Upwelling (SIM_FLAG_NUTRIENTS):
                 // 1. Hydrothermal Vent Mineral Upwelling enriches bld_buf (capped cleanly at 1.2 so vents don't over-saturate)
@@ -1565,19 +1586,25 @@ fn fluid_pass_vort_p1(
         let pu = if(cy < 31u32) { p_buf.load(((cy + 1u32) << 5u32) | cx) } else { gpu_f32_from_bits(fluid_ro.get(nb_d + p_ch + cx)) };
         let pd = if(cy > 0u32)  { p_buf.load(((cy - 1u32) << 5u32) | cx) } else { gpu_f32_from_bits(fluid_ro.get(nb_u + p_ch + ((31u32 << 5u32) | cx))) };
 
-        let ab_pk = occ_buf.load(c);
-        alg_buf.store(c, gpu_unpack_f16x2_lo(ab_pk));
-        bld_buf.store(c, gpu_unpack_f16x2_hi(ab_pk));
+        let ab_pk = FastF16x2::from_bits(occ_buf.load(c));
+        alg_buf.store(c, ab_pk.lo());
+        bld_buf.store(c, ab_pk.hi());
 
-        let curl = clamp_f32(gpu_f32_mul(0.5f32, gpu_f32_sub(gpu_f32_sub(vr, vl), gpu_f32_sub(uu, ud))), -2.5f32, 2.5f32);
-        let nu_v = clamp_f32(gpu_f32_fma(curl, gpu_f32_mul(gpu_f32_sub(uu, ud), 0.040f32), ut_buf.load(c)), -5.0f32, 5.0f32);
-        let nv_v = clamp_f32(gpu_f32_fma(curl, gpu_f32_mul(gpu_f32_sub(vl, vr), 0.040f32), vt_buf.load(c)), -5.0f32, 5.0f32);
-        occ_buf.store(c, gpu_pack_f16x2(nu_v, nv_v));
+        let vr_f = f32f(vr); let vl_f = f32f(vl);
+        let uu_f = f32f(uu); let ud_f = f32f(ud);
+        let ur_f = f32f(ur); let ul_f = f32f(ul);
+        let vu_f = f32f(vu); let vd_f = f32f(vd);
+        let curl = (((vr_f - vl_f) - (uu_f - ud_f)) * f32f(0.5f32)).clamp(f32f(-2.5f32), f32f(2.5f32));
+        let k_c = curl * f32f(0.040f32);
+        let uv_old = FastF16x2::new(ut_buf.load(c), vt_buf.load(c));
+        let uv_dv = FastF16x2::new((uu_f - ud_f).get(), (vl_f - vr_f).get());
+        let uv_new = uv_dv.fma(FastF16x2::splat(k_c.get()), uv_old);
+        occ_buf.store(c, uv_new.to_bits());
 
-        let div = gpu_f32_mul(0.5f32, gpu_f32_add(gpu_f32_sub(ur, ul), gpu_f32_sub(vu, vd)));
-        let psum = gpu_f32_add(gpu_f32_add(pr, pl), gpu_f32_add(pu, pd));
-        u_buf.store(c, div);
-        v_buf.store(c, gpu_f32_mul(0.25f32, gpu_f32_sub(psum, div)))
+        let div = ((ur_f - ul_f) + (vu_f - vd_f)) * f32f(0.5f32);
+        let psum = (f32f(pr) + f32f(pl)) + (f32f(pu) + f32f(pd));
+        u_buf.store(c, div.get());
+        v_buf.store(c, ((psum - div) * f32f(0.25f32)).get())
     }
 }
 
@@ -1600,11 +1627,11 @@ fn fluid_pass_p2(
         let pl = if(cx > 0u32)  { v_buf.load((cy << 5u32) | (cx - 1u32)) } else { gpu_f32_from_bits(fluid_ro.get(nb_l + p_ch + ((cy << 5u32) | 31u32))) };
         let pu = if(cy < 31u32) { v_buf.load(((cy + 1u32) << 5u32) | cx) } else { gpu_f32_from_bits(fluid_ro.get(nb_d + p_ch + cx)) };
         let pd = if(cy > 0u32)  { v_buf.load(((cy - 1u32) << 5u32) | cx) } else { gpu_f32_from_bits(fluid_ro.get(nb_u + p_ch + ((31u32 << 5u32) | cx))) };
-        let psum = gpu_f32_add(gpu_f32_add(pr, pl), gpu_f32_add(pu, pd));
-        p_buf.store(c, gpu_f32_mul(0.25f32, gpu_f32_sub(psum, u_buf.load(c))));
-        let uv_pk = occ_buf.load(c);
-        ut_buf.store(c, gpu_unpack_f16x2_lo(uv_pk));
-        vt_buf.store(c, gpu_unpack_f16x2_hi(uv_pk))
+        let psum = (f32f(pr) + f32f(pl)) + (f32f(pu) + f32f(pd));
+        p_buf.store(c, ((psum - f32f(u_buf.load(c))) * f32f(0.25f32)).get());
+        let uv_pk = FastF16x2::from_bits(occ_buf.load(c));
+        ut_buf.store(c, clamp_f32(uv_pk.lo(), -5.0f32, 5.0f32));
+        vt_buf.store(c, clamp_f32(uv_pk.hi(), -5.0f32, 5.0f32))
     }
 }
 
@@ -1634,10 +1661,10 @@ fn fluid_pass_project(
             let pl = if(cx > 0u32)  { p_buf.load((cy << 5u32) | (cx - 1u32)) } else { gpu_f32_from_bits(fluid_ro.get(nb_l + p_ch + ((cy << 5u32) | 31u32))) };
             let pu = if(cy < 31u32) { p_buf.load(((cy + 1u32) << 5u32) | cx) } else { gpu_f32_from_bits(fluid_ro.get(nb_d + p_ch + cx)) };
             let pd = if(cy > 0u32)  { p_buf.load(((cy - 1u32) << 5u32) | cx) } else { gpu_f32_from_bits(fluid_ro.get(nb_u + p_ch + ((31u32 << 5u32) | cx))) };
-            let nu = gpu_f32_sub(ut_buf.load(c), gpu_f32_mul(0.5f32, gpu_f32_sub(pr, pl)));
-            let nv = gpu_f32_sub(vt_buf.load(c), gpu_f32_mul(0.5f32, gpu_f32_sub(pu, pd)));
-            u_buf.store(c, clamp_f32(nu, -5.0f32, 5.0f32));
-            v_buf.store(c, clamp_f32(nv, -5.0f32, 5.0f32));
+            let nu = f32f(ut_buf.load(c)) - (f32f(pr) - f32f(pl)) * f32f(0.5f32);
+            let nv = f32f(vt_buf.load(c)) - (f32f(pu) - f32f(pd)) * f32f(0.5f32);
+            u_buf.store(c, clamp_f32(nu.get(), -5.0f32, 5.0f32));
+            v_buf.store(c, clamp_f32(nv.get(), -5.0f32, 5.0f32));
             occ_buf.store(c, 0u32)
         }
     }
@@ -2519,7 +2546,6 @@ fn compute_dual_jaw_bite(jaw: f32, prev_jaw: f32, jaw_open: f32, pred_scale: f32
 #[gpu_kernel]
 #[smem(32768)]
 #[launch_bounds(256, 2)]
-#[fast_math]
 pub fn pelagic_sim_burst(
     fluid_in_ptr: u64,
     fluid_out_ptr: u64,
@@ -3487,7 +3513,6 @@ fn spawn_custom_blueprint(
 // =========================================================================
 #[gpu_kernel]
 #[launch_bounds(256, 2)]
-#[fast_math]
 pub fn pelagic_bake_terrain(
     env_ptr: u64,
     terrain_ptr: u64,
@@ -3519,7 +3544,6 @@ pub fn pelagic_bake_terrain(
 
 #[gpu_kernel]
 #[launch_bounds(256, 2)]
-#[fast_math]
 pub fn pelagic_apply_tool(
     fluid_ptr: u64,
     env_ptr: u64,
@@ -3784,22 +3808,30 @@ pub fn pelagic_apply_tool(
 // =========================================================================
 #[inline(never)]
 fn sd_capsule(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
-    let pax = gpu_f32_sub(px, ax);
-    let pay = gpu_f32_sub(py, ay);
-    let bax = gpu_f32_sub(bx, ax);
-    let bay = gpu_f32_sub(by, ay);
-    let den = gpu_f32_add(gpu_f32_fma(bax, bax, gpu_f32_mul(bay, bay)), 0.0001f32);
-    let h = clamp_f32(gpu_f32_div(gpu_f32_fma(pax, bax, gpu_f32_mul(pay, bay)), den), 0.0f32, 1.0f32);
-    let dx = gpu_f32_sub(pax, gpu_f32_mul(bax, h));
-    let dy = gpu_f32_sub(pay, gpu_f32_mul(bay, h));
-    gpu_f32_sub(gpu_f32_sqrt(gpu_f32_fma(dx, dx, gpu_f32_mul(dy, dy))), r)
+    let pax = f32f(px) - f32f(ax);
+    let pay = f32f(py) - f32f(ay);
+    let bax = f32f(bx) - f32f(ax);
+    let bay = f32f(by) - f32f(ay);
+    let den = bax.fma(bax, bay * bay) + f32f(0.0001f32);
+    let h = (pax.fma(bax, pay * bay) / den).clamp(FastF32::zero(), FastF32::one());
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx.fma(dx, dy * dy).sqrt() - f32f(r)).get()
 }
 
 #[inline(always)]
 fn smin_poly(a: f32, b: f32, k: f32) -> f32 {
-    let h = gpu_f32_max(gpu_f32_sub(k, gpu_f32_abs(gpu_f32_sub(a, b))), 0.0f32);
-    let t = gpu_f32_div(h, k);
-    gpu_f32_sub(gpu_f32_min(a, b), gpu_f32_mul(gpu_f32_mul(t, t), gpu_f32_mul(k, 0.25f32)))
+    let fa = f32f(a);
+    let fb = f32f(b);
+    let fk = f32f(k);
+    let h = (fk - (fa - fb).abs()).max(FastF32::zero());
+    let t = h / fk;
+    (fa.min(fb) - (t * t) * (fk * f32f(0.25f32))).get()
+}
+
+#[inline(always)]
+fn pack_rgb10_h(r: FastF16, g: FastF16, b: FastF16) -> u32 {
+    pack_rgb10(r.to_f32(), g.to_f32(), b.to_f32())
 }
 
 #[inline(always)]
@@ -3847,76 +3879,140 @@ fn shade_ocean_pixel(
 ) -> u32 {
     let bcols = cfg_cols(world_cfg);
     let brows = cfg_rows(world_cfg);
-    let elev  = sample_terrain_field(terrain_ro, wx, wy, bcols, brows);
+    // Compute the 2x2 toroidal smoothstep stencil ONCE and reuse it across terrain,
+    // fluid velocity + analytical curl (0 extra loads!), algae/blood, vents, and pheromones!
+    let ww_u = bcols * GRID_W;
+    let wh_u = brows * GRID_H;
+    let wxc = wrap_f32(wx, gpu_f32_from_u32(ww_u));
+    let wyc = wrap_f32(wy, gpu_f32_from_u32(wh_u));
+    let ix0 = gpu_f32_to_u32(wxc);
+    let iy0 = gpu_f32_to_u32(wyc);
+    let fx = f32f(wxc) - f32f(gpu_f32_from_u32(ix0));
+    let fy = f32f(wyc) - f32f(gpu_f32_from_u32(iy0));
+    let tx_f = (fx * fx) * (f32f(3.0f32) - fx * f32f(2.0f32));
+    let ty_f = (fy * fy) * (f32f(3.0f32) - fy * f32f(2.0f32));
+    let tx = tx_f.get();
+    let ty = ty_f.get();
+    let ix1 = if(ix0 + 1u32 < ww_u) { ix0 + 1u32 } else { 0u32 };
+    let iy1 = if(iy0 + 1u32 < wh_u) { iy0 + 1u32 } else { 0u32 };
+
+    let tx0 = ix0 >> 5u32; let lx0 = ix0 & 31u32;
+    let tx1 = ix1 >> 5u32; let lx1 = ix1 & 31u32;
+    let ty0 = iy0 >> 5u32; let ly0 = iy0 & 31u32;
+    let ty1 = iy1 >> 5u32; let ly1 = iy1 & 31u32;
+    let bi00 = ty0 * bcols + tx0;
+    let bi10 = ty0 * bcols + tx1;
+    let bi01 = ty1 * bcols + tx0;
+    let bi11 = ty1 * bcols + tx1;
+    let c00 = (ly0 << 5u32) | lx0;
+    let c10 = (ly0 << 5u32) | lx1;
+    let c01 = (ly1 << 5u32) | lx0;
+    let c11 = (ly1 << 5u32) | lx1;
+
+    let t00 = f32f(terrain_ro.get(bi00 * GRID_CELLS + c00));
+    let t10 = f32f(terrain_ro.get(bi10 * GRID_CELLS + c10));
+    let t01 = f32f(terrain_ro.get(bi01 * GRID_CELLS + c01));
+    let t11 = f32f(terrain_ro.get(bi11 * GRID_CELLS + c11));
+    let ta  = t00.lerp(t10, tx_f);
+    let tb  = t01.lerp(t11, tx_f);
+    let elev = ta.lerp(tb, ty_f).get();
 
     if(elev > 0.0f32) {
         // Solid Volcanic Island / Atoll / Player-Sculpted Landmass with 3D directional lighting!
         if(overlay_mode >= 2u32) {
-            // Sleek dark slate island silhouette with crisp coastal rim in scientific overlays
-            let rim = clamp_f32(gpu_f32_sub(1.0f32, gpu_f32_mul(elev, 22.0f32)), 0.0f32, 1.0f32);
-            pack_rgb10(
-                gpu_f32_fma(rim, 0.24f32, 0.055f32),
-                gpu_f32_fma(rim, 0.30f32, 0.068f32),
-                gpu_f32_fma(rim, 0.34f32, 0.088f32)
+            let rim = (FastF16::one() - f16f(elev) * f16f(22.0f32)).clamp(FastF16::zero(), FastF16::one());
+            pack_rgb10_h(
+                rim.fma(f16f(0.24f32), f16f(0.055f32)),
+                rim.fma(f16f(0.30f32), f16f(0.068f32)),
+                rim.fma(f16f(0.34f32), f16f(0.088f32))
             )
         } else {
-            let ex = gpu_f32_sub(sample_terrain_field(terrain_ro, gpu_f32_add(wx, 0.45f32), wy, bcols, brows), elev);
-            let ey = gpu_f32_sub(sample_terrain_field(terrain_ro, wx, gpu_f32_add(wy, 0.45f32), bcols, brows), elev);
-            let sun_day = clamp_f32(gpu_f32_sub(0.78f32, gpu_f32_mul(gpu_f32_add(ex, ey), 2.55f32)), 0.34f32, 1.32f32);
-            let sun = gpu_f32_mul(sun_day, gpu_f32_fma(day_f, 0.62f32, 0.38f32));
-            let moon_b = gpu_f32_mul(night_f, 0.045f32);
-            let g_fade = clamp_f32(gpu_f32_sub(1.15f32, gpu_f32_mul(view_w, 0.0045f32)), 0.0f32, 1.0f32);
-            let grain = gpu_f32_mul(
-                g_fade,
-                gpu_f32_mul(
-                    gpu_f32_sin(gpu_f32_fma(wx, 1.85f32, gpu_f32_mul(wy, 1.35f32))),
-                    gpu_f32_cos(gpu_f32_fma(wx, -1.25f32, gpu_f32_mul(wy, 2.05f32)))
-                )
-            );
+            let ex = (t10 - t00).lerp(t11 - t01, ty_f) * f32f(0.45f32);
+            let ey = (t01 - t00).lerp(t11 - t10, tx_f) * f32f(0.45f32);
+            let sun_day = (f32f(0.78f32) - (ex + ey) * f32f(2.55f32)).clamp(f32f(0.34f32), f32f(1.32f32));
+            let sun = f16f((sun_day * f32f(day_f).fma(f32f(0.62f32), f32f(0.38f32))).get());
+            let moon_b = f16f(night_f) * f16f(0.045f32);
+            let g_fade = (f32f(1.15f32) - f32f(view_w) * f32f(0.0045f32)).clamp(FastF32::zero(), FastF32::one());
+            let grain = if(g_fade.get() > 0.0f32) {
+                let w1 = fast_wave(f32f(wx).fma(f32f(1.85f32), f32f(wy) * f32f(1.35f32)));
+                let w2 = fast_wave(f32f(wx).fma(f32f(-1.25f32), f32f(wy) * f32f(2.05f32)) + f32f(1.57f32));
+                f16f((g_fade * w1 * w2).get())
+            } else { FastF16::zero() };
             if(elev < 0.048f32) {
-                // Sunlit warm golden coral sand beach (wet near waterline, warm dry sand inland)
-                let t = gpu_f32_mul(elev, 20.833f32);
-                let br = gpu_f32_mul(gpu_f32_fma(t, 0.16f32, 0.56f32), sun);
-                let bg = gpu_f32_mul(gpu_f32_fma(t, 0.14f32, 0.51f32), sun);
-                let bb = gpu_f32_add(gpu_f32_mul(gpu_f32_fma(t, 0.08f32, 0.36f32), sun), moon_b);
-                pack_rgb10(br, bg, bb)
+                let t = f16f(elev) * f16f(20.833f32);
+                pack_rgb10_h(
+                    t.fma(f16f(0.16f32), f16f(0.56f32)) * sun,
+                    t.fma(f16f(0.14f32), f16f(0.51f32)) * sun,
+                    t.fma(f16f(0.08f32), f16f(0.36f32)) * sun + moon_b
+                )
             } else if(elev < 0.21f32) {
-                // Lush tropical emerald island foliage & mossy canopy
-                let t = clamp_f32(gpu_f32_mul(gpu_f32_sub(elev, 0.048f32), 6.17f32), 0.0f32, 1.0f32);
-                let f_var = gpu_f32_mul(grain, 0.032f32);
-                let lr = gpu_f32_mul(gpu_f32_add(gpu_f32_fma(t, -0.04f32, 0.15f32), f_var), sun);
-                let lg = gpu_f32_mul(gpu_f32_add(gpu_f32_fma(t, -0.10f32, 0.38f32), gpu_f32_mul(f_var, 1.6f32)), sun);
-                let lb = gpu_f32_add(gpu_f32_mul(gpu_f32_add(gpu_f32_fma(t, -0.04f32, 0.20f32), f_var), sun), moon_b);
-                pack_rgb10(lr, lg, lb)
+                let t = ((f16f(elev) - f16f(0.048f32)) * f16f(6.17f32)).clamp(FastF16::zero(), FastF16::one());
+                let fv_g = grain * f16f(0.032f32);
+                pack_rgb10_h(
+                    (t.fma(f16f(-0.04f32), f16f(0.15f32)) + fv_g) * sun,
+                    (t.fma(f16f(-0.10f32), f16f(0.38f32)) + fv_g * f16f(1.6f32)) * sun,
+                    (t.fma(f16f(-0.04f32), f16f(0.20f32)) + fv_g) * sun + moon_b
+                )
             } else {
-                // Sunlit basalt volcanic highlands & rocky ridge peaks
-                let t = clamp_f32(gpu_f32_mul(gpu_f32_sub(elev, 0.21f32), 2.8f32), 0.0f32, 1.0f32);
-                let rk = gpu_f32_mul(grain, 0.025f32);
-                let vr = gpu_f32_mul(gpu_f32_add(gpu_f32_fma(t, 0.15f32, 0.21f32), rk), sun);
-                let vg = gpu_f32_mul(gpu_f32_add(gpu_f32_fma(t, 0.14f32, 0.22f32), rk), sun);
-                let vb = gpu_f32_add(gpu_f32_mul(gpu_f32_add(gpu_f32_fma(t, 0.12f32, 0.24f32), rk), sun), moon_b);
-                pack_rgb10(vr, vg, vb)
+                let t = ((f16f(elev) - f16f(0.21f32)) * f16f(2.8f32)).clamp(FastF16::zero(), FastF16::one());
+                let rk = grain * f16f(0.025f32);
+                pack_rgb10_h(
+                    (t.fma(f16f(0.15f32), f16f(0.21f32)) + rk) * sun,
+                    (t.fma(f16f(0.14f32), f16f(0.22f32)) + rk) * sun,
+                    (t.fma(f16f(0.12f32), f16f(0.24f32)) + rk) * sun + moon_b
+                )
             }
         }
     } else {
-        let p_uv  = sample_ocean_pair(fluid_g, 0u32, wx, wy, bcols, brows);
-        let p_ab  = sample_ocean_pair(fluid_g, GRID_CELLS, wx, wy, bcols, brows);
-        let fu    = gpu_unpack_f16x2_lo(p_uv);
-        let fv    = gpu_unpack_f16x2_hi(p_uv);
-        let alg   = gpu_unpack_f16x2_lo(p_ab);
-        let bld   = gpu_unpack_f16x2_hi(p_ab);
+        // Native 2-lane `FastF16x2` SIMD bilinear + analytical vorticity curl (0 extra loads, 2x Ampere FMA!)
+        let fb00 = bi00 * FLUID_STRIDE + c00;
+        let fb10 = bi10 * FLUID_STRIDE + c10;
+        let fb01 = bi01 * FLUID_STRIDE + c01;
+        let fb11 = bi11 * FLUID_STRIDE + c11;
+        let vtx = FastF16x2::splat(tx);
+        let vty = FastF16x2::splat(ty);
+        let p00 = FastF16x2::from_bits(fluid_g.get(fb00));
+        let p10 = FastF16x2::from_bits(fluid_g.get(fb10));
+        let p01 = FastF16x2::from_bits(fluid_g.get(fb01));
+        let p11 = FastF16x2::from_bits(fluid_g.get(fb11));
+        let uv_a = p00.lerp(p10, vtx);
+        let uv_b = p01.lerp(p11, vtx);
+        let uv   = uv_a.lerp(uv_b, vty);
+        let fu   = uv.lo();
+        let fv   = uv.hi();
+        let spd  = (f32f(fu).fma(f32f(fu), f32f(fv) * f32f(fv))).sqrt().get();
 
-        let vr = gpu_unpack_f16x2_hi(sample_ocean_pair(fluid_g, 0u32, gpu_f32_add(wx, 0.65f32), wy, bcols, brows));
-        let vl = gpu_unpack_f16x2_hi(sample_ocean_pair(fluid_g, 0u32, gpu_f32_sub(wx, 0.65f32), wy, bcols, brows));
-        let uu = gpu_unpack_f16x2_lo(sample_ocean_pair(fluid_g, 0u32, wx, gpu_f32_add(wy, 0.65f32), bcols, brows));
-        let ud = gpu_unpack_f16x2_lo(sample_ocean_pair(fluid_g, 0u32, wx, gpu_f32_sub(wy, 0.65f32), bcols, brows));
-        let curl = gpu_f32_sub(gpu_f32_sub(vr, vl), gpu_f32_sub(uu, ud));
-        let spd  = gpu_f32_sqrt(gpu_f32_fma(fu, fu, gpu_f32_mul(fv, fv)));
+        let q00 = FastF16x2::from_bits(fluid_g.get(fb00 + GRID_CELLS));
+        let q10 = FastF16x2::from_bits(fluid_g.get(fb10 + GRID_CELLS));
+        let q01 = FastF16x2::from_bits(fluid_g.get(fb01 + GRID_CELLS));
+        let q11 = FastF16x2::from_bits(fluid_g.get(fb11 + GRID_CELLS));
+        let ab  = q00.lerp(q10, vtx).lerp(q01.lerp(q11, vtx), vty);
+        let alg = ab.lo();
+        let bld = ab.hi();
 
-        let vent_heat = if((sim_flags & SIM_FLAG_VENTS) != 0u32) { sample_env_field(env_g, GRID_CELLS, wx, wy, bcols, brows) } else { 0.0f32 };
-        let pher      = sample_env_field(env_g, GRID_CELLS * 2u32, wx, wy, bcols, brows);
+        let eb00 = bi00 * ENV_STRIDE + c00;
+        let eb10 = bi10 * ENV_STRIDE + c10;
+        let eb01 = bi01 * ENV_STRIDE + c01;
+        let eb11 = bi11 * ENV_STRIDE + c11;
+        let vent_heat = if((sim_flags & SIM_FLAG_VENTS) != 0u32) {
+            let h00 = f32f(env_g.get(eb00 + GRID_CELLS));
+            let h10 = f32f(env_g.get(eb10 + GRID_CELLS));
+            let h01 = f32f(env_g.get(eb01 + GRID_CELLS));
+            let h11 = f32f(env_g.get(eb11 + GRID_CELLS));
+            h00.lerp(h10, tx_f).lerp(h01.lerp(h11, tx_f), ty_f).get()
+        } else { 0.0f32 };
+        let ph00 = f32f(env_g.get(eb00 + GRID_CELLS * 2u32));
+        let ph10 = f32f(env_g.get(eb10 + GRID_CELLS * 2u32));
+        let ph01 = f32f(env_g.get(eb01 + GRID_CELLS * 2u32));
+        let ph11 = f32f(env_g.get(eb11 + GRID_CELLS * 2u32));
+        let pher = ph00.lerp(ph10, tx_f).lerp(ph01.lerp(ph11, tx_f), ty_f).get();
 
         if(overlay_mode == 2u32) {
+            let vr = FastF16x2::from_bits(sample_ocean_pair(fluid_g, 0u32, gpu_f32_add(wx, 0.65f32), wy, bcols, brows)).hi();
+            let vl = FastF16x2::from_bits(sample_ocean_pair(fluid_g, 0u32, gpu_f32_sub(wx, 0.65f32), wy, bcols, brows)).hi();
+            let uu = FastF16x2::from_bits(sample_ocean_pair(fluid_g, 0u32, wx, gpu_f32_add(wy, 0.65f32), bcols, brows)).lo();
+            let ud = FastF16x2::from_bits(sample_ocean_pair(fluid_g, 0u32, wx, gpu_f32_sub(wy, 0.65f32), bcols, brows)).lo();
+            let curl = ((f32f(vr) - f32f(vl)) - (f32f(uu) - f32f(ud))).get();
             let pos_c = gpu_f32_min(gpu_f32_mul(gpu_f32_max(curl, 0.0f32), 0.78f32), 1.0f32);
             let neg_c = gpu_f32_min(gpu_f32_mul(gpu_f32_max(gpu_f32_sub(0.0f32, curl), 0.0f32), 0.78f32), 1.0f32);
             let sp = gpu_f32_min(gpu_f32_mul(spd, 0.22f32), 0.50f32);
@@ -3987,93 +4083,98 @@ fn shade_ocean_pixel(
             let ledge2 = clamp_f32(gpu_f32_sub(1.0f32, gpu_f32_mul(gpu_f32_abs(gpu_f32_add(elev, 0.46f32)), 34.0f32)), 0.0f32, 1.0f32);
             let ledge  = gpu_f32_fma(ledge1, 0.052f32, gpu_f32_mul(ledge2, 0.026f32));
 
-            let surf_w = gpu_f32_sin(gpu_f32_fma(wx, 0.85f32, gpu_f32_fma(wy, 0.72f32, gpu_f32_mul(time_s, -2.2f32))));
-            let foam_band = clamp_f32(gpu_f32_fma(elev, 34.0f32, gpu_f32_fma(surf_w, 0.26f32, 0.92f32)), 0.0f32, 1.0f32);
-            let foam = gpu_f32_mul(gpu_f32_mul(foam_band, foam_band), 0.58f32);
+            let foam = if(elev > -0.045f32) {
+                let surf_w = fast_wave(f32f(wx).fma(f32f(0.85f32), f32f(wy).fma(f32f(0.72f32), f32f(time_s) * f32f(-2.2f32))));
+                let foam_band = f32f(elev).fma(f32f(34.0f32), surf_w.fma(f32f(0.26f32), f32f(0.92f32))).clamp(FastF32::zero(), FastF32::one());
+                f16f(((foam_band * foam_band) * f32f(0.58f32)).get())
+            } else { FastF16::zero() };
 
-            // Daytime Shimmering Reef Caustics (show_caustics != 0 & day_f > 0.05): dual-wave warped ribbons!
+            // Daytime Shimmering Reef Caustics (zero-SFU fast polynomial warped ribbons!)
             let caust_fade = if(caustics_on != 0u32 and { day_f > 0.05f32 }) {
-                gpu_f32_mul(clamp_f32(gpu_f32_sub(1.38f32, gpu_f32_mul(view_w, 0.0028f32)), 0.18f32, 1.0f32), day_f)
-            } else { 0.0f32 };
-            let cx_w = gpu_f32_sub(wx, gpu_f32_mul(fu, 0.35f32));
-            let cy_w = gpu_f32_sub(wy, gpu_f32_mul(fv, 0.35f32));
-            let caust = if(caust_fade > 0.0f32) {
-                let w_y = gpu_f32_sin(gpu_f32_fma(cy_w, 0.37f32, gpu_f32_mul(time_s, -0.72f32)));
-                let w_x = gpu_f32_sin(gpu_f32_fma(cx_w, 0.41f32, gpu_f32_mul(time_s, 0.83f32)));
-                let c1  = gpu_f32_sin(gpu_f32_fma(cx_w, 0.48f32, gpu_f32_fma(time_s, 1.15f32, gpu_f32_mul(w_y, 1.6f32))));
-                let c2  = gpu_f32_sin(gpu_f32_fma(cy_w, 0.52f32, gpu_f32_fma(time_s, -0.95f32, gpu_f32_mul(w_x, 1.5f32))));
-                let v1  = gpu_f32_max(0.0f32, gpu_f32_fma(gpu_f32_mul(c1, c2), 0.5f32, 0.5f32));
-                let v2  = gpu_f32_mul(v1, v1);
-                let v4  = gpu_f32_mul(v2, v2);
-                let shallow_f = clamp_f32(gpu_f32_fma(elev, 1.6f32, 1.0f32), 0.20f32, 1.0f32);
-                gpu_f32_mul(v4, gpu_f32_mul(shallow_f, gpu_f32_mul(caust_fade, 0.165f32)))
-            } else { 0.0f32 };
+                (f32f(1.38f32) - f32f(view_w) * f32f(0.0028f32)).clamp(f32f(0.18f32), FastF32::one()) * f32f(day_f)
+            } else { FastF32::zero() };
+            let mut caust = FastF16::zero();
+            let mut mote  = FastF16::zero();
+            if(caust_fade.get() > 0.0f32) {
+                let cx_w = f32f(wx) - f32f(fu) * f32f(0.35f32);
+                let cy_w = f32f(wy) - f32f(fv) * f32f(0.35f32);
+                let ts_f = f32f(time_s);
+                let w_y = fast_wave(cy_w.fma(f32f(0.37f32), ts_f * f32f(-0.72f32)));
+                let w_x = fast_wave(cx_w.fma(f32f(0.41f32), ts_f * f32f(0.83f32)));
+                let c1  = fast_wave(cx_w.fma(f32f(0.48f32), ts_f.fma(f32f(1.15f32), w_y * f32f(1.6f32))));
+                let c2  = fast_wave(cy_w.fma(f32f(0.52f32), ts_f.fma(f32f(-0.95f32), w_x * f32f(1.5f32))));
+                let v1  = (c1 * c2).fma(f32f(0.5f32), f32f(0.5f32)).max(FastF32::zero());
+                let v2  = v1 * v1;
+                let v4  = v2 * v2;
+                let shallow_f = f32f(elev).fma(f32f(1.6f32), FastF32::one()).clamp(f32f(0.20f32), FastF32::one());
+                caust = f16f((v4 * shallow_f * caust_fade * f32f(0.165f32)).get());
+                let flow_sh = fast_wave(cx_w.fma(f32f(2.3f32), cy_w.fma(f32f(1.9f32), ts_f * f32f(-1.8f32))))
+                    * fast_wave(cx_w.fma(f32f(-1.7f32), cy_w.fma(f32f(2.5f32), ts_f * f32f(1.4f32))));
+                mote = f16f(((flow_sh - f32f(0.82f32)).max(FastF32::zero()) * caust_fade * f32f(0.28f32)).get())
+            };
 
-            let flow_sh = gpu_f32_mul(gpu_f32_sin(gpu_f32_fma(cx_w, 2.3f32, gpu_f32_fma(cy_w, 1.9f32, gpu_f32_mul(time_s, -1.8f32)))),
-                                      gpu_f32_sin(gpu_f32_fma(cx_w, -1.7f32, gpu_f32_fma(cy_w, 2.5f32, gpu_f32_mul(time_s, 1.4f32)))));
-            let mote = gpu_f32_mul(gpu_f32_max(0.0f32, gpu_f32_sub(flow_sh, 0.82f32)), gpu_f32_mul(caust_fade, 0.28f32));
+            let gl = (f16f(spd) * f16f(0.16f32)).min(f16f(0.36f32));
+            let alg_c = f16f(alg).min(f16f(1.30f32));
+            let bld_h = f16f(bld);
+            let sh2_h = f16f(sh2);
+            let ldg_h = f16f(ledge);
+            let slp_h = f16f(slope_t);
 
-            let cw = gpu_f32_min(gpu_f32_mul(gpu_f32_abs(curl), 0.34f32), 0.44f32);
-            let gl = gpu_f32_min(gpu_f32_mul(spd, 0.10f32), 0.24f32);
-            let alg_c = gpu_f32_min(alg, 1.30f32);
+            let base_r = slp_h.fma(f16f(0.008f32), f16f(0.008f32));
+            let base_g = slp_h.fma(f16f(0.038f32), f16f(0.022f32));
+            let base_b = slp_h.fma(f16f(0.070f32), f16f(0.064f32));
 
-            let base_r = gpu_f32_fma(slope_t, 0.008f32, 0.008f32);
-            let base_g = gpu_f32_fma(slope_t, 0.038f32, 0.022f32);
-            let base_b = gpu_f32_fma(slope_t, 0.070f32, 0.064f32);
+            let mut r = foam.fma(f16f(0.88f32), sh2_h.fma(f16f(0.042f32), ldg_h.fma(f16f(0.35f32), bld_h.fma(f16f(0.62f32), caust.fma(f16f(0.52f32), gl.fma(f16f(0.14f32), mote.fma(f16f(0.55f32), base_r)))))));
+            let mut g = foam.fma(f16f(0.94f32), sh2_h.fma(f16f(0.225f32), ldg_h.fma(f16f(0.95f32), alg_c.fma(f16f(0.30f32), caust.fma(f16f(1.08f32), gl.fma(f16f(0.62f32), mote.fma(f16f(0.90f32), base_g)))))));
+            let mut b = foam.fma(f16f(0.96f32), sh2_h.fma(f16f(0.255f32), ldg_h.fma(f16f(1.10f32), caust.fma(f16f(1.18f32), gl.fma(f16f(0.90f32), alg_c.fma(f16f(0.12f32), mote.fma(f16f(0.85f32), base_b)))))));
 
-            let mut r = gpu_f32_fma(foam, 0.88f32, gpu_f32_fma(sh2, 0.042f32, gpu_f32_fma(ledge, 0.35f32, gpu_f32_fma(bld, 0.62f32, gpu_f32_fma(caust, 0.52f32, gpu_f32_fma(cw, 0.14f32, gpu_f32_fma(mote, 0.55f32, base_r)))))));
-            let mut g = gpu_f32_fma(foam, 0.94f32, gpu_f32_fma(sh2, 0.225f32, gpu_f32_fma(ledge, 0.95f32, gpu_f32_fma(alg_c, 0.30f32, gpu_f32_fma(caust, 1.08f32, gpu_f32_fma(cw, 0.46f32, gpu_f32_fma(gl, 0.48f32, gpu_f32_fma(mote, 0.90f32, base_g))))))));
-            let mut b = gpu_f32_fma(foam, 0.96f32, gpu_f32_fma(sh2, 0.255f32, gpu_f32_fma(ledge, 1.10f32, gpu_f32_fma(caust, 1.18f32, gpu_f32_fma(cw, 0.62f32, gpu_f32_fma(gl, 0.72f32, gpu_f32_fma(alg_c, 0.12f32, gpu_f32_fma(mote, 0.85f32, base_b))))))));
-
-            // Regional Biomes Tint (when SIM_FLAG_BIOMES ON): cool arctic polar bands, warm turquoise equatorial reefs, deep abyssal trenches!
+            // Regional Biomes Tint (when SIM_FLAG_BIOMES ON)
             if((sim_flags & SIM_FLAG_BIOMES) != 0u32) {
-                let yn = gpu_f32_div(wy, gpu_f32_from_u32(brows * GRID_H));
-                let eq_d = gpu_f32_mul(gpu_f32_abs(gpu_f32_sub(yn, 0.5f32)), 2.0f32);
-                let polar_t = clamp_f32(gpu_f32_mul(gpu_f32_sub(eq_d, 0.50f32), 6.0f32), 0.0f32, 1.0f32);
-                let eq_t    = clamp_f32(gpu_f32_mul(gpu_f32_sub(0.46f32, eq_d), 5.0f32), 0.0f32, 1.0f32);
-                let abyss_t = clamp_f32(gpu_f32_mul(gpu_f32_sub(-0.55f32, elev), 4.0f32), 0.0f32, 1.0f32);
-                let dim_ab  = gpu_f32_sub(1.0f32, gpu_f32_mul(abyss_t, 0.34f32));
-                r = gpu_f32_min(1.0f32, gpu_f32_fma(polar_t, 0.032f32, gpu_f32_fma(eq_t, 0.014f32, gpu_f32_mul(r, dim_ab))));
-                g = gpu_f32_min(1.0f32, gpu_f32_fma(polar_t, 0.060f32, gpu_f32_fma(eq_t, 0.062f32, gpu_f32_mul(g, dim_ab))));
-                b = gpu_f32_min(1.0f32, gpu_f32_fma(polar_t, 0.115f32, gpu_f32_fma(eq_t, 0.044f32, gpu_f32_mul(b, gpu_f32_sub(1.0f32, gpu_f32_mul(abyss_t, 0.16f32))))))
+                let yn = f32f(wy) / f32f(gpu_f32_from_u32(brows * GRID_H));
+                let eq_d = (yn - f32f(0.5f32)).abs() * f32f(2.0f32);
+                let polar_t = f16f(((eq_d - f32f(0.50f32)) * f32f(6.0f32)).clamp(FastF32::zero(), FastF32::one()).get());
+                let eq_t    = f16f(((f32f(0.46f32) - eq_d) * f32f(5.0f32)).clamp(FastF32::zero(), FastF32::one()).get());
+                let abyss_t = f16f(((f32f(-0.55f32) - f32f(elev)) * f32f(4.0f32)).clamp(FastF32::zero(), FastF32::one()).get());
+                let dim_ab  = FastF16::one() - abyss_t * f16f(0.34f32);
+                r = FastF16::one().min(polar_t.fma(f16f(0.032f32), eq_t.fma(f16f(0.014f32), r * dim_ab)));
+                g = FastF16::one().min(polar_t.fma(f16f(0.060f32), eq_t.fma(f16f(0.062f32), g * dim_ab)));
+                b = FastF16::one().min(polar_t.fma(f16f(0.115f32), eq_t.fma(f16f(0.044f32), b * (FastF16::one() - abyss_t * f16f(0.16f32)))))
             };
 
-            // Bioluminescent Night Mode: smoothly deepen open water into dramatic abyssal midnight-indigo!
+            // Bioluminescent Night Mode
             if(night_f > 0.10f32) {
-                let nt = clamp_f32(gpu_f32_mul(gpu_f32_sub(night_f, 0.10f32), 1.1111111f32), 0.0f32, 1.0f32);
-                r = gpu_f32_mul(r, gpu_f32_sub(1.0f32, gpu_f32_mul(nt, 0.70f32)));
-                g = gpu_f32_mul(g, gpu_f32_sub(1.0f32, gpu_f32_mul(nt, 0.60f32)));
-                b = gpu_f32_fma(nt, 0.025f32, gpu_f32_mul(b, gpu_f32_sub(1.0f32, gpu_f32_mul(nt, 0.42f32))))
+                let nt = ((f16f(night_f) - f16f(0.10f32)) * f16f(1.1111111f32)).clamp(FastF16::zero(), FastF16::one());
+                r = r * (FastF16::one() - nt * f16f(0.70f32));
+                g = g * (FastF16::one() - nt * f16f(0.60f32));
+                b = nt.fma(f16f(0.025f32), b * (FastF16::one() - nt * f16f(0.42f32)))
             };
 
-            // Hydrothermal Vents: glowing warm volcanic amber-orange chimneys (extra radiant against dark seafloor at night!)
+            // Hydrothermal Vents
             if(vent_heat > 0.04f32) {
-                let vh = clamp_f32(gpu_f32_mul(gpu_f32_sub(vent_heat, 0.04f32), 1.15f32), 0.0f32, 1.25f32);
-                let v_sh1 = gpu_f32_sin(gpu_f32_fma(wx, 1.75f32, gpu_f32_fma(wy, 1.35f32, gpu_f32_mul(time_s, -3.4f32))));
-                let v_sh2 = gpu_f32_cos(gpu_f32_fma(wx, -1.25f32, gpu_f32_fma(wy, 2.05f32, gpu_f32_mul(time_s, -2.5f32))));
-                let shimmer = gpu_f32_fma(gpu_f32_mul(v_sh1, v_sh2), 0.26f32, 0.88f32);
-                let v_night = gpu_f32_fma(night_f, 0.55f32, 1.0f32);
-                let plume = gpu_f32_mul(vh, gpu_f32_mul(shimmer, gpu_f32_mul(0.50f32, v_night)));
-                let chimney = gpu_f32_mul(gpu_f32_mul(vh, vh), gpu_f32_mul(shimmer, gpu_f32_mul(0.82f32, v_night)));
-                r = gpu_f32_min(1.0f32, gpu_f32_fma(chimney, 1.12f32, gpu_f32_fma(plume, 0.78f32, r)));
-                g = gpu_f32_min(1.0f32, gpu_f32_fma(chimney, 0.46f32, gpu_f32_fma(plume, 0.38f32, g)));
-                b = gpu_f32_min(1.0f32, gpu_f32_fma(chimney, 0.10f32, gpu_f32_fma(plume, 0.20f32, b)))
+                let vh = ((f16f(vent_heat) - f16f(0.04f32)) * f16f(1.15f32)).clamp(FastF16::zero(), f16f(1.25f32));
+                let ts_f = f32f(time_s);
+                let v_sh1 = fast_wave(f32f(wx).fma(f32f(1.75f32), f32f(wy).fma(f32f(1.35f32), ts_f * f32f(-3.4f32))));
+                let v_sh2 = fast_wave(f32f(wx).fma(f32f(-1.25f32), f32f(wy).fma(f32f(2.05f32), ts_f * f32f(-2.5f32))) + f32f(1.57f32));
+                let shimmer = f16f((v_sh1 * v_sh2).fma(f32f(0.26f32), f32f(0.88f32)).get());
+                let v_night = f16f(night_f).fma(f16f(0.55f32), FastF16::one());
+                let plume = vh * shimmer * f16f(0.50f32) * v_night;
+                let chimney = (vh * vh) * shimmer * f16f(0.82f32) * v_night;
+                r = FastF16::one().min(chimney.fma(f16f(1.12f32), plume.fma(f16f(0.78f32), r)));
+                g = FastF16::one().min(chimney.fma(f16f(0.46f32), plume.fma(f16f(0.38f32), g)));
+                b = FastF16::one().min(chimney.fma(f16f(0.10f32), plume.fma(f16f(0.20f32), b)))
             };
 
-            // Pheromone / Bioluminescence trails: electric-cyan/violet shimmer waves (luminous dinoflagellate glow at night!)
+            // Pheromone / Bioluminescence trails
             if(pher > 0.04f32) {
-                let ph = clamp_f32(gpu_f32_mul(gpu_f32_sub(pher, 0.04f32), 1.10f32), 0.0f32, 1.0f32);
-                let pw = gpu_f32_fma(
-                    gpu_f32_sin(gpu_f32_fma(wx, 1.45f32, gpu_f32_fma(wy, -1.25f32, gpu_f32_mul(time_s, 3.8f32)))),
-                    0.28f32, 0.72f32
-                );
-                let pglow = gpu_f32_mul(ph, gpu_f32_mul(pw, gpu_f32_mul(0.44f32, gpu_f32_fma(night_f, 0.35f32, 1.0f32))));
-                r = gpu_f32_min(1.0f32, gpu_f32_fma(pglow, 0.56f32, r));
-                g = gpu_f32_min(1.0f32, gpu_f32_fma(pglow, 0.88f32, g));
-                b = gpu_f32_min(1.0f32, gpu_f32_fma(pglow, 1.12f32, b))
+                let ph = ((f16f(pher) - f16f(0.04f32)) * f16f(1.10f32)).clamp(FastF16::zero(), FastF16::one());
+                let pw = f16f(fast_wave(f32f(wx).fma(f32f(1.45f32), f32f(wy).fma(f32f(-1.25f32), f32f(time_s) * f32f(3.8f32)))).fma(f32f(0.28f32), f32f(0.72f32)).get());
+                let pglow = ph * pw * f16f(0.44f32) * f16f(night_f).fma(f16f(0.35f32), FastF16::one());
+                r = FastF16::one().min(pglow.fma(f16f(0.56f32), r));
+                g = FastF16::one().min(pglow.fma(f16f(0.88f32), g));
+                b = FastF16::one().min(pglow.fma(f16f(1.12f32), b))
             };
 
-            pack_rgb10(r, g, b)
+            pack_rgb10_h(r, g, b)
         }
     }
 }
@@ -4090,63 +4191,61 @@ fn shade_selected_hud(
     let mut g = gpu_f32_mul(gpu_f32_from_u32((rgb_in >> 10u32) & 1023u32), 0.000977517f32);
     let mut b = gpu_f32_mul(gpu_f32_from_u32(rgb_in & 1023u32), 0.000977517f32);
 
-    let dist = gpu_f32_sqrt(gpu_f32_add(d0sq, 0.0001f32));
+    let dist = (f32f(d0sq) + f32f(0.0001f32)).sqrt().get();
     // 1. Pulsing golden target ring
-    let ring_thick = clamp_f32(gpu_f32_mul(view_w, 0.0012f32), 0.095f32, 0.30f32);
-    let r_ring = gpu_f32_fma(gpu_f32_sin(gpu_f32_mul(time_s, 4.5f32)), 0.06f32, gpu_f32_mul(sc, 1.95f32));
-    let rd = gpu_f32_abs(gpu_f32_sub(dist, r_ring));
+    let ring_thick = clamp_f32((f32f(view_w) * f32f(0.0012f32)).get(), 0.095f32, 0.30f32);
+    let r_ring = fast_wave(f32f(time_s) * f32f(4.5f32)).fma(f32f(0.06f32), f32f(sc) * f32f(1.95f32)).get();
+    let rd = (f32f(dist) - f32f(r_ring)).abs().get();
     if(rd < ring_thick) {
-        let rc = gpu_f32_sub(1.0f32, gpu_f32_div(rd, ring_thick));
-        r = gpu_f32_fma(rc, gpu_f32_sub(1.00f32, r), r);
-        g = gpu_f32_fma(rc, gpu_f32_sub(0.86f32, g), g);
-        b = gpu_f32_fma(rc, gpu_f32_sub(0.24f32, b), b)
+        let rc = f16f((FastF32::one() - f32f(rd) / f32f(ring_thick)).get());
+        let rg = FastF16x2::new(r, g).lerp(FastF16x2::new(1.00f32, 0.86f32), FastF16x2::splat_f16(rc));
+        r = rg.lo(); g = rg.hi();
+        b = f16f(b).lerp(f16f(0.24f32), rc).to_f32()
     };
 
     // 2. Live 8-ray retina fan + pulsing range rings (2.0, 4.2, 6.4u) + soft sensory cone
     if(dist > 0.35f32 and { dist < 6.95f32 }) {
-        let lx = gpu_f32_fma(dx0, ch, gpu_f32_mul(dy0, sh));
-        let ly = gpu_f32_sub(gpu_f32_mul(dy0, ch), gpu_f32_mul(dx0, sh));
-        let fwd_dot = gpu_f32_div(lx, dist);
+        let lx = f32f(dx0).fma(f32f(ch), f32f(dy0) * f32f(sh));
+        let ly = f32f(dy0) * f32f(ch) - f32f(dx0) * f32f(sh);
+        let fwd_dot = (lx / f32f(dist)).get();
         if(fwd_dot > 0.355f32) {
-            let d_fade = clamp_f32(gpu_f32_sub(1.05f32, gpu_f32_mul(dist, 0.145f32)), 0.0f32, 1.0f32);
-            let cone_a = gpu_f32_mul(d_fade, gpu_f32_mul(gpu_f32_max(0.0f32, gpu_f32_sub(fwd_dot, 0.37f32)), 0.15f32));
-            r = gpu_f32_fma(cone_a, gpu_f32_sub(0.24f32, r), r);
-            g = gpu_f32_fma(cone_a, gpu_f32_sub(0.86f32, g), g);
-            b = gpu_f32_fma(cone_a, gpu_f32_sub(0.98f32, b), b);
+            let d_fade = (f32f(1.05f32) - f32f(dist) * f32f(0.145f32)).clamp(FastF32::zero(), FastF32::one());
+            let cone_a = f16f((d_fade * (f32f(fwd_dot) - f32f(0.37f32)).max(FastF32::zero()) * f32f(0.15f32)).get());
+            let rg_c = FastF16x2::new(r, g).lerp(FastF16x2::new(0.24f32, 0.86f32), FastF16x2::splat_f16(cone_a));
+            r = rg_c.lo(); g = rg_c.hi();
+            b = f16f(b).lerp(f16f(0.98f32), cone_a).to_f32();
 
             // Pulsing range rings at 2.0, 4.2, and 6.4 world units inside [-1.19, +1.19] rad
             if(fwd_dot > 0.371f32) {
-                let rr_w = clamp_f32(gpu_f32_mul(view_w, 0.00075f32), 0.045f32, 0.18f32);
-                let dr0 = gpu_f32_abs(gpu_f32_sub(dist, 2.0f32));
-                let dr1 = gpu_f32_abs(gpu_f32_sub(dist, 4.2f32));
-                let dr2 = gpu_f32_abs(gpu_f32_sub(dist, 6.4f32));
-                let dr_min = gpu_f32_min(dr0, gpu_f32_min(dr1, dr2));
-                if(dr_min < rr_w) {
-                    let r_cov = gpu_f32_sub(1.0f32, gpu_f32_div(dr_min, rr_w));
-                    let r_pulse = gpu_f32_fma(gpu_f32_sin(gpu_f32_sub(gpu_f32_mul(time_s, 3.6f32), gpu_f32_mul(dist, 0.90f32))), 0.28f32, 0.72f32);
-                    let ra = gpu_f32_mul(gpu_f32_mul(r_cov, r_cov), gpu_f32_mul(r_pulse, 0.44f32));
-                    r = gpu_f32_fma(ra, gpu_f32_sub(0.32f32, r), r);
-                    g = gpu_f32_fma(ra, gpu_f32_sub(0.95f32, g), g);
-                    b = gpu_f32_fma(ra, gpu_f32_sub(1.00f32, b), b)
+                let rr_w = (f32f(view_w) * f32f(0.00075f32)).clamp(f32f(0.045f32), f32f(0.18f32));
+                let df = f32f(dist);
+                let dr_min = (df - f32f(2.0f32)).abs().min((df - f32f(4.2f32)).abs().min((df - f32f(6.4f32)).abs()));
+                if(dr_min.get() < rr_w.get()) {
+                    let r_cov = FastF32::one() - dr_min / rr_w;
+                    let r_pulse = fast_wave(f32f(time_s) * f32f(3.6f32) - df * f32f(0.90f32)).fma(f32f(0.28f32), f32f(0.72f32));
+                    let ra = f16f(((r_cov * r_cov) * r_pulse * f32f(0.44f32)).get());
+                    let rg_r = FastF16x2::new(r, g).lerp(FastF16x2::new(0.32f32, 0.95f32), FastF16x2::splat_f16(ra));
+                    r = rg_r.lo(); g = rg_r.hi();
+                    b = f16f(b).lerp(FastF16::one(), ra).to_f32()
                 };
             };
 
             // 8 symmetric laser-thin sensory rays at +/- 0.17, 0.51, 0.85, 1.19 rad out to 6.8u
-            if(dist < 6.82f32 and { lx > 0.0f32 }) {
-                let aly = gpu_f32_abs(ly);
-                let p0 = gpu_f32_abs(gpu_f32_sub(gpu_f32_mul(lx, 0.169182f32), gpu_f32_mul(aly, 0.985585f32)));
-                let p1 = gpu_f32_abs(gpu_f32_sub(gpu_f32_mul(lx, 0.488177f32), gpu_f32_mul(aly, 0.872745f32)));
-                let p2 = gpu_f32_abs(gpu_f32_sub(gpu_f32_mul(lx, 0.751280f32), gpu_f32_mul(aly, 0.659983f32)));
-                let p3 = gpu_f32_abs(gpu_f32_sub(gpu_f32_mul(lx, 0.928368f32), gpu_f32_mul(aly, 0.371662f32)));
-                let p_min = gpu_f32_min(gpu_f32_min(p0, p1), gpu_f32_min(p2, p3));
-                let ray_w = clamp_f32(gpu_f32_mul(view_w, 0.00058f32), 0.036f32, 0.15f32);
-                if(p_min < ray_w) {
-                    let lcov = gpu_f32_sub(1.0f32, gpu_f32_div(p_min, ray_w));
-                    let scan = gpu_f32_fma(gpu_f32_sin(gpu_f32_sub(gpu_f32_mul(dist, 2.2f32), gpu_f32_mul(time_s, 5.2f32))), 0.22f32, 0.78f32);
-                    let la = gpu_f32_mul(gpu_f32_mul(lcov, lcov), gpu_f32_mul(gpu_f32_fma(d_fade, 0.65f32, 0.25f32), gpu_f32_mul(scan, 0.68f32)));
-                    r = gpu_f32_fma(la, gpu_f32_sub(0.42f32, r), r);
-                    g = gpu_f32_fma(la, gpu_f32_sub(0.98f32, g), g);
-                    b = gpu_f32_fma(la, gpu_f32_sub(1.00f32, b), b)
+            if(dist < 6.82f32 and { lx.get() > 0.0f32 }) {
+                let aly = ly.abs();
+                let p0 = (lx * f32f(0.169182f32) - aly * f32f(0.985585f32)).abs();
+                let p1 = (lx * f32f(0.488177f32) - aly * f32f(0.872745f32)).abs();
+                let p2 = (lx * f32f(0.751280f32) - aly * f32f(0.659983f32)).abs();
+                let p3 = (lx * f32f(0.928368f32) - aly * f32f(0.371662f32)).abs();
+                let p_min = p0.min(p1).min(p2.min(p3));
+                let ray_w = (f32f(view_w) * f32f(0.00058f32)).clamp(f32f(0.036f32), f32f(0.15f32));
+                if(p_min.get() < ray_w.get()) {
+                    let lcov = FastF32::one() - p_min / ray_w;
+                    let scan = fast_wave(f32f(dist) * f32f(2.2f32) - f32f(time_s) * f32f(5.2f32)).fma(f32f(0.22f32), f32f(0.78f32));
+                    let la = f16f(((lcov * lcov) * d_fade.fma(f32f(0.65f32), f32f(0.25f32)) * scan * f32f(0.68f32)).get());
+                    let rg_l = FastF16x2::new(r, g).lerp(FastF16x2::new(0.42f32, 0.98f32), FastF16x2::splat_f16(la));
+                    r = rg_l.lo(); g = rg_l.hi();
+                    b = f16f(b).lerp(FastF16::one(), la).to_f32()
                 };
             };
         };
@@ -4166,43 +4265,42 @@ fn shade_egg_orb(
     let dim_a = if(clade_flag == 2u32) { 0.28f32 } else { 1.0f32 };
     let macro_t = clamp_f32(gpu_f32_mul(gpu_f32_sub(view_w, 220.0f32), 0.0028f32), 0.0f32, 1.0f32);
     let r_egg = gpu_f32_max(clamp_f32(gpu_f32_mul(sc, 0.54f32), 0.30f32, 0.72f32), gpu_f32_mul(macro_t, 0.36f32));
-    let dist_e = gpu_f32_sqrt(gpu_f32_add(d0sq, 0.0001f32));
-    let d_egg = gpu_f32_sub(dist_e, r_egg);
-    let prog = clamp_f32(gpu_f32_fma(age_f, 0.003846154f32, 1.0f32), 0.08f32, 1.0f32);
-    let night_eg = gpu_f32_fma(night_f, 0.85f32, 1.0f32);
+    let dist_e = (f32f(d0sq) + f32f(0.0001f32)).sqrt().get();
+    let d_egg = (f32f(dist_e) - f32f(r_egg)).get();
+    let prog = clamp_f32(f32f(age_f).fma(f32f(0.003846154f32), FastF32::one()).get(), 0.08f32, 1.0f32);
+    let night_eg = f32f(night_f).fma(f32f(0.85f32), FastF32::one()).get();
     if(d_egg < 0.36f32 and { d_egg >= 0.0f32 }) {
-        let hf = gpu_f32_sub(0.36f32, d_egg);
-        let h = gpu_f32_mul(gpu_f32_mul(hf, hf), gpu_f32_mul(dim_a, gpu_f32_mul(night_eg, gpu_f32_fma(prog, 0.8f32, 1.6f32))));
-        r = gpu_f32_min(1.0f32, gpu_f32_fma(0.98f32, h, r));
-        g = gpu_f32_min(1.0f32, gpu_f32_fma(0.76f32, h, g));
-        b = gpu_f32_min(1.0f32, gpu_f32_fma(0.54f32, h, b))
+        let hf = f32f(0.36f32) - f32f(d_egg);
+        let h = f16f(((hf * hf) * f32f(dim_a) * f32f(night_eg) * f32f(prog).fma(f32f(0.8f32), f32f(1.6f32))).get());
+        let rg_h = FastF16x2::new(0.98f32, 0.76f32).fma(FastF16x2::splat_f16(h), FastF16x2::new(r, g));
+        r = gpu_f32_min(1.0f32, rg_h.lo());
+        g = gpu_f32_min(1.0f32, rg_h.hi());
+        b = FastF16::one().min(f16f(0.54f32).fma(h, f16f(b))).to_f32()
     };
-    let aa_e = gpu_f32_fma(macro_t, 0.06f32, 0.05f32);
+    let aa_e = f32f(macro_t).fma(f32f(0.06f32), f32f(0.05f32)).get();
     if(d_egg < aa_e) {
-        let cov = gpu_f32_mul(clamp_f32(gpu_f32_div(gpu_f32_sub(aa_e, d_egg), aa_e), 0.0f32, 1.0f32), dim_a);
-        let rn = clamp_f32(gpu_f32_div(dist_e, gpu_f32_add(r_egg, 0.001f32)), 0.0f32, 1.0f32);
-        let rim_e = gpu_f32_mul(rn, rn);
-        // Growing colored embryo core inside glossy translucent pearl-amber yolk membrane (lantern glow at night!)
-        let hb_amp = gpu_f32_fma(prog, 0.14f32, 0.06f32);
-        let pulse = gpu_f32_fma(gpu_f32_sin(gpu_f32_fma(time_s, 6.4f32, gpu_f32_add(cx, cy))), hb_amp, 0.90f32);
-        let r_emb = gpu_f32_mul(gpu_f32_fma(prog, 0.50f32, 0.14f32), gpu_f32_fma(pulse, 0.10f32, 0.92f32));
-        let emb = clamp_f32(gpu_f32_mul(gpu_f32_sub(r_emb, rn), 5.2f32), 0.0f32, 1.0f32);
-        let spec_e = clamp_f32(gpu_f32_sub(1.0f32, gpu_f32_mul(gpu_f32_abs(gpu_f32_add(dx0, gpu_f32_mul(r_egg, 0.35f32))), 4.5f32)), 0.0f32, 1.0f32);
-        let n_lum = gpu_f32_mul(night_f, 0.18f32);
-        // Glossy pearl-amber yolk shell + vivid growing species-colored embryo core!
-        let yr = gpu_f32_fma(rim_e, 0.98f32, gpu_f32_fma(spec_e, 0.32f32, gpu_f32_add(0.18f32, n_lum)));
-        let yg = gpu_f32_fma(rim_e, 0.80f32, gpu_f32_fma(spec_e, 0.30f32, gpu_f32_add(0.14f32, gpu_f32_mul(n_lum, 0.85f32))));
-        let yb = gpu_f32_fma(rim_e, 0.56f32, gpu_f32_fma(spec_e, 0.28f32, gpu_f32_add(0.10f32, gpu_f32_mul(n_lum, 0.65f32))));
-        let cr_e = gpu_f32_add(gpu_f32_mul(gpu_f32_fma(col_r, 0.72f32, 0.28f32), pulse), n_lum);
-        let cg_e = gpu_f32_add(gpu_f32_mul(gpu_f32_fma(col_g, 0.72f32, 0.24f32), pulse), n_lum);
-        let cb_e = gpu_f32_add(gpu_f32_mul(gpu_f32_fma(col_b, 0.72f32, 0.26f32), pulse), n_lum);
-        let er = gpu_f32_min(1.0f32, gpu_f32_fma(emb, gpu_f32_sub(cr_e, yr), yr));
-        let eg = gpu_f32_min(1.0f32, gpu_f32_fma(emb, gpu_f32_sub(cg_e, yg), yg));
-        let eb = gpu_f32_min(1.0f32, gpu_f32_fma(emb, gpu_f32_sub(cb_e, yb), yb));
-        let op_e = gpu_f32_mul(cov, gpu_f32_fma(emb, 0.55f32, gpu_f32_fma(rim_e, 0.38f32, 0.32f32)));
-        r = gpu_f32_fma(op_e, gpu_f32_sub(er, r), r);
-        g = gpu_f32_fma(op_e, gpu_f32_sub(eg, g), g);
-        b = gpu_f32_fma(op_e, gpu_f32_sub(eb, b), b)
+        let cov = (((f32f(aa_e) - f32f(d_egg)) / f32f(aa_e)).clamp(FastF32::zero(), FastF32::one()) * f32f(dim_a)).get();
+        let rn = (f32f(dist_e) / (f32f(r_egg) + f32f(0.001f32))).clamp(FastF32::zero(), FastF32::one()).get();
+        let rim_e = f16f(rn) * f16f(rn);
+        let hb_amp = f32f(prog).fma(f32f(0.14f32), f32f(0.06f32));
+        let pulse = f16f(fast_wave(f32f(time_s).fma(f32f(6.4f32), f32f(cx) + f32f(cy))).fma(hb_amp, f32f(0.90f32)).get());
+        let r_emb = (f32f(prog).fma(f32f(0.50f32), f32f(0.14f32)) * f32f(pulse.to_f32()).fma(f32f(0.10f32), f32f(0.92f32))).get();
+        let emb = ((f16f(r_emb) - f16f(rn)) * f16f(5.2f32)).clamp(FastF16::zero(), FastF16::one());
+        let spec_e = (FastF16::one() - f16f((f32f(dx0) + f32f(r_egg) * f32f(0.35f32)).abs().get()) * f16f(4.5f32)).clamp(FastF16::zero(), FastF16::one());
+        let n_lum = f16f(night_f) * f16f(0.18f32);
+        let yr = rim_e.fma(f16f(0.98f32), spec_e.fma(f16f(0.32f32), f16f(0.18f32) + n_lum));
+        let yg = rim_e.fma(f16f(0.80f32), spec_e.fma(f16f(0.30f32), f16f(0.14f32) + n_lum * f16f(0.85f32)));
+        let yb = rim_e.fma(f16f(0.56f32), spec_e.fma(f16f(0.28f32), f16f(0.10f32) + n_lum * f16f(0.65f32)));
+        let cr_e = f16f(col_r).fma(f16f(0.72f32), f16f(0.28f32)) * pulse + n_lum;
+        let cg_e = f16f(col_g).fma(f16f(0.72f32), f16f(0.24f32)) * pulse + n_lum;
+        let cb_e = f16f(col_b).fma(f16f(0.72f32), f16f(0.26f32)) * pulse + n_lum;
+        let er = FastF16::one().min(yr.lerp(cr_e, emb));
+        let eg = FastF16::one().min(yg.lerp(cg_e, emb));
+        let eb = FastF16::one().min(yb.lerp(cb_e, emb));
+        let op_e = f16f(cov) * emb.fma(f16f(0.55f32), rim_e.fma(f16f(0.38f32), f16f(0.32f32)));
+        let rg_o = FastF16x2::new(r, g).lerp(FastF16x2::from_f16(er, eg), FastF16x2::splat_f16(op_e));
+        r = rg_o.lo(); g = rg_o.hi();
+        b = f16f(b).lerp(eb, op_e).to_f32()
     };
     pack_rgb10(r, g, b)
 }
@@ -4631,7 +4729,6 @@ fn shade_creature_into(
 #[gpu_kernel]
 #[smem(10240)]
 #[launch_bounds(256, 2)]
-#[fast_math]
 pub fn pelagic_render_frame(
     fluid_ptr: u64,
     env_ptr: u64,
@@ -4697,8 +4794,12 @@ pub fn pelagic_render_frame(
     let blk_cy_px = gpu_f32_add(gpu_f32_from_u32(gpu_bid_y() * 16u32), 8.0f32);
     let blk_wx = wrap_f32(gpu_f32_fma(gpu_f32_sub(gpu_f32_div(blk_cx_px, fw), 0.5f32), view_w, cam_cx), ww_f);
     let blk_wy = wrap_f32(gpu_f32_fma(gpu_f32_sub(gpu_f32_div(blk_cy_px, fh), 0.5f32), view_h, cam_cy), wh_f);
-    let half_bx = gpu_f32_add(gpu_f32_mul(gpu_f32_div(8.0f32, fw), view_w), 7.2f32);
-    let half_by = gpu_f32_add(gpu_f32_mul(gpu_f32_div(8.0f32, fh), view_h), 7.2f32);
+    let blk_hx = gpu_f32_mul(gpu_f32_div(8.0f32, fw), view_w);
+    let blk_hy = gpu_f32_mul(gpu_f32_div(8.0f32, fh), view_h);
+    let half_bx = gpu_f32_add(blk_hx, 2.4f32);
+    let half_by = gpu_f32_add(blk_hy, 2.4f32);
+    let half_bx_sel = gpu_f32_add(blk_hx, 14.0f32);
+    let half_by_sel = gpu_f32_add(blk_hy, 14.0f32);
 
     // 2x2 tile spatial culler works at EVERY zoom up to 960x576!
     let t_x0 = gpu_f32_to_u32(wrap_f32(gpu_f32_sub(blk_wx, 16.0f32), ww_f)) >> 5u32;
@@ -4724,7 +4825,9 @@ pub fn pelagic_render_frame(
         let owy = gpu_f32_add(gpu_f32_from_u32(ty_tile * GRID_H), gpu_unpack_f16x2_hi(w0));
         let rdx = wrap_delta(gpu_f32_sub(owx, blk_wx), ww_f, hw_f);
         let rdy = wrap_delta(gpu_f32_sub(owy, blk_wy), wh_f, hh_f);
-        if(gpu_f32_abs(rdx) < half_bx and { gpu_f32_abs(rdy) < half_by }) {
+        let c_hx = if(gid == sel_global_id) { half_bx_sel } else { half_bx };
+        let c_hy = if(gid == sel_global_id) { half_by_sel } else { half_by };
+        if(gpu_f32_abs(rdx) < c_hx and { gpu_f32_abs(rdy) < c_hy }) {
             // SAFETY: compact visible organism + its 8-node body tree into SMEM!
             let slot = unsafe { gpu_atomic_add_shared_u32(vis_cnt_off, 1u32) };
             if(slot < 64u32) {
@@ -4770,8 +4873,8 @@ pub fn pelagic_render_frame(
     let blk = sync_block(blk);
 
     if(px < width and { py < height }) {
-        let px_rel = gpu_f32_mul(gpu_f32_div(gpu_f32_sub(gpu_f32_from_u32(px), blk_cx_px), fw), view_w);
-        let py_rel = gpu_f32_mul(gpu_f32_div(gpu_f32_sub(gpu_f32_from_u32(py), blk_cy_px), fh), view_h);
+        let px_rel = (((f32f(gpu_f32_from_u32(px)) - f32f(blk_cx_px)) / f32f(fw)) * f32f(view_w)).get();
+        let py_rel = (((f32f(gpu_f32_from_u32(py)) - f32f(blk_cy_px)) / f32f(fh)) * f32f(view_h)).get();
         let wx = wrap_f32(gpu_f32_add(blk_wx, px_rel), ww_f);
         let wy = wrap_f32(gpu_f32_add(blk_wy, py_rel), wh_f);
 
@@ -4791,29 +4894,34 @@ pub fn pelagic_render_frame(
             let sb = si * ORG_FLOATS;
             let meta_i = vis_meta.load(1u32 + si);
             let gid_i = meta_i & 2147483647u32;
-            let is_heal = (meta_i >> 31u32) & 1u32;
             let is_sel = if(gid_i == sel_global_id) { 1u32 } else { 0u32 };
-            let lineage_i = gpu_f32_to_u32(gpu_f32_add(vis_orgs.load(sb + 23u32), 0.5f32));
-            let clade_flag = if(highlight_clade_id == 0u32) {
-                0u32
-            } else if(lineage_i == highlight_clade_id) {
-                1u32
-            } else {
-                2u32
+            let ox_i = vis_orgs.load(sb);
+            let oy_i = vis_orgs.load(sb + 1u32);
+            let cull_r = if(is_sel != 0u32) { 14.0f32 } else { 2.4f32 };
+            if(gpu_f32_abs(gpu_f32_sub(px_rel, ox_i)) < cull_r and { gpu_f32_abs(gpu_f32_sub(py_rel, oy_i)) < cull_r }) {
+                let is_heal = (meta_i >> 31u32) & 1u32;
+                let lineage_i = gpu_f32_to_u32(gpu_f32_add(vis_orgs.load(sb + 23u32), 0.5f32));
+                let clade_flag = if(highlight_clade_id == 0u32) {
+                    0u32
+                } else if(lineage_i == highlight_clade_id) {
+                    1u32
+                } else {
+                    2u32
+                };
+                let render_flags = (overlay_mode & 15u32) | (is_sel << 4u32) | (clade_flag << 5u32) | (is_heal << 7u32) | (night_q << 8u32);
+                rgb10 = shade_creature_into(
+                    rgb10,
+                    px_rel, py_rel,
+                    ox_i, oy_i,
+                    vis_orgs.load(sb + 4u32), vis_orgs.load(sb + 9u32), vis_orgs.load(sb + 10u32),
+                    vis_orgs.load(sb + 11u32), vis_orgs.load(sb + 12u32), vis_orgs.load(sb + 22u32), vis_orgs.load(sb + 2u32), vis_orgs.load(sb + 3u32),
+                    vis_orgs.load(sb + 14u32), vis_orgs.load(sb + 17u32),
+                    vis_orgs.load(sb + 7u32), vis_orgs.load(sb + 8u32),
+                    vis_orgs.load(sb + 18u32), vis_orgs.load(sb + 19u32), vis_orgs.load(sb + 20u32),
+                    vis_body, si * BODY_NODES,
+                    render_flags, view_w, time_s
+                )
             };
-            let render_flags = (overlay_mode & 15u32) | (is_sel << 4u32) | (clade_flag << 5u32) | (is_heal << 7u32) | (night_q << 8u32);
-            rgb10 = shade_creature_into(
-                rgb10,
-                px_rel, py_rel,
-                vis_orgs.load(sb), vis_orgs.load(sb + 1u32),
-                vis_orgs.load(sb + 4u32), vis_orgs.load(sb + 9u32), vis_orgs.load(sb + 10u32),
-                vis_orgs.load(sb + 11u32), vis_orgs.load(sb + 12u32), vis_orgs.load(sb + 22u32), vis_orgs.load(sb + 2u32), vis_orgs.load(sb + 3u32),
-                vis_orgs.load(sb + 14u32), vis_orgs.load(sb + 17u32),
-                vis_orgs.load(sb + 7u32), vis_orgs.load(sb + 8u32),
-                vis_orgs.load(sb + 18u32), vis_orgs.load(sb + 19u32), vis_orgs.load(sb + 20u32),
-                vis_body, si * BODY_NODES,
-                render_flags, view_w, time_s
-            )
         };
 
         let r = gpu_f32_mul(gpu_f32_from_u32((rgb10 >> 20u32) & 1023u32), 0.000977517f32);
@@ -4830,7 +4938,6 @@ pub fn pelagic_render_frame(
 // =========================================================================
 #[gpu_kernel]
 #[launch_bounds(256, 2)]
-#[fast_math]
 pub fn pelagic_composite_ui(
     ui_ptr: u64,
     fb_ptr: u64,
@@ -4855,28 +4962,45 @@ pub fn pelagic_composite_ui(
             if(ua_i != 0u32) {
                 let pidx = py * width + px;
                 let fb_g: GpuMutSlice<u32> = unsafe { GpuMutSlice::new(fb_ptr, width * height) };
-                let ur = gpu_f32_mul(gpu_f32_from_u32((upx >> 16u32) & 255u32), 0.00392157f32);
-                let ug = gpu_f32_mul(gpu_f32_from_u32((upx >> 8u32) & 255u32), 0.00392157f32);
-                let ub = gpu_f32_mul(gpu_f32_from_u32(upx & 255u32), 0.00392157f32);
                 if(ua_i == 255u32) {
-                    fb_g.set(pidx, pack_pixel(ur, ug, ub, is_bgra))
+                    if(is_bgra != 0u32) {
+                        fb_g.set(pidx, upx)
+                    } else {
+                        let r_u = (upx >> 16u32) & 255u32;
+                        let g_u = (upx >> 8u32) & 255u32;
+                        let b_u = upx & 255u32;
+                        fb_g.set(pidx, (255u32 << 24u32) | (b_u << 16u32) | (g_u << 8u32) | r_u)
+                    }
                 } else {
-                    let inv_a = gpu_f32_sub(1.0f32, gpu_f32_mul(gpu_f32_from_u32(ua_i), 0.00392157f32));
+                    let s2 = FastF16x2::splat(0.00392157f32);
+                    let s1 = f16f(0.00392157f32);
+                    let u_rg = FastF16x2::new(
+                        gpu_f32_from_u32((upx >> 16u32) & 255u32),
+                        gpu_f32_from_u32((upx >> 8u32) & 255u32)
+                    ) * s2;
+                    let ub = f16f(gpu_f32_from_u32(upx & 255u32)) * s1;
+                    let inv_a = FastF16::one() - f16f(gpu_f32_from_u32(ua_i)) * s1;
+                    let inv_a2 = FastF16x2::splat_f16(inv_a);
                     let old_px = fb_g.get(pidx);
-                    let (dr, dg, db) = if(is_bgra != 0u32) {
+                    let (d_rg, db) = if(is_bgra != 0u32) {
                         (
-                            gpu_f32_mul(gpu_f32_from_u32((old_px >> 16u32) & 255u32), 0.00392157f32),
-                            gpu_f32_mul(gpu_f32_from_u32((old_px >> 8u32) & 255u32), 0.00392157f32),
-                            gpu_f32_mul(gpu_f32_from_u32(old_px & 255u32), 0.00392157f32)
+                            FastF16x2::new(
+                                gpu_f32_from_u32((old_px >> 16u32) & 255u32),
+                                gpu_f32_from_u32((old_px >> 8u32) & 255u32)
+                            ) * s2,
+                            f16f(gpu_f32_from_u32(old_px & 255u32)) * s1
                         )
                     } else {
                         (
-                            gpu_f32_mul(gpu_f32_from_u32(old_px & 255u32), 0.00392157f32),
-                            gpu_f32_mul(gpu_f32_from_u32((old_px >> 8u32) & 255u32), 0.00392157f32),
-                            gpu_f32_mul(gpu_f32_from_u32((old_px >> 16u32) & 255u32), 0.00392157f32)
+                            FastF16x2::new(
+                                gpu_f32_from_u32(old_px & 255u32),
+                                gpu_f32_from_u32((old_px >> 8u32) & 255u32)
+                            ) * s2,
+                            f16f(gpu_f32_from_u32((old_px >> 16u32) & 255u32)) * s1
                         )
                     };
-                    fb_g.set(pidx, pack_pixel(gpu_f32_fma(dr, inv_a, ur), gpu_f32_fma(dg, inv_a, ug), gpu_f32_fma(db, inv_a, ub), is_bgra))
+                    let o_rg = d_rg.fma(inv_a2, u_rg);
+                    fb_g.set(pidx, pack_pixel(o_rg.lo(), o_rg.hi(), db.fma(inv_a, ub).to_f32(), is_bgra))
                 };
             };
         };
@@ -5726,6 +5850,8 @@ fn pelagic_main() / {std::host::Console, std::host::Process, std::host::ProcessA
     let mut cli_world_size: i32 = 1i32;  // 0=Small(3.8k), 1=Medium(15.4k default), 2=Large(34.6k), 3=Mega(66.6k)
     let mut cli_world_style: i32 = 0i32; // 0=Archipelago(default), 1=Atolls, 2=Open Sea
 
+    let mut start_w: u32 = WIN_W;
+    let mut start_h: u32 = WIN_H;
     let mut ai = 1usize;
     loop {
         if(ai >= argv.len()) { break(()) };
@@ -5792,13 +5918,19 @@ fn pelagic_main() / {std::host::Console, std::host::Process, std::host::ProcessA
         else if(a == "--dump-ppm" and { ai + 1 < argv.len() }) {
             ai = ai + 1;
             dump_path = String::from(argv[ai].as_str())
+        }
+        else if(a == "--res" and { ai + 2 < argv.len() }) {
+            ai = ai + 1; let pw = argv[ai].as_str().parse_int() else { 1440i64 };
+            ai = ai + 1; let ph = argv[ai].as_str().parse_int() else { 864i64 };
+            start_w = if(pw > 320i64) { pw as u32 } else { 320u32 };
+            start_h = if(ph > 240i64) { ph as u32 } else { 240u32 }
         } else { () };
         ai = ai + 1
     };
 
     println("Pelagic Observatory 3.0 — 100% Pure Glorious (covey_ui + gpu_present + Tree 3.0 + SQLite/Zstd)");
 
-    let prc = gpu_present::present_init(WIN_W, WIN_H, if(headless) { 1i32 } else { 0i32 }, "Pelagic");
+    let prc = gpu_present::present_init_ex(start_w, start_h, if(headless) { 1i32 } else { 0i32 }, "Pelagic", 16u32);
     if(prc != 0i32) { eprintln(("Presenter init failed: " + prc as i64).as_str()); exit(1i32) };
 
     let mut cur_w: u32 = gpu_present::fb_width();
