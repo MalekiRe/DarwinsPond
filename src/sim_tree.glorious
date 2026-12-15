@@ -377,12 +377,12 @@ fn sin_f64_to_f32(x_in: f64) -> f32 {
 }
 
 #[inline(always)]
-fn sin_f32(x: f32) -> f32 {
+pub fn sin_f32(x: f32) -> f32 {
     sin_f64_to_f32(x as f64)
 }
 
 #[inline(always)]
-fn cos_f32(x: f32) -> f32 {
+pub fn cos_f32(x: f32) -> f32 {
     sin_f64_to_f32((x as f64) + 1.57079632679489661923)
 }
 
@@ -739,12 +739,13 @@ pub fn seed_body_plan_at(
         body_buf[body_off + 1usize] = pack_node(0u32, 0u32,  0u32,  l_tail, r_tail, 0u32, 0u32);
         body_buf[body_off + 2usize] = pack_node(0u32, 1u32,  32u32, 9u32,  8u32, 0u32, 1u32);
         body_buf[body_off + 3usize] = pack_node(0u32, 3u32,  a_eye, l_eye, 5u32, 1u32, 0u32);
-        if(((h >> 25u32) & 1u32) != 0u32) {
-            body_buf[body_off + 4usize] = pack_node(0u32, 0u32, 46u32 + ((h >> 26u32) & 7u32), 9u32 + ((h >> 29u32) & 3u32), 4u32, 1u32, 1u32)
+        // Starter Brood/Egg Sac (Tissue 6) so primordial lineages can actually reproduce!
+        body_buf[body_off + 4usize] = pack_node(0u32, 6u32,  10u32 + ((h >> 25u32) & 7u32), 4u32 + ((h >> 28u32) & 5u32), 4u32 + ((h >> 22u32) & 4u32), 0u32, 0u32);
+        if(((h >> 24u32) & 1u32) != 0u32) {
+            body_buf[body_off + 5usize] = pack_node(0u32, 0u32, 46u32 + ((h >> 26u32) & 7u32), 9u32 + ((h >> 29u32) & 3u32), 4u32, 1u32, 1u32)
         } else {
-            body_buf[body_off + 4usize] = pack_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32)
+            body_buf[body_off + 5usize] = pack_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32)
         };
-        body_buf[body_off + 5usize] = pack_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32);
         body_buf[body_off + 6usize] = pack_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32);
         body_buf[body_off + 7usize] = pack_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32);
 
@@ -767,22 +768,32 @@ pub fn seed_body_plan_at(
                 if(is_act) {
                     act_mask = act_mask | (1u32 << ku);
                     let tis = (nd >> 3u32) & 7u32;
+                    let ang_rel = ((((nd >> 6u32) & 63u32) as f32) - 32.0f32) * 0.098175f32;
+                    let ca = cos_f32(ang_rel);
+                    let sa = f32::abs(sin_f32(ang_rel));
                     let len = 0.18f32 + (((nd >> 12u32) & 31u32) as f32) * 0.024f32;
                     let rad = 0.09f32 + (((nd >> 17u32) & 31u32) as f32) * 0.011f32;
                     let sym = if(ku > 0u32 and { ((nd >> 22u32) & 1u32) != 0u32 }) { 2.0f32 } else { 1.0f32 };
                     let vol = len * rad * (rad + 0.12f32) * sym;
                     tot_v = tot_v + vol;
-                    if(tis == 0u32) { v_mus = v_mus + vol }
-                    else if(tis == 1u32) { v_dig = v_dig + vol }
-                    else if(tis == 2u32) { v_arm = v_arm + vol }
+                    if(tis == 0u32) {
+                        let rear_w = maxf(0.0f32, 0.0f32 - ca) * 0.65f32 + 0.70f32;
+                        let lat_w  = sa * 0.35f32;
+                        v_mus = v_mus + vol * (rear_w + lat_w)
+                    } else if(tis == 1u32) {
+                        let fwd_w = if(ku == 0u32) { 0.85f32 } else { maxf(0.0f32, ca) * 0.85f32 + 0.45f32 };
+                        v_dig = v_dig + vol * fwd_w
+                    } else if(tis == 2u32) { v_arm = v_arm + vol }
                     else if(tis == 3u32) { v_sen = v_sen + vol }
                     else if(tis == 4u32) { v_sto = v_sto + vol }
-                    else if(tis == 5u32) { v_ven = v_ven + vol }
-                    else { () }
+                    else if(tis == 5u32) {
+                        let ven_w = maxf(0.0f32, ca) * 0.25f32 + 0.90f32;
+                        v_ven = v_ven + vol * ven_w
+                    } else { () }
                 };
             };
             org_buf[org_off + 12usize] = clampf(0.38f32 + tot_v * 1.15f32, 0.42f32, 1.38f32);
-            org_buf[org_off + 13usize] = clampf(0.18f32 + v_mus * 3.80f32, 0.18f32, 1.55f32);
+            org_buf[org_off + 13usize] = clampf(v_mus * 5.20f32, 0.0f32, 1.55f32);
             org_buf[org_off + 15usize] = clampf((v_arm / (tot_v + 0.05f32)) * 1.85f32, 0.0f32, 1.0f32);
             org_buf[org_off + 16usize] = clampf(v_dig * 3.60f32, 0.0f32, 1.0f32);
             org_buf[org_off + 17usize] = clampf(v_ven * 4.20f32, 0.0f32, 1.0f32);
@@ -812,20 +823,22 @@ pub fn seed_luca_body_plan_at(
     if(body_off + 8usize <= Vec::len(body_buf)) {
         let h = pcg32(seed);
 
-        body_buf[body_off]          = pack_node(0u32, 1u32, 32u32,  8u32, 9u32, 0u32, 0u32);
-        body_buf[body_off + 1usize] = pack_node(0u32, 0u32,  0u32, 13u32, 5u32, 0u32, 0u32);
-        body_buf[body_off + 2usize] = pack_node(0u32, 3u32, 40u32,  5u32, 4u32, 1u32, 0u32);
-        body_buf[body_off + 3usize] = pack_node(7u32, 0u32, 32u32,  8u32, 6u32, 0u32, 0u32);
-        body_buf[body_off + 4usize] = pack_node(7u32, 0u32, 32u32,  8u32, 6u32, 0u32, 0u32);
-        body_buf[body_off + 5usize] = pack_node(7u32, 0u32, 32u32,  8u32, 6u32, 0u32, 0u32);
-        body_buf[body_off + 6usize] = pack_node(7u32, 0u32, 32u32,  8u32, 6u32, 0u32, 0u32);
-        body_buf[body_off + 7usize] = pack_node(7u32, 0u32, 32u32,  8u32, 6u32, 0u32, 0u32);
+        // Minimalist viable LUCA: Digestive core + Muscle tail + Bilateral Sensor eyes + small Brood sac!
+        body_buf[body_off]          = pack_node(0u32, 1u32, 32u32, 10u32, 10u32, 0u32, 0u32);
+        body_buf[body_off + 1usize] = pack_node(0u32, 0u32,  0u32, 13u32,  5u32, 0u32, 0u32);
+        body_buf[body_off + 2usize] = pack_node(0u32, 3u32, 40u32,  5u32,  4u32, 1u32, 0u32);
+        body_buf[body_off + 3usize] = pack_node(0u32, 6u32, 12u32,  4u32,  5u32, 0u32, 0u32);
+        body_buf[body_off + 4usize] = pack_node(7u32, 0u32, 32u32,  8u32,  6u32, 0u32, 0u32);
+        body_buf[body_off + 5usize] = pack_node(7u32, 0u32, 32u32,  8u32,  6u32, 0u32, 0u32);
+        body_buf[body_off + 6usize] = pack_node(7u32, 0u32, 32u32,  8u32,  6u32, 0u32, 0u32);
+        body_buf[body_off + 7usize] = pack_node(7u32, 0u32, 32u32,  8u32,  6u32, 0u32, 0u32);
 
         body_set_uids_at(body_buf, body_off, h | 1u32, 0u32);
 
         if(org_off + 24usize <= Vec::len(org_buf)) {
             let mut tot_v = 0.0f32;
             let mut v_mus = 0.0f32;
+            let mut v_dig = 0.0f32;
             let mut act_mask = 1u32;
             for(0usize..8usize) { k =>
                 let ku = k as u32;
@@ -847,15 +860,18 @@ pub fn seed_luca_body_plan_at(
                         let rear_w = maxf(0.0f32, 0.0f32 - ca) * 0.65f32 + 0.70f32;
                         let lat_w  = sa * 0.35f32;
                         v_mus = v_mus + vol * (rear_w + lat_w)
-                    };
+                    } else if(tis == 1u32) {
+                        let fwd_w = if(ku == 0u32) { 0.85f32 } else { maxf(0.0f32, ca) * 0.85f32 + 0.45f32 };
+                        v_dig = v_dig + vol * fwd_w
+                    } else { () }
                 };
             };
 
             org_buf[org_off + 12usize] = clampf(0.38f32 + tot_v * 1.15f32, 0.42f32, 1.38f32);
-            org_buf[org_off + 13usize] = clampf(0.18f32 + v_mus * 3.45f32, 0.18f32, 1.55f32);
+            org_buf[org_off + 13usize] = clampf(v_mus * 5.20f32, 0.0f32, 1.55f32);
             org_buf[org_off + 14usize] = 0.08f32;
             org_buf[org_off + 15usize] = 0.0f32;
-            org_buf[org_off + 16usize] = 0.08f32;
+            org_buf[org_off + 16usize] = clampf(v_dig * 3.60f32, 0.0f32, 1.0f32);
             org_buf[org_off + 17usize] = 0.0f32;
 
             let hc = pcg32(h ^ 1367130551u32);

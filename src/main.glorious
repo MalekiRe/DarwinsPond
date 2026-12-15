@@ -112,12 +112,13 @@ fn f32f(x: f32) -> FastF32 { FastF32::new(x) }
 #[inline(always)]
 fn f16f(x: f32) -> FastF16 { FastF16::new(x) }
 
-// Zero-SFU C1-smooth periodic wave in [-1, 1] (replaces expensive sin/cos SFU stalls in 16M-pixel caustics!)
+// Zero-SFU C1-smooth periodic wave in [-1, 1] (signed i32 floor -> safe for negative & huge inputs!)
 #[inline(always)]
 fn fast_wave(x: FastF32) -> FastF32 {
-    let shifted = x.fma(f32f(0.15915494f32), f32f(64.0f32));
-    let fl = gpu_f32_from_u32(gpu_f32_to_u32(shifted.get()));
-    let frac = shifted - f32f(fl);
+    let t = x * f32f(0.15915494f32);
+    let fl0 = gpu_f32_from_i32(gpu_f32_to_i32(t.get()));
+    let fl  = if(t.get() < fl0) { gpu_f32_sub(fl0, 1.0f32) } else { fl0 };
+    let frac = (t - f32f(fl)).clamp(FastF32::zero(), FastF32::one());
     let tri = (frac - f32f(0.5f32)).abs() * f32f(4.0f32) - f32f(1.0f32);
     tri * (f32f(2.0f32) - tri.abs())
 }
@@ -577,12 +578,14 @@ fn step_swimmer_kinematics(
     let flex = f32f(1.0f32) - f32f(armor) * f32f(0.55f32);
     let mass_inv = f32f(1.0f32) / ((f32f(0.45f32) + f32f(body_scale)) * f32f(armor).fma(f32f(0.85f32), f32f(1.0f32)));
 
-    // Unified dt=0.08 kinematics step (equivalent to two 0.04 sub-steps -> 2x faster kinematics!)
-    let nj0 = f32f(prev_j0).lerp(f32f(a0) * f32f(0.82f32) * flex, f32f(0.52f32)).get();
+    // Unified dt=0.08 kinematics step (strictly Muscle-gated: fin_size == 0 => pure passive drifter!)
+    let mus_act = (f32f(fin_size) * f32f(2.4f32)) / (f32f(fin_size) + f32f(0.25f32));
+    let mus_u   = mus_act.min(FastF32::one());
+    let nj0 = f32f(prev_j0).lerp(f32f(a0) * f32f(0.82f32) * flex * mus_u, f32f(0.52f32)).get();
     let nj1 = f32f(prev_j1).lerp(f32f(prev_j0), f32f(0.60f32)).get();
 
     let stroke = (f32f(nj0) - f32f(prev_j0)).abs() + (f32f(nj1) - f32f(prev_j1)).abs() * f32f(1.5f32);
-    let thrust = (f32f(a2).abs().fma(f32f(fin_size) * f32f(0.48f32), stroke * f32f(4.1f32))
+    let thrust = (f32f(a2).abs().fma(f32f(fin_size) * f32f(0.55f32), stroke * f32f(4.1f32) * mus_act.min(f32f(1.25f32)))
         * (f32f(0.6f32) + f32f(body_scale)) * mass_inv * f32f(agil)).get();
 
     let rel_u = f32f(vx0) - f32f(fl_u);
@@ -631,7 +634,7 @@ fn step_swimmer_kinematics(
         };
     };
 
-    let turn_pow = (f32f(1.8f32) + f32f(fin_size) * f32f(1.1f32)) * flex * f32f(agil);
+    let turn_pow = (mus_u * f32f(1.8f32) + f32f(fin_size) * f32f(1.1f32)) * flex * f32f(agil);
     let navel = (f32f(a1).fma(turn_pow, f32f(nj0) * f32f(0.5f32)) * f32f(0.80f32)).get();
     let nhdg = f32f(navel).fma(dt_f, f32f(hdg0)).get();
 
@@ -722,15 +725,19 @@ fn step_living_metabolism(
     let ci = cell_idx(gpu_f32_to_u32(clamp_f32(ox, 0.0f32, 31.0f32)), gpu_f32_to_u32(clamp_f32(oy, 0.0f32, 31.0f32)));
     let alg_here = alg_buf.load(ci);
     let bld_here = bld_buf.load(ci);
-    // Digestion 2.0: size/storage-scaled stomach capacity + bite-size chunk blending + N8 acid throttle!
-    let max_gut = gpu_f32_max(0.35f32, gpu_f32_mul(eff_scale, gpu_f32_fma(stor_cap, 0.65f32, 1.25f32)));
+    // Digestion 2.0 (strict Tissue 1 gating: jaw == 0 => ZERO stomach, ZERO intake, ZERO digestion, ZERO acid!)
+    let dig_cap = if(jaw > 0.0001f32) {
+        gpu_f32_div(gpu_f32_mul(jaw, 2.2f32), gpu_f32_add(jaw, 0.16f32))
+    } else { 0.0f32 };
+    let max_gut = gpu_f32_mul(gpu_f32_mul(eff_scale, dig_cap), gpu_f32_fma(stor_cap, 0.55f32, 0.85f32));
     let mut gut_tot = gpu_f32_add(gut_p0, gut_m0);
     let free_gut0 = gpu_f32_max(0.0f32, gpu_f32_sub(max_gut, gut_tot));
-    // Open-mouth continuous algae grazing boost (`jaw_open > 0.12`)!
+    let intake_m = gpu_f32_min(dig_cap, 1.35f32);
+    // Open-mouth continuous algae grazing boost (`jaw_open > 0.12`), strictly gated by Tissue 1!
     let graze_boost = if(jaw_open > 0.12f32) { gpu_f32_fma(jaw_open, 0.45f32, 1.0f32) } else { 1.0f32 };
-    let graze = gpu_f32_min(free_gut0, gpu_f32_min(alg_here, gpu_f32_mul(gpu_f32_mul(0.022f32, graze_boost), gpu_f32_sub(1.06f32, gpu_f32_mul(diet, 0.90f32)))));
+    let graze = gpu_f32_min(free_gut0, gpu_f32_min(alg_here, gpu_f32_mul(gpu_f32_mul(gpu_f32_mul(0.024f32, intake_m), graze_boost), gpu_f32_sub(1.06f32, gpu_f32_mul(diet, 0.90f32)))));
     let free_gut1 = gpu_f32_max(0.0f32, gpu_f32_sub(free_gut0, graze));
-    let scavenge = gpu_f32_min(free_gut1, gpu_f32_min(bld_here, gpu_f32_mul(0.16f32, gpu_f32_add(0.08f32, diet))));
+    let scavenge = gpu_f32_min(free_gut1, gpu_f32_min(bld_here, gpu_f32_mul(gpu_f32_mul(0.16f32, intake_m), gpu_f32_add(0.08f32, diet))));
     let free_gut2 = gpu_f32_max(0.0f32, gpu_f32_sub(free_gut1, scavenge));
     let meat_add = gpu_f32_min(meat_in, free_gut2);
     let meat_ovf = gpu_f32_sub(meat_in, meat_add);
@@ -768,11 +775,11 @@ fn step_living_metabolism(
     let gp1 = gpu_f32_add(gut_p0, graze);
     let gm1 = gpu_f32_add(gut_m0, gpu_f32_add(meat_add, scavenge));
     let sa_factor   = gpu_f32_div(1.0f32, gpu_f32_fma(chunk_sz, 1.45f32, 0.55f32));
-    let organ_boost = gpu_f32_fma(jaw, 0.65f32, 0.80f32);
-    let acid_drive  = if(n8_acid > -0.15f32) {
+    let organ_boost = dig_cap;
+    let acid_drive  = if(jaw > 0.0001f32 and { n8_acid > -0.15f32 }) {
         clamp_f32(gpu_f32_mul(gpu_f32_add(n8_acid, 0.15f32), 0.8695652f32), 0.0f32, 1.0f32)
     } else { 0.0f32 };
-    let acid_rate   = gpu_f32_fma(acid_drive, 1.65f32, 0.18f32);
+    let acid_rate   = if(jaw > 0.0001f32) { gpu_f32_fma(acid_drive, 1.70f32, 0.10f32) } else { 0.0f32 };
     let acid_eff    = gpu_f32_sub(1.0f32, gpu_f32_mul(0.24f32, gpu_f32_mul(acid_drive, acid_drive)));
     let dig_base    = gpu_f32_mul(gpu_f32_mul(sa_factor, organ_boost), acid_rate);
     // Material toughness: cellulose plant = 0.74, soft meat = 1.18
@@ -852,7 +859,7 @@ fn step_living_metabolism(
     let rsig = gpu_f32_sub(e_gain, gpu_f32_fma(dmg_in, 2.0f32, tot_basal));
     let mut ne = gpu_f32_sub(gpu_f32_add(energy0, e_gain), gpu_f32_add(tot_basal, dmg_in));
     // Storage tissue (`tis == 4`) scales max energy capacity proportionally to current eff_scale!
-    let max_e = gpu_f32_mul(eff_scale, gpu_f32_fma(stor_cap, 1.85f32, 1.75f32));
+    let max_e = gpu_f32_mul(eff_scale, gpu_f32_fma(stor_cap, 2.35f32, 1.15f32));
     if(ne > max_e) { ne = max_e };
 
     // Brain-Controlled Active Healing (N5): pays flat tax + fuel ONLY when N5 > 0 (pure fight-or-flight!)
@@ -902,7 +909,7 @@ fn step_living_metabolism(
     } else {
         vt_buf.store(kb, ox); vt_buf.store(kb + 1u32, oy);
         vt_buf.store(kb + 2u32, vx); vt_buf.store(kb + 3u32, vy);
-        let gut_full_frac = clamp_f32(gpu_f32_div(rem_gut, max_gut), 0.0f32, 1.0f32);
+        let gut_full_frac = if(max_gut > 0.001f32) { clamp_f32(gpu_f32_div(rem_gut, max_gut), 0.0f32, 1.0f32) } else { 0.0f32 };
         let thrust = step_swimmer_kinematics(
             terrain_ro, u_buf, v_buf, vt_buf, u_base_off, v_base_off,
             bid, org_id, a0, a1, a2, jaw_open, eff_scale, fin_size, armor, jaw, gut_full_frac, dt, inject_wake, sim_flags,
@@ -1166,36 +1173,38 @@ fn step_contacts_and_predation(
                                 gpu_f32_abs(gpu_f32_sub(diet, ot_diet)),
                                 gpu_f32_mul(gpu_f32_add(gpu_f32_abs(gpu_f32_sub(armor, ot_arm)), gpu_f32_abs(gpu_f32_sub(jaw, ot_jaw))), 0.6f32)
                             );
-                            // Option 1 Sexual Selection: when SIM_FLAG_SEXUAL ON, neighbor j must ALSO have N4 ON & e_j > 0.35*max_e_j!
+                            // Strict Brood-gated mating: sterile (Brood-less) neighbors have mate_state == 0.0 and cannot mate!
+                            // When SIM_FLAG_SEXUAL ON, neighbor j must ALSO have N4 ON & e_j > 0.35*max_e_j (mate_state == 1.0)!
+                            let mate_state = ut_buf.load(768u32 + j * 4u32 + 1u32);
                             let mate_consent = if((sim_flags & SIM_FLAG_SEXUAL) != 0u32) {
-                                ut_buf.load(768u32 + j * 4u32 + 1u32) > 0.5f32
+                                mate_state > 0.75f32
                             } else {
-                                true
+                                mate_state > 0.25f32
                             };
-                            if(mate_consent and { gdist < 0.34f32 } and { energy > gpu_f32_mul(body_scale, 0.85f32) }) {
+                            if(mate_consent and { gdist < 0.34f32 } and { energy > gpu_f32_mul(body_scale, 0.75f32) }) {
                                 found_mate = j
                             };
                         };
 
-                        // Dual-Mode Actuated Jaws (a3 Open = Continuous Scrape/Nibble + Closing Stroke = Heavy jaw^2 Snap!)
-                        if(tot_bp > 0.0f32 and { dist < gpu_f32_add(min_d, 1.35f32) }) {
+                        // Dual-Mode Actuated Jaws (strict Tissue 1 gating: jaw == 0 => ZERO biting of prey, corpses, or eggs!)
+                        if(jaw > 0.001f32 and { tot_bp > 0.0f32 } and { dist < gpu_f32_add(min_d, 1.35f32) }) {
                             let align = gpu_f32_fma(nx, ch, gpu_f32_mul(ny, sh));
                             if(align > 0.05f32) {
                                 let ot_e = gpu_f32_max(0.0f32, ut_buf.load(jb + 5u32));
                                 let dmg = if(ot_is_corpse) {
-                                    // Scavenging a drifting corpse: soft decomposing flesh
-                                    let eff_jaw = gpu_f32_max(jaw, 0.28f32);
+                                    // Scavenging a drifting corpse: soft decomposing flesh, strictly requires Tissue 1 mouth!
+                                    let soft_j = gpu_f32_div(gpu_f32_mul(jaw, 1.85f32), gpu_f32_add(jaw, 0.22f32));
                                     let arm_m = gpu_f32_sub(1.0f32, gpu_f32_mul(ot_arm, 0.12f32));
                                     let bp_c = gpu_f32_fma(snap_p, 1.45f32, gpu_f32_mul(nibble_p, 1.85f32));
-                                    let raw_b = gpu_f32_mul(gpu_f32_mul(eff_jaw, body_scale), bp_c);
+                                    let raw_b = gpu_f32_mul(gpu_f32_mul(soft_j, body_scale), bp_c);
                                     gpu_f32_min(gpu_f32_mul(raw_b, arm_m), ot_e)
                                 } else if(ot_is_egg) {
-                                    // Eating a physical drifting egg: rich nutrient burst, zero armor!
-                                    let eff_jaw = gpu_f32_max(jaw, 0.26f32);
+                                    // Eating a physical drifting egg: rich nutrient burst, strictly requires Tissue 1 mouth!
+                                    let soft_j = gpu_f32_div(gpu_f32_mul(jaw, 1.85f32), gpu_f32_add(jaw, 0.22f32));
                                     let bp_e = gpu_f32_fma(snap_p, 1.85f32, gpu_f32_mul(nibble_p, 2.10f32));
-                                    let raw_b = gpu_f32_mul(gpu_f32_mul(eff_jaw, body_scale), bp_e);
+                                    let raw_b = gpu_f32_mul(gpu_f32_mul(soft_j, body_scale), bp_e);
                                     gpu_f32_min(raw_b, ot_e)
-                                } else if(jaw > 0.05f32) {
+                                } else {
                                     // Living contact: closing snap punches through Armor; open mouth scrapes gently!
                                     let rvx = gpu_f32_sub(vx, ut_buf.load(jb + 2u32));
                                     let rvy = gpu_f32_sub(vy, ut_buf.load(jb + 3u32));
@@ -1208,7 +1217,7 @@ fn step_contacts_and_predation(
                                     let kin_m    = gpu_f32_mul(gpu_f32_fma(close_v, 0.65f32, 1.25f32), gpu_f32_fma(rear, 0.45f32, 1.0f32));
                                     let raw_b    = gpu_f32_mul(gpu_f32_mul(body_scale, eff_imp), kin_m);
                                     gpu_f32_min(raw_b, ot_e)
-                                } else { 0.0f32 };
+                                };
 
                                 if(dmg > 0.004f32) {
                                     // Exact mass conservation: 88% swallowed into gut_m + 12% spilled as carrion/blood plume = 100%!
@@ -1846,8 +1855,8 @@ fn compute_body_stats_into_org(
                 let lat_w  = gpu_f32_mul(sa, 0.35f32);
                 v_mus = gpu_f32_fma(vol, gpu_f32_add(rear_w, lat_w), v_mus)
             } else if(tis == 1u32) {
-                // Positional digestive mechanics: forward mouth nodes boost jaw reach & bite power!
-                let fwd_w = if(k == 0u32) { 0.55f32 } else { gpu_f32_fma(gpu_f32_max(0.0f32, ca), 0.85f32, 0.45f32) };
+                // Positional digestive mechanics: digestive core (k==0) + forward mouth nodes boost gut & bite power!
+                let fwd_w = if(k == 0u32) { 0.85f32 } else { gpu_f32_fma(gpu_f32_max(0.0f32, ca), 0.85f32, 0.45f32) };
                 v_dig = gpu_f32_fma(vol, fwd_w, v_dig)
             } else if(tis == 2u32) {
                 v_arm = gpu_f32_add(v_arm, vol)
@@ -1858,7 +1867,8 @@ fn compute_body_stats_into_org(
         };
     };
     let sc = clamp_f32(gpu_f32_fma(tot_v, 1.15f32, 0.38f32), 0.42f32, 1.38f32);
-    let fn_s = clamp_f32(gpu_f32_fma(v_mus, 3.45f32, 0.18f32), 0.18f32, 1.55f32);
+    // Strict Muscle gating: ZERO Muscle tissue => fin_size == 0.0 (pure passive drifter!)
+    let fn_s = clamp_f32(gpu_f32_mul(v_mus, 5.20f32), 0.0f32, 1.55f32);
     let ar = clamp_f32(gpu_f32_mul(gpu_f32_div(v_arm, gpu_f32_add(tot_v, 0.05f32)), 1.85f32), 0.0f32, 1.0f32);
     let jw = clamp_f32(gpu_f32_mul(v_dig, 3.60f32), 0.0f32, 1.0f32);
     let tx = clamp_f32(gpu_f32_mul(v_ven, 4.20f32), 0.0f32, 1.0f32);
@@ -2377,7 +2387,7 @@ fn apply_mate_gamete_donation(
 ) -> f32 {
     let don = vt_buf.load(org_id);
     if(don > 0.0f32) {
-        let max_e_m = gpu_f32_mul(eff_scale, gpu_f32_fma(gpu_unpack_f16x2_hi(fin_stor), 1.85f32, 1.75f32));
+        let max_e_m = gpu_f32_mul(eff_scale, gpu_f32_fma(gpu_unpack_f16x2_hi(fin_stor), 2.35f32, 1.15f32));
         let floor_e = gpu_f32_mul(max_e_m, 0.25f32);
         if(energy > floor_e) {
             gpu_f32_max(floor_e, gpu_f32_sub(energy, don))
@@ -2416,15 +2426,19 @@ fn compute_sensory_pi(
     let stor_cap  = gpu_unpack_f16x2_hi(fin_stor);
     let fl_u = sample_bilerp_smem(u_buf, ox, oy);
     let fl_v = sample_bilerp_smem(v_buf, ox, oy);
-    let vis_acq = gpu_f32_fma(sens_gain, 0.45f32, 0.78f32);
+    // Strict Vision gating: ZERO Tissue 3 Sensor => completely blind (i0..i3, i15 == 0), with low-grade chemical scent & touch!
+    let has_eyes = sens_gain > 0.0001f32;
+    let vis_acq  = if(has_eyes) { clamp_f32(gpu_f32_fma(sens_gain, 0.85f32, 0.35f32), 0.35f32, 1.25f32) } else { 0.0f32 };
+    let chem_acq = gpu_f32_fma(sens_gain, 0.90f32, 0.25f32); // low-grade chemical scent (0.25x) even without Sensor tissue!
+    let flow_acq = gpu_f32_fma(sens_gain, 0.70f32, 0.35f32);
     let i0 = gpu_f32_tanh(gpu_f32_mul(vis_r, gpu_f32_mul(0.35f32, vis_acq)));
     let i1 = gpu_f32_tanh(gpu_f32_mul(vis_g, gpu_f32_mul(0.30f32, vis_acq)));
     let i2 = gpu_f32_tanh(gpu_f32_mul(vis_b, gpu_f32_mul(0.35f32, vis_acq)));
     let i3 = gpu_f32_tanh(gpu_f32_mul(vis_s, gpu_f32_mul(0.35f32, vis_acq)));
-    let i4 = gpu_f32_tanh(gpu_f32_fma(fl_u, ch, gpu_f32_mul(fl_v, sh)));
-    let i5 = gpu_f32_tanh(gpu_f32_sub(gpu_f32_mul(fl_v, ch), gpu_f32_mul(fl_u, sh)));
+    let i4 = gpu_f32_tanh(gpu_f32_mul(gpu_f32_fma(fl_u, ch, gpu_f32_mul(fl_v, sh)), flow_acq));
+    let i5 = gpu_f32_tanh(gpu_f32_mul(gpu_f32_sub(gpu_f32_mul(fl_v, ch), gpu_f32_mul(fl_u, sh)), flow_acq));
     // i6: Size-normalized Energy in [-1..+1] (both tiny larvae and giant Storage whales read -1=starving, +1=full!)
-    let max_e = gpu_f32_max(0.05f32, gpu_f32_mul(eff_scale, gpu_f32_fma(stor_cap, 1.85f32, 1.75f32)));
+    let max_e = gpu_f32_max(0.05f32, gpu_f32_mul(eff_scale, gpu_f32_fma(stor_cap, 2.35f32, 1.15f32)));
     let i6 = gpu_f32_fma(clamp_f32(gpu_f32_div(energy, max_e), 0.0f32, 1.0f32), 2.0f32, -1.0f32);
     let ph_slot = 768u32 + org_id * 4u32 + 3u32;
     let phero_s = if(refresh_phero != 0u32) {
@@ -2435,8 +2449,8 @@ fn compute_sensory_pi(
     } else {
         ut_buf.load(ph_slot)
     };
-    // i7: Pure Blood / Carrion scent (cleanly decoupled from social pheromone i12!)
-    let i7 = gpu_f32_tanh(gpu_f32_mul(sample_bilerp_smem(bld_buf, ox, oy), 2.8f32));
+    // i7: Pure Blood / Carrion scent (low-grade chemical scent when sensorless, sharpened by Tissue 3!)
+    let i7 = gpu_f32_tanh(gpu_f32_mul(sample_bilerp_smem(bld_buf, ox, oy), gpu_f32_mul(2.8f32, chem_acq)));
     // pi2 (i8..i11): Interoceptive Senses
     let cur_mat = ls_cur_mat(life_state);
     let i8  = clamp_f32(ls_wear(life_state), 0.0f32, 1.0f32);
@@ -2446,13 +2460,17 @@ fn compute_sensory_pi(
     let sun_val = sun_cycle_val(tick_start, sim_flags);
     let i11 = clamp_f32(gpu_f32_mul(gpu_f32_sub(sun_val, 0.76f32), 4.1666667f32), -1.0f32, 1.0f32);
     // pi3 (i12..i15): 4 NEW Senses (Pure Pheromone, Stomach Fullness, Chunk Coarseness, Visual Kin Match!)
-    let i12 = gpu_f32_tanh(gpu_f32_mul(phero_s, 1.6f32));
+    let i12 = gpu_f32_tanh(gpu_f32_mul(phero_s, gpu_f32_mul(1.6f32, chem_acq)));
+    let jaw_s = ut_buf.load(ub + 10u32);
+    let dig_cap_s = if(jaw_s > 0.0001f32) {
+        gpu_f32_div(gpu_f32_mul(jaw_s, 2.2f32), gpu_f32_add(jaw_s, 0.16f32))
+    } else { 0.0f32 };
     let gut_tot = gpu_f32_add(gpu_unpack_f16x2_lo(gut_pm), gpu_unpack_f16x2_hi(gut_pm));
-    let max_gut = gpu_f32_max(0.35f32, gpu_f32_mul(eff_scale, gpu_f32_fma(stor_cap, 0.65f32, 1.25f32)));
-    let i13 = clamp_f32(gpu_f32_div(gut_tot, max_gut), 0.0f32, 1.0f32);
-    let i14 = clamp_f32(gpu_f32_mul(gpu_f32_from_u32((w9_state >> 24u32) & 127u32), 0.007874016f32), 0.0f32, 1.0f32);
+    let max_gut = gpu_f32_mul(gpu_f32_mul(eff_scale, dig_cap_s), gpu_f32_fma(stor_cap, 0.55f32, 0.85f32));
+    let i13 = if(max_gut > 0.001f32) { clamp_f32(gpu_f32_div(gut_tot, max_gut), 0.0f32, 1.0f32) } else { 0.0f32 };
+    let i14 = if(max_gut > 0.001f32) { clamp_f32(gpu_f32_mul(gpu_f32_from_u32((w9_state >> 24u32) & 127u32), 0.007874016f32), 0.0f32, 1.0f32) } else { 0.0f32 };
     let vis_mag = gpu_f32_max(gpu_f32_abs(vis_s), gpu_f32_add(vis_r, vis_b));
-    let i15 = if(vis_mag > 0.05f32) {
+    let i15 = if(has_eyes and { vis_mag > 0.05f32 }) {
         let v_inv = gpu_f32_div(1.0f32, gpu_f32_max(gpu_f32_max(vis_r, vis_g), gpu_f32_max(vis_b, 0.25f32)));
         let vr_n = gpu_f32_mul(vis_r, v_inv);
         let vg_n = gpu_f32_mul(vis_g, v_inv);
@@ -2495,12 +2513,17 @@ fn check_repro_eligible(
         if(cur_mat < repro_min) {
             0u32
         } else {
-            let base_req = if(my_mate < 64u32) { gpu_f32_mul(eff_scale, 1.05f32) } else { gpu_f32_mul(eff_scale, 1.32f32) };
-            let req_e = if((sim_flags & SIM_FLAG_EGGS) != 0u32) {
-                let bf = body_brood_frac(body_g, gid);
-                gpu_f32_mul(base_req, gpu_f32_fma(bf, 0.44f32, 0.76f32))
-            } else { base_req };
-            if(energy >= req_e) { 1u32 } else { 0u32 }
+            // Strict Tissue 6 Brood/Offspring organ gating: ZERO Brood tissue => CANNOT reproduce!
+            let bf = body_brood_frac(body_g, gid);
+            if(bf <= 0.0001f32) {
+                0u32
+            } else {
+                let base_req = if(my_mate < 64u32) { gpu_f32_mul(eff_scale, 0.92f32) } else { gpu_f32_mul(eff_scale, 1.12f32) };
+                let req_e = if((sim_flags & SIM_FLAG_EGGS) != 0u32) {
+                    gpu_f32_mul(base_req, gpu_f32_fma(bf, 0.44f32, 0.76f32))
+                } else { base_req };
+                if(energy >= req_e) { 1u32 } else { 0u32 }
+            }
         }
     }
 }
@@ -2532,12 +2555,16 @@ fn apply_parent_repro_wear(life_state: u32) -> u32 {
 
 #[inline(never)]
 fn compute_dual_jaw_bite(jaw: f32, prev_jaw: f32, jaw_open: f32, pred_scale: f32) -> u32 {
-    let close_vel = gpu_f32_max(0.0f32, gpu_f32_sub(prev_jaw, jaw_open));
-    let snap_p    = gpu_f32_mul(pred_scale, gpu_f32_mul(gpu_f32_fma(gpu_f32_mul(jaw, jaw), 2.4f32, 0.35f32), gpu_f32_mul(close_vel, 2.8f32)));
-    let nibble_p  = if(jaw_open > 0.12f32) {
-        gpu_f32_mul(pred_scale, gpu_f32_mul(gpu_f32_sub(jaw_open, 0.12f32), gpu_f32_mul(gpu_f32_fma(jaw, 0.90f32, 0.22f32), 0.18f32)))
-    } else { 0.0f32 };
-    gpu_pack_f16x2(snap_p, nibble_p)
+    if(jaw <= 0.001f32) {
+        0u32
+    } else {
+        let close_vel = gpu_f32_max(0.0f32, gpu_f32_sub(prev_jaw, jaw_open));
+        let snap_p    = gpu_f32_mul(pred_scale, gpu_f32_mul(gpu_f32_mul(jaw, gpu_f32_fma(jaw, 2.4f32, 0.55f32)), gpu_f32_mul(close_vel, 2.8f32)));
+        let nibble_p  = if(jaw_open > 0.12f32) {
+            gpu_f32_mul(pred_scale, gpu_f32_mul(gpu_f32_sub(jaw_open, 0.12f32), gpu_f32_mul(gpu_f32_mul(jaw, 1.15f32), 0.18f32)))
+        } else { 0.0f32 };
+        gpu_pack_f16x2(snap_p, nibble_p)
+    }
 }
 
 // =========================================================================
@@ -2740,9 +2767,16 @@ pub fn pelagic_sim_burst(
 
             // 2. Deposit living swimmers, incubating eggs AND drifting corpses into SMEM for retina + contacts
             if(sub == 0u32) {
-                let max_e_dep = gpu_f32_mul(eff_scale, gpu_f32_fma(gpu_unpack_f16x2_hi(fin_stor), 1.85f32, 1.75f32));
-                let mate_ready_f = if(is_swimmer != 0u32 and { prev_n4 > -0.15f32 } and { energy > gpu_f32_mul(max_e_dep, 0.35f32) }) {
-                    1.0f32
+                let max_e_dep = gpu_f32_mul(eff_scale, gpu_f32_fma(gpu_unpack_f16x2_hi(fin_stor), 2.35f32, 1.15f32));
+                let e_ready = energy > gpu_f32_mul(max_e_dep, 0.35f32);
+                let has_br = if(is_swimmer != 0u32) {
+                    let body_g_d: GpuMutSlice<u32> = unsafe { GpuMutSlice::new(body_ptr, num_basins * ORGS_PER_BASIN * BODY_NODES) };
+                    body_brood_frac(body_g_d, gid) > 0.0001f32
+                } else { false };
+                let mate_ready_f = if(has_br) {
+                    if(prev_n4 > -0.15f32) {
+                        if(e_ready) { 1.0f32 } else { 0.5f32 }
+                    } else { 0.5f32 }
                 } else { 0.0f32 };
                 deposit_org_smem(
                     ut_buf, vt_buf, occ_buf, vt_base_off, org_id,
@@ -2763,12 +2797,14 @@ pub fn pelagic_sim_burst(
             let blk = sync_block(blk);
 
             // 3. Cross-Tile 8-Ray Sensor Retina + Fluid Velocity + Detritus/Pheromone Scent + Hardware DP4A INT8 CTRNN Brain!
-            // Keep all shfl.sync warp-uniform across all 32 lanes while skipping trig/retina/DP4A/kinematics/contacts for dead/egg quads!
+            // Strict Tissue 3 gating: ZERO Sensor tissue => skip retina rays completely (blind, low-grade chemical scent only!)
             let ch = if(is_swimmer != 0u32) { gpu_f32_cos(hdg) } else { 1.0f32 };
             let sh = if(is_swimmer != 0u32) { gpu_f32_sin(hdg) } else { 0.0f32 };
-            let ray_step = gpu_f32_fma(gpu_unpack_f16x2_hi(sc_sens), 1.15f32, 1.15f32);
+            let sens_q = gpu_unpack_f16x2_hi(sc_sens);
+            let can_see = if(is_swimmer != 0u32 and { sens_q > 0.0001f32 }) { 1u32 } else { 0u32 };
+            let ray_step = clamp_f32(gpu_f32_fma(sens_q, 1.85f32, 0.55f32), 0.55f32, 2.30f32);
             let (vis_r, vis_g, vis_b, vis_s) = step_retina_quad(
-                occ_buf, alg_buf, fluid_ro, terrain_ro, is_swimmer, ox, oy, ch, sh,
+                occ_buf, alg_buf, fluid_ro, terrain_ro, can_see, ox, oy, ch, sh,
                 sub, ray_step, gpu_unpack_f16x2_lo(tile_xy0), gpu_unpack_f16x2_hi(tile_xy0), cfg_cols(world_cfg), cfg_rows(world_cfg)
             );
 
@@ -2811,7 +2847,7 @@ pub fn pelagic_sim_burst(
                     let jaw_open_0 = clamp_f32(a3, 0.0f32, 1.0f32);
                     let close_vel_0 = gpu_f32_max(0.0f32, gpu_f32_sub(prev_jaw, jaw_open_0));
                     let snap_act = gpu_f32_fma(close_vel_0, 1.4f32, gpu_f32_mul(jaw_open_0, 0.25f32));
-                    let snap_cost = gpu_f32_mul(snap_act, gpu_f32_fma(gpu_unpack_f16x2_lo(jaw_tox), 0.00032f32, 0.00014f32));
+                    let snap_cost = gpu_f32_mul(snap_act, gpu_f32_mul(gpu_unpack_f16x2_lo(jaw_tox), 0.00046f32));
                     energy = gpu_f32_sub(energy, snap_cost)
                 };
             };
@@ -3197,13 +3233,14 @@ fn init_primordial_body(body_g: GpuMutSlice<u32>, gid: u32, seed: u32) {
     body_g.set(bb + 1u32, pack_body_node(0u32, 0u32,  0u32,  l_tail, r_tail, 0u32, 0u32)); // Muscle tail (-pi)
     body_g.set(bb + 2u32, pack_body_node(0u32, 1u32, 32u32,  9u32,  8u32,   0u32, 1u32)); // Front Digestive mouth (0 rad)
     body_g.set(bb + 3u32, pack_body_node(0u32, 3u32, a_eye,  l_eye, 5u32,   1u32, 0u32)); // Paired bilateral Sensor eyes
-    // Optional 5th starter pectoral fin (50% chance) for instant morphological variety!
-    if(((h >> 25u32) & 1u32) != 0u32) {
-        body_g.set(bb + 4u32, pack_body_node(0u32, 0u32, 48u32, 10u32, 4u32, 1u32, 1u32))
+    // Starter Brood / Egg Sac (Tissue 6) so abiogenesis spores can reproduce!
+    body_g.set(bb + 4u32, pack_body_node(0u32, 6u32, 10u32 + ((h >> 25u32) & 7u32), 4u32 + ((h >> 28u32) & 5u32), 4u32 + ((h >> 22u32) & 4u32), 0u32, 0u32));
+    // Optional 6th starter pectoral fin (50% chance) for instant morphological variety!
+    if(((h >> 24u32) & 1u32) != 0u32) {
+        body_g.set(bb + 5u32, pack_body_node(0u32, 0u32, 48u32, 10u32, 4u32, 1u32, 1u32))
     } else {
-        body_g.set(bb + 4u32, pack_body_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32))
+        body_g.set(bb + 5u32, pack_body_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32))
     };
-    body_g.set(bb + 5u32, pack_body_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32));
     body_g.set(bb + 6u32, pack_body_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32));
     body_g.set(bb + 7u32, pack_body_node(7u32, 0u32, 32u32, 8u32, 6u32, 0u32, 0u32));
     let uid = pcg_hash(seed ^ (gid * 2654435761u32) ^ 3735928559u32) | 1u32;
@@ -3752,7 +3789,7 @@ pub fn pelagic_apply_tool(
                         let eff_sc = gpu_f32_mul(gpu_unpack_f16x2_lo(org_g.get(ob + 6u32)), ls_cur_mat(stats_g.get(target_gid * STATS_WORDS + 2u32)));
                         let ss = body_pack_sens_stor(body_g, target_gid);
                         let stor = gpu_f32_mul(gpu_f32_from_u32(ss & 65535u32), 0.000015259022f32);
-                        let max_e = gpu_f32_mul(eff_sc, gpu_f32_fma(stor, 1.85f32, 1.75f32));
+                        let max_e = gpu_f32_mul(eff_sc, gpu_f32_fma(stor, 2.35f32, 1.15f32));
                         org_g.set(ob + 3u32, gpu_pack_f16x2(max_e, 0.80f32));
                         let j0_12 = gpu_unpack_f16x2_hi(org_g.get(ob + 4u32));
                         org_g.set(ob + 4u32, gpu_pack_f16x2(0.80f32, j0_12));
@@ -4107,10 +4144,10 @@ fn shade_ocean_pixel(
                 let v2  = v1 * v1;
                 let v4  = v2 * v2;
                 let shallow_f = f32f(elev).fma(f32f(1.6f32), FastF32::one()).clamp(f32f(0.20f32), FastF32::one());
-                caust = f16f((v4 * shallow_f * caust_fade * f32f(0.165f32)).get());
+                caust = f16f((v4 * shallow_f * caust_fade * f32f(0.135f32)).get());
                 let flow_sh = fast_wave(cx_w.fma(f32f(2.3f32), cy_w.fma(f32f(1.9f32), ts_f * f32f(-1.8f32))))
                     * fast_wave(cx_w.fma(f32f(-1.7f32), cy_w.fma(f32f(2.5f32), ts_f * f32f(1.4f32))));
-                mote = f16f(((flow_sh - f32f(0.82f32)).max(FastF32::zero()) * caust_fade * f32f(0.28f32)).get())
+                mote = f16f(((flow_sh - f32f(0.84f32)).max(FastF32::zero()) * caust_fade * f32f(0.22f32)).get())
             };
 
             let gl = (f16f(spd) * f16f(0.16f32)).min(f16f(0.36f32));
@@ -5385,22 +5422,32 @@ fn host_compute_body_stats(body8: &Vec<u32>, org24: &mut Vec<f32>) {
         if(is_act) {
             act_mask = act_mask | (1u32 << ku);
             let tis = (nd >> 3u32) & 7u32;
+            let ang_rel = ((((nd >> 6u32) & 63u32) as f32) - 32.0f32) * 0.098175f32;
+            let ca = sim_tree::cos_f32(ang_rel);
+            let sa = f32::abs(sim_tree::sin_f32(ang_rel));
             let len = 0.18f32 + (((nd >> 12u32) & 31u32) as f32) * 0.024f32;
             let rad = 0.09f32 + (((nd >> 17u32) & 31u32) as f32) * 0.011f32;
             let sym = if(ku > 0u32 and { ((nd >> 22u32) & 1u32) != 0u32 }) { 2.0f32 } else { 1.0f32 };
             let vol = len * rad * (rad + 0.12f32) * sym;
             tot_v = tot_v + vol;
-            if(tis == 0u32) { v_mus = v_mus + vol }
-            else if(tis == 1u32) { v_dig = v_dig + vol }
-            else if(tis == 2u32) { v_arm = v_arm + vol }
-            else if(tis == 5u32) { v_ven = v_ven + vol }
-            else { () }
+            if(tis == 0u32) {
+                let rear_w = (if(ca < 0.0f32) { 0.0f32 - ca } else { 0.0f32 }) * 0.65f32 + 0.70f32;
+                let lat_w  = sa * 0.35f32;
+                v_mus = v_mus + vol * (rear_w + lat_w)
+            } else if(tis == 1u32) {
+                let fwd_w = if(ku == 0u32) { 0.85f32 } else { (if(ca > 0.0f32) { ca } else { 0.0f32 }) * 0.85f32 + 0.45f32 };
+                v_dig = v_dig + vol * fwd_w
+            } else if(tis == 2u32) { v_arm = v_arm + vol }
+            else if(tis == 5u32) {
+                let ven_w = (if(ca > 0.0f32) { ca } else { 0.0f32 }) * 0.25f32 + 0.90f32;
+                v_ven = v_ven + vol * ven_w
+            } else { () }
         };
     };
     let mut sc = 0.38f32 + tot_v * 1.15f32;
     if(sc < 0.42f32) { sc = 0.42f32 }; if(sc > 1.38f32) { sc = 1.38f32 };
-    let mut fn_s = 0.18f32 + v_mus * 3.80f32;
-    if(fn_s < 0.18f32) { fn_s = 0.18f32 }; if(fn_s > 1.55f32) { fn_s = 1.55f32 };
+    let mut fn_s = v_mus * 5.20f32;
+    if(fn_s < 0.0f32) { fn_s = 0.0f32 }; if(fn_s > 1.55f32) { fn_s = 1.55f32 };
     let mut ar = (v_arm / (tot_v + 0.05f32)) * 1.85f32;
     if(ar > 1.0f32) { ar = 1.0f32 };
     let mut jw = v_dig * 3.60f32;
@@ -5599,7 +5646,7 @@ fn seed_fresh_world(
                 for(0..24) { k => tmp_o[k] = 0.0f32 };
                 tmp_o[0] = lx; tmp_o[1] = ly;
                 tmp_o[4] = rand01(&mut rng) * 6.283185f32;
-                tmp_o[6] = 1.28f32 + rand01(&mut rng) * 0.20f32;
+                tmp_o[6] = 1.02f32 + rand01(&mut rng) * 0.14f32;
                 tmp_o[7] = 0.18f32;
                 tmp_o[11] = 0.80f32;
                 tmp_o[14] = 0.14f32;
@@ -5708,7 +5755,7 @@ fn seed_fresh_world(
                 tmp_o[0] = x; tmp_o[1] = y;
                 tmp_o[2] = 0.0f32; tmp_o[3] = 0.0f32;
                 tmp_o[4] = hdg; tmp_o[5] = 0.0f32;
-                tmp_o[6] = if(is_living) { 1.15f32 + rand01(&mut rng) * 0.35f32 } else if(is_corpse) { bio } else { 0.0f32 };
+                tmp_o[6] = if(is_living) { 1.00f32 + rand01(&mut rng) * 0.22f32 } else if(is_corpse) { bio } else { 0.0f32 };
                 tmp_o[7] = if(is_living) { 0.15f32 } else { 0.0f32 }; tmp_o[8] = 0.0f32;
                 tmp_o[9] = 0.0f32; tmp_o[10] = 0.0f32;
                 tmp_o[11] = if(is_living) { 0.78f32 } else if(is_corpse) { 0.0f32 - bio } else { 0.0f32 };
@@ -6344,7 +6391,8 @@ fn pelagic_main() / {std::host::Console, std::host::Process, std::host::ProcessA
         if(dt_real > 0.05) { dt_real = 0.05 };
         if(dt_real < 0.0002) { dt_real = 0.0002 };
         t_prev_frame = now;
-        let time_s = (((now - t_start) as f64) * 1.0e-9) as f32;
+        let raw_s = ((now - t_start) as f64) * 1.0e-9;
+        let time_s = (raw_s - f64::floor(raw_s / 6283.185307179586) * 6283.185307179586) as f32;
 
         // 1. Poll events + handle resize / fullscreen / VSync
         let edges = gpu_present::poll_events();
