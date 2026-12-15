@@ -831,7 +831,7 @@ pub fn db_open(
         };
         unsafe {
             discard(sqlite3_bind_int64(st, 1i32, now_unix_sec()));
-            discard(sqlite3_bind_int64(st, 2i32, seed as i64));
+            discard(sqlite3_bind_int64(st, 2i32, (seed & 9223372036854775807u64) as i64));
             discard(sqlite3_bind_int64(st, 3i32, default_world_cfg as i64));
             discard(sqlite3_bind_int64(st, 4i32, db.sim_flags as i64));
             discard(bind_text_str(st, 5i32, String::as_str(&def_name)));
@@ -993,7 +993,7 @@ pub fn db_start_new_run(db: &mut PelagicDb, seed: u64, world_cfg: u32) -> i32 {
     };
     unsafe {
         discard(sqlite3_bind_int64(st, 1i32, now_unix_sec()));
-        discard(sqlite3_bind_int64(st, 2i32, seed as i64));
+        discard(sqlite3_bind_int64(st, 2i32, (seed & 9223372036854775807u64) as i64));
         discard(sqlite3_bind_int64(st, 3i32, world_cfg as i64));
         discard(sqlite3_bind_int64(st, 4i32, db.sim_flags as i64));
         discard(bind_text_str(st, 5i32, String::as_str(&def_name)));
@@ -3085,7 +3085,7 @@ pub fn db_fork_current_snapshot(db: &mut PelagicDb, seed: u64) -> i32 {
     };
     let rrc = unsafe {
         discard(sqlite3_bind_int64(rst, 1i32, now_ts));
-        discard(sqlite3_bind_int64(rst, 2i32, seed as i64));
+        discard(sqlite3_bind_int64(rst, 2i32, (seed & 9223372036854775807u64) as i64));
         discard(sqlite3_bind_int64(rst, 3i32, db.world_cfg as i64));
         discard(sqlite3_bind_int64(rst, 4i32, db.sim_flags as i64));
         discard(bind_text_str(rst, 5i32, String::as_str(&fork_name)));
